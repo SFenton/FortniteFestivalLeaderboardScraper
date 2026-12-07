@@ -1,14 +1,15 @@
 ---
 status: canonical
 owner: service
-last_verified: 2026-09-29
-last_verified_commit: 1efdf69d
+last_verified: 2026-12-07
+last_verified_commit: be77222
 sources:
   - FSTService/Program.cs
   - FSTService/StartupPublicationReadOnlyState.cs
   - FSTService/StartupInitializer.cs
   - FSTService/ScraperOptions.cs
   - FSTService/Scraping/ItemShopService.cs
+  - FSTService/Scraping/ShopUrlHelper.cs
   - FSTService/Api/RolloutReadOnlyRequestGuardMiddleware.cs
   - FSTService/Persistence/SnapshotRetentionSchemaCommand.cs
   - FSTService/HostedWorkerMode.cs
@@ -124,6 +125,14 @@ projection for local reads but does not contact the provider or register shop
 timers. Its protected `POST /api/admin/shop/refresh` surface returns
 `409 Conflict` with `error=item_shop_refresh_disabled` rather than bypassing
 role ownership.
+
+The fortnite-api.com shop entries carry no fortnite.com URL. The service derives
+each `shopUrl` as
+`https://www.fortnite.com/item-shop/jam-tracks/<slug>-<last 12 hex of track.su>`.
+The slug keeps only lowercase ASCII letters and digits from `track.tt`, maps
+spaces and underscores to hyphens, drops all other characters (including
+non-ASCII characters such as CJK, kana, and accented Latin letters), collapses
+repeated hyphens, and trims only leading hyphens.
 
 Provider occurrences are grouped by stable `track.id`. Catalog resolution
 first maps that ID through `track.ti` (including the `SparksSong:` prefix) to

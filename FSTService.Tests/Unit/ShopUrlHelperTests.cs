@@ -83,6 +83,29 @@ public class ShopUrlHelperTests
             url);
     }
 
+    [Fact]
+    public void SaikyoMegami_NonAsciiCharactersDropped()
+    {
+        var url = ShopUrlHelper.ComputeShopUrl(
+            "125ee810-bae1-4f1d-a69c-ff8b2e3a73c1", "Saikyo Megami (最強女神†ウーサペコラ)");
+
+        Assert.Equal(
+            "https://www.fortnite.com/item-shop/jam-tracks/saikyo-megami--ff8b2e3a73c1",
+            url);
+    }
+
+    [Fact]
+    public void Pekorandombrain_NonAsciiCharactersDropped()
+    {
+        var url = ShopUrlHelper.ComputeShopUrl(
+            "aceaa29f-2e49-42da-a511-338c573c8964",
+            "PEKORANDOMBRAIN! (ぺこらんだむぶれいん！[ホロライブ/兎田ぺこら])");
+
+        Assert.Equal(
+            "https://www.fortnite.com/item-shop/jam-tracks/pekorandombrain--338c573c8964",
+            url);
+    }
+
     // ─── ExtractHash ────────────────────────────────────
 
     [Fact]
@@ -141,6 +164,10 @@ public class ShopUrlHelperTests
     [InlineData("WANNABE", "wannabe")]
     [InlineData("tv off", "tv-off")]
     [InlineData("Today is Gonna be a Great Day ", "today-is-gonna-be-a-great-day-")]
+    [InlineData("Say! Fanfare! (ファンファーレ!/白上フブキ [オリジナル曲])", "say-fanfare-")]
+    [InlineData("KONKON Beats (白上フブキ)", "konkon-beats-")]
+    [InlineData("DÁKITI", "dkiti")]
+    [InlineData("Lux Æterna", "lux-terna")]
     public void Slugify_ProducesExpectedSlugs(string title, string expectedSlug)
     {
         var slug = ShopUrlHelper.Slugify(title);
