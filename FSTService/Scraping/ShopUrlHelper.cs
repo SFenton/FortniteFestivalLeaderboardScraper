@@ -56,18 +56,21 @@ public static partial class ShopUrlHelper
 
     /// <summary>
     /// Converts a song title to a URL-safe slug.
-    /// E.g. "Dream On" → "dream-on", "C.R.E.A.M. (Cash Rules Everything Around Me)" → "cream-cash-rules-everything-around-me".
+    /// Keeps only lowercase ASCII letters and digits, maps spaces and underscores to hyphens,
+    /// and drops all other characters, including non-ASCII characters such as CJK, kana,
+    /// and accented Latin letters, matching fortnite.com.
+    /// E.g. "Dream On" → "dream-on", "DÁKITI" → "dkiti".
     /// </summary>
     internal static string Slugify(string title)
     {
         var sb = new StringBuilder(title.Length);
         foreach (var c in title)
         {
-            if (char.IsLetterOrDigit(c))
+            if (char.IsAsciiLetterOrDigit(c))
                 sb.Append(char.ToLowerInvariant(c));
             else if (c is ' ' or '_')
                 sb.Append('-');
-            // Other characters (hyphens, punctuation, apostrophes, etc.) are dropped
+            // Other characters (hyphens, punctuation, apostrophes, non-ASCII, etc.) are dropped
         }
 
         // Collapse multiple consecutive hyphens and trim leading hyphens only
