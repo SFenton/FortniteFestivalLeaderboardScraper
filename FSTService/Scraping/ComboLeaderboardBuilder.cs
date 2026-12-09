@@ -28,12 +28,14 @@ internal static class ComboLeaderboardBuilder
         return resolved;
     }
 
-    internal static IReadOnlyList<ComputedComboLeaderboard> BuildLeaderboards(
+    /// <summary>
+    /// Builds combo leaderboards lazily, one combo per iteration, so callers
+    /// that persist each leaderboard hold only one combo's entries at a time.
+    /// </summary>
+    internal static IEnumerable<ComputedComboLeaderboard> BuildLeaderboards(
         IReadOnlyList<string> comboIds,
         Dictionary<string, Dictionary<string, RankingsCalculator.AccountMetrics>> perInstrument)
     {
-        var leaderboards = new List<ComputedComboLeaderboard>(comboIds.Count);
-
         foreach (var comboId in comboIds)
         {
             var comboInstruments = ComboIds.ToInstruments(comboId);
@@ -106,10 +108,8 @@ internal static class ComboLeaderboardBuilder
                         FullComboCount: metrics.TotalFcCount);
                 }).ToList();
 
-            leaderboards.Add(new ComputedComboLeaderboard(comboId, comboInstruments, entries));
+            yield return new ComputedComboLeaderboard(comboId, comboInstruments, entries);
         }
-
-        return leaderboards;
     }
 
     private readonly record struct AggregatedMetrics(
