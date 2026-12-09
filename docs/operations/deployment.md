@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: operations
-last_verified: 2026-09-29
-last_verified_commit: f65a3a4a
+last_verified: 2026-12-09
+last_verified_commit: 1a135cb4
 sources:
   - FSTService/Persistence/MetaDatabase.FrozenAcquisitionAbandonment.cs
   - docker-compose.yml
@@ -330,6 +330,21 @@ from the `1510` boundary (`159dbe28`), all now merged. The worker env adds:
   `2152` saw no HTTP 429s, fetched all 6,903 leaderboards in about 24 minutes,
   and published at 19:37Z. The incident is recorded in
   [VPN proxy pool](vpn-proxy-pool.md#november-2026-account-wide-429s).
+- Since the scrape `2356` boundary (2026-12-09 05:14Z) the worker and API run
+  `1a135cb4` (#242, ASCII-only Item Shop URL slugs), pinned as
+  `ghcr.io/sfenton/fstservice@sha256:42b3f5be…` in the `fstservice` service
+  of `docker-compose.yml` and the `fstworker` service of the PIA overlay.
+  (The base file's `fstworker` image line is overridden by the overlay.) The
+  worker was stopped gracefully after `2356` published, and `fstservice` was
+  recreated alone. It started `ready` with mutations allowed. Only 20 to 28 of
+  75 PIA exits were healthy, so the guard refused `--recreate` even with
+  `--allow-unhealthy-proxies 18`. With operator approval, the worker was
+  started under the guard lock with
+  `docker compose ... --profile worker up -d --no-deps fstworker`, as in
+  November. Scrapes `2348` to `2350`, `2353` and `2354` failed in
+  `post_process` with `OutOfMemoryException` under the 12 GiB worker limit.
+  That remains unresolved. Rollback: restore the
+  `*.pre-1a135cb4` copies of both Compose files.
 
 Check the running image's
 `org.opencontainers.image.revision` label before deploying a master image:
