@@ -341,10 +341,21 @@ from the `1510` boundary (`159dbe28`), all now merged. The worker env adds:
   `--allow-unhealthy-proxies 18`. With operator approval, the worker was
   started under the guard lock with
   `docker compose ... --profile worker up -d --no-deps fstworker`, as in
-  November. Scrapes `2348` to `2350`, `2353` and `2354` failed in
-  `post_process` with `OutOfMemoryException` under the 12 GiB worker limit.
-  That remains unresolved. Rollback: restore the
-  `*.pre-1a135cb4` copies of both Compose files.
+  November. Rollback: restore the `*.pre-1a135cb4` copies of both Compose
+  files.
+- Scrapes `2348` to `2350`, `2353` to `2355` and `2357` to `2359` failed in
+  `post_process` with `OutOfMemoryException` in
+  `RankingsCalculator.ComputeCompositeRankings`. The worker cgroup showed
+  `memory.peak` at the 12 GiB limit, `memory.events max` 633, `oom_kill` 0
+  and `pids.events max` 0. The exception came from the .NET GC heap hard
+  limit (75% of the container limit), not the kernel or the thread pool
+  limit below. Composite rankings held about 5.6 GB of per-account
+  structures on top of 3.2 GiB of loaded ranking data. The pass sat just at
+  the limit, and ranking rows grow about 0.5% a month, so runs failed
+  intermittently and then every time. The compact composite builder
+  ([derived ranking memory](../components/worker.md#derived-ranking-memory))
+  fixes this but is not deployed yet. Until it is, `fstworker` runs
+  `1a135cb4` and can keep failing in `post_process`.
 
 Check the running image's
 `org.opencontainers.image.revision` label before deploying a master image:

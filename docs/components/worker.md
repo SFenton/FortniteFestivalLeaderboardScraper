@@ -35,6 +35,10 @@ sources:
   - FSTService/Scraping/BackfillOrchestrator.cs
   - FSTService/Scraping/RegistrationMutationCoordinator.cs
   - FSTService/Scraping/RankingsCalculator.cs
+  - FSTService/Scraping/RankingDataLoader.cs
+  - FSTService/Scraping/CompositeRankingBuilder.cs
+  - FSTService/Scraping/ComboLeaderboardBuilder.cs
+  - FSTService.Tests/Unit/CompositeRankingBuilderTests.cs
   - FSTService.Tests/Unit/GlobalLeaderboardScraperTests.cs
   - FSTService.Tests/Unit/LeaderboardStagingTests.cs
   - FSTService.Tests/Unit/RankingsCalculatorTests.cs
@@ -941,6 +945,44 @@ still measures seven baseline scans versus one candidate scan. Local elapsed
 reductions are diagnostic only; no production improvement is accepted. A
 matched full-scrape A/B remains blocked until the FST capacity guard again has
 at least one `60.4 GB` scrape window, preferably two (`120.8 GB`).
+
+### Derived ranking memory
+
+After per-instrument rankings, `RankingsCalculator` loads every instrument's
+ranking summaries once (`load_ranking_data`) and keeps them in memory for the
+composite, solo family and combo phases. In December 2026 that was about
+7.8 million account-instrument rows for about 5.0 million accounts.
+The worker runs Server GC with the default heap hard limit, 75% of the 12 GiB
+container limit (about 9 GiB).
+
+- `RankingDataLoader` sizes each instrument dictionary to its row count and
+  shares one account ID string across instruments.
+- Composite rankings only read adjusted-rank rows whose account ID is a skill
+  instrument name (see the skill-rank note below), so the loader keeps only
+  those rows instead of a second 7.8-million-entry rank map.
+- `CompositeRankingBuilder` keeps one compact struct per account and five
+  `int` rank arrays. It returns a list view that creates each
+  `CompositeRankingDto` while `ReplaceCompositeRankings` streams the COPY.
+- `ComboLeaderboardBuilder.BuildLeaderboards` yields one combo at a time.
+- `ComputeAllCoreAsync` releases the composite and solo family results and
+  the loaded data after their last use, because async locals otherwise stay
+  alive for the rest of the pass.
+
+Output is unchanged: rows, order, ratings and ranks match the previous
+implementation bit for bit (`CompositeRankingBuilderTests` compares against a
+copy of it). A production-scale synthetic replay (7.8 million rows, 5.0
+million accounts, Server GC) lowered the sampled managed peak from 8.91 GiB
+to 5.23 GiB and the live heap after loading from 3.23 GiB to 1.47 GiB.
+Under `DOTNET_GCHeapHardLimit` the old code failed in composite at 8 GiB
+with the same frame as production; the new code completes at 3.5 GiB and
+first fails at 3 GiB, in solo family. Solo family is now the largest
+transient (`SoloFamilyRankingBuilder` holds every family row at once).
+
+Per-instrument skill ranks in `composite_rankings` are always null in
+production. The composite looks up the instrument-keyed rank map by account
+ID, so a rank is only found for an account whose ID is an instrument name.
+The memory fix keeps that behavior; correcting the lookup is a separate
+output change.
 
 ### Solo current projection writes
 

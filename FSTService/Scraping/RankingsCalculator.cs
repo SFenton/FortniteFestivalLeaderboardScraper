@@ -567,43 +567,25 @@ public sealed class RankingsCalculator
 
         // ── Load per-instrument ranking data ONCE (shared across phases 3–5) ──
         var loadSw = System.Diagnostics.Stopwatch.StartNew();
-        var rankingDataFull = new Dictionary<string, Dictionary<string, AccountMetrics>>(StringComparer.OrdinalIgnoreCase);
-        var rankingDataRanks = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
+        var rankingDataFull = RankingDataLoader.LoadMetrics(
+            instruments,
+            instrument => _persistence.GetOrCreateInstrumentDb(instrument).GetAllRankingSummariesDetailed(),
+            (instrument, summaries) =>
+            {
+                if (rebuiltInstruments.ContainsKey(instrument))
+                {
+                    ValidateInstrumentRankingSummaries(
+                        instrument,
+                        totalChartedByInstrument[instrument],
+                        summaries);
+                }
+            });
+        var rankingDataRanks = RankingDataLoader.LoadCompositeSkillRanks(
+            instruments,
+            instrument => _persistence.GetOrCreateInstrumentDb(instrument).GetAllRankingSummaries());
         long totalLoadedRows = 0;
         foreach (var instrument in instruments)
-        {
-            var db = _persistence.GetOrCreateInstrumentDb(instrument);
-
-            var full = new Dictionary<string, AccountMetrics>(StringComparer.OrdinalIgnoreCase);
-            var summaries = db.GetAllRankingSummariesDetailed();
-            if (rebuiltInstruments.ContainsKey(instrument))
-            {
-                ValidateInstrumentRankingSummaries(
-                    instrument,
-                    totalChartedByInstrument[instrument],
-                    summaries);
-            }
-            foreach (var summary in summaries)
-                full[summary.AccountId] = new AccountMetrics(
-                    summary.AdjustedSkillRating,
-                    summary.WeightedRating,
-                    summary.FcRate,
-                    summary.TotalScore,
-                    summary.MaxScorePercent,
-                    summary.SongsPlayed,
-                    summary.FullComboCount,
-                    summary.TotalChartedSongs,
-                    summary.RawSkillRating,
-                    summary.RawWeightedRating,
-                    summary.RawMaxScorePercent);
-            rankingDataFull[instrument] = full;
-
-            var ranks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (accountId, _, _, rank) in db.GetAllRankingSummaries())
-                ranks[accountId] = rank;
-            rankingDataRanks[instrument] = ranks;
-            totalLoadedRows += full.Count;
-        }
+            totalLoadedRows += rankingDataFull[instrument].Count;
         loadSw.Stop();
         _log.LogInformation("Loaded ranking data: {InstrumentCount} instruments, {TotalAccounts:N0} account-instrument entries.",
             instruments.Count, rankingDataFull.Values.Sum(d => d.Count));
@@ -664,6 +646,9 @@ public sealed class RankingsCalculator
                     },
                     ct: ct);
             }
+            // Async locals live until the method returns; release each phase's
+            // results so the next phase does not run on top of them.
+            compositeRankings = null;
             compositeSw.Stop();
             _progress.ReportPhaseItemComplete();
             _workerStatus?.CompleteOperation("rankings.composite");
@@ -696,6 +681,7 @@ public sealed class RankingsCalculator
                         },
                         ct: ct);
                 }
+                familyRankings = null;
                 familySw.Stop();
                 _progress.ReportPhaseItemComplete();
                 _workerStatus?.CompleteOperation("rankings.solo_family");
@@ -736,6 +722,8 @@ public sealed class RankingsCalculator
                     rankingDataFull,
                     maintenanceLease,
                     ct);
+            rankingDataFull = null;
+            rankingDataRanks = null;
             comboSw.Stop();
             _progress.ReportPhaseItemComplete();
             _workerStatus?.CompleteOperation("rankings.combo");
@@ -835,7 +823,9 @@ public sealed class RankingsCalculator
 
     /// <summary>
     /// Compute composite rankings by merging per-instrument AccountRankings.
-    /// Uses pre-loaded ranking data to avoid redundant DB reads.
+    /// Uses pre-loaded ranking data to avoid redundant DB reads. The result is
+    /// a compact view that creates each row on enumeration; see
+    /// <see cref="CompositeRankingBuilder"/>.
     /// </summary>
     internal IReadOnlyList<CompositeRankingDto> ComputeCompositeRankings(
         IReadOnlyList<string> instruments,
@@ -843,165 +833,16 @@ public sealed class RankingsCalculator
         Dictionary<string, Dictionary<string, int>>? rankingDataRanks = null,
         bool persist = true)
     {
-        // Use pre-loaded data or fall back to DB
-        var fullData = rankingDataFull ?? LoadPerInstrumentMetrics(instruments);
-
-        // Load per-instrument data from cache: AccountId → { instrument → AccountMetrics }
-        // Pre-size using the largest instrument's account count to reduce rehashing
-        int estimatedAccounts = 0;
-        foreach (var instData in fullData.Values)
-            if (instData.Count > estimatedAccounts) estimatedAccounts = instData.Count;
-        var perAccount = new Dictionary<string, Dictionary<string, AccountMetrics>>(estimatedAccounts, StringComparer.OrdinalIgnoreCase);
-
-        foreach (var instrument in instruments)
-        {
-            if (!fullData.TryGetValue(instrument, out var instData)) continue;
-            foreach (var (accountId, metrics) in instData)
-            {
-                if (!perAccount.TryGetValue(accountId, out var dict))
-                {
-                    dict = new Dictionary<string, AccountMetrics>(StringComparer.OrdinalIgnoreCase);
-                    perAccount[accountId] = dict;
-                }
-                dict[instrument] = metrics;
-            }
-        }
-
-        // Use pre-loaded adjusted ranks or load from DB
-        var perAccountAdjustedRank = rankingDataRanks ?? LoadPerInstrumentRanks(instruments);
-
-        // Build composite data per account
-        var composites = new List<CompositeAccountData>(perAccount.Count);
-
-        foreach (var (accountId, instrumentData) in perAccount)
-        {
-            int totalSongs = 0;
-            double adjWeightedSum = 0;
-            double wgtWeightedSum = 0;
-            double fcWeightedSum = 0;
-            double totalScore = 0;
-            double msWeightedSum = 0;
-
-            foreach (var (_, m) in instrumentData)
-            {
-                adjWeightedSum += m.AdjustedRating * m.SongsPlayed;
-                wgtWeightedSum += m.WeightedRating * m.SongsPlayed;
-                fcWeightedSum += m.FcRate * m.SongsPlayed;
-                totalScore += m.TotalScore;
-                msWeightedSum += m.MaxScorePercent * m.SongsPlayed;
-                totalSongs += m.SongsPlayed;
-            }
-
-            if (totalSongs == 0) continue;
-
-            composites.Add(new CompositeAccountData(
-                accountId,
-                adjWeightedSum / totalSongs,
-                wgtWeightedSum / totalSongs,
-                fcWeightedSum / totalSongs,
-                totalScore,
-                msWeightedSum / totalSongs,
-                instrumentData.Count,
-                totalSongs,
-                instrumentData));
-        }
-
-        // Rank each metric independently
-        // adjusted: ASC (lower = better), weighted: ASC, fcrate: DESC (higher = better),
-        // totalscore: DESC, maxscore: DESC
-        var adjustedRanks = RankBy(composites, c => c.AdjustedRating, ascending: true);
-        var weightedRanks = RankBy(composites, c => c.WeightedRating, ascending: true);
-        var fcRateRanks = RankBy(composites, c => c.FcRateRating, ascending: false);
-        var totalScoreRanks = RankBy(composites, c => c.TotalScoreRating, ascending: false);
-        var maxScoreRanks = RankBy(composites, c => c.MaxScoreRating, ascending: false);
-
-        // Map to DTOs
-        var rankings = new List<CompositeRankingDto>(composites.Count);
-        for (int i = 0; i < composites.Count; i++)
-        {
-            var c = composites[i];
-            var adjRankDict = perAccountAdjustedRank.GetValueOrDefault(c.AccountId);
-            rankings.Add(new CompositeRankingDto
-            {
-                AccountId = c.AccountId,
-                InstrumentsPlayed = c.InstrumentsPlayed,
-                TotalSongsPlayed = c.TotalSongsPlayed,
-                CompositeRating = c.AdjustedRating,
-                CompositeRank = adjustedRanks[c.AccountId],
-                GuitarAdjustedSkill = GetInstrumentSkill(c.InstrumentData, "Solo_Guitar"),
-                GuitarSkillRank = adjRankDict?.GetValueOrDefault("Solo_Guitar"),
-                BassAdjustedSkill = GetInstrumentSkill(c.InstrumentData, "Solo_Bass"),
-                BassSkillRank = adjRankDict?.GetValueOrDefault("Solo_Bass"),
-                DrumsAdjustedSkill = GetInstrumentSkill(c.InstrumentData, "Solo_Drums"),
-                DrumsSkillRank = adjRankDict?.GetValueOrDefault("Solo_Drums"),
-                VocalsAdjustedSkill = GetInstrumentSkill(c.InstrumentData, "Solo_Vocals"),
-                VocalsSkillRank = adjRankDict?.GetValueOrDefault("Solo_Vocals"),
-                ProGuitarAdjustedSkill = GetInstrumentSkill(c.InstrumentData, "Solo_PeripheralGuitar"),
-                ProGuitarSkillRank = adjRankDict?.GetValueOrDefault("Solo_PeripheralGuitar"),
-                ProBassAdjustedSkill = GetInstrumentSkill(c.InstrumentData, "Solo_PeripheralBass"),
-                ProBassSkillRank = adjRankDict?.GetValueOrDefault("Solo_PeripheralBass"),
-                ProVocalsAdjustedSkill = GetInstrumentSkill(c.InstrumentData, "Solo_PeripheralVocals"),
-                ProVocalsSkillRank = adjRankDict?.GetValueOrDefault("Solo_PeripheralVocals"),
-                ProCymbalsAdjustedSkill = GetInstrumentSkill(c.InstrumentData, "Solo_PeripheralCymbals"),
-                ProCymbalsSkillRank = adjRankDict?.GetValueOrDefault("Solo_PeripheralCymbals"),
-                ProDrumsAdjustedSkill = GetInstrumentSkill(c.InstrumentData, "Solo_PeripheralDrums"),
-                ProDrumsSkillRank = adjRankDict?.GetValueOrDefault("Solo_PeripheralDrums"),
-                CompositeRatingWeighted = c.WeightedRating,
-                CompositeRankWeighted = weightedRanks[c.AccountId],
-                CompositeRatingFcRate = c.FcRateRating,
-                CompositeRankFcRate = fcRateRanks[c.AccountId],
-                CompositeRatingTotalScore = c.TotalScoreRating,
-                CompositeRankTotalScore = totalScoreRanks[c.AccountId],
-                CompositeRatingMaxScore = c.MaxScoreRating,
-                CompositeRankMaxScore = maxScoreRanks[c.AccountId],
-            });
-        }
+        var rankings = CompositeRankingBuilder.Build(
+            instruments,
+            rankingDataFull ?? LoadPerInstrumentMetrics(instruments),
+            rankingDataRanks ?? LoadPerInstrumentRanks(instruments));
 
         if (persist)
             _metaDb.ReplaceCompositeRankings(rankings);
         _log.LogInformation("Computed composite rankings for {Count:N0} accounts.", rankings.Count);
         return rankings;
     }
-
-    /// <summary>Rank a list of composites by a metric, returning AccountId → 1-based rank.</summary>
-    private static Dictionary<string, int> RankBy(
-        List<CompositeAccountData> composites,
-        Func<CompositeAccountData, double> selector,
-        bool ascending)
-    {
-        // Build an index array and sort it instead of copying the entire list 5 times
-        var indices = new int[composites.Count];
-        for (int i = 0; i < indices.Length; i++) indices[i] = i;
-
-        Array.Sort(indices, (a, b) =>
-        {
-            int cmp = ascending
-                ? selector(composites[a]).CompareTo(selector(composites[b]))
-                : selector(composites[b]).CompareTo(selector(composites[a]));
-            if (cmp != 0) return cmp;
-            cmp = composites[b].TotalSongsPlayed.CompareTo(composites[a].TotalSongsPlayed);
-            if (cmp != 0) return cmp;
-            cmp = composites[b].InstrumentsPlayed.CompareTo(composites[a].InstrumentsPlayed);
-            if (cmp != 0) return cmp;
-            return string.Compare(composites[a].AccountId, composites[b].AccountId, StringComparison.OrdinalIgnoreCase);
-        });
-
-        var ranks = new Dictionary<string, int>(indices.Length, StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < indices.Length; i++)
-            ranks[composites[indices[i]].AccountId] = i + 1;
-        return ranks;
-    }
-
-    private sealed record CompositeAccountData(
-        string AccountId,
-        double AdjustedRating,
-        double WeightedRating,
-        double FcRateRating,
-        double TotalScoreRating,
-        double MaxScoreRating,
-        int InstrumentsPlayed,
-        int TotalSongsPlayed,
-        Dictionary<string, AccountMetrics> InstrumentData);
 
     /// <summary>
     /// Compute rankings for every multi-instrument combo (2^N - 1 minus singles).
@@ -1803,53 +1644,21 @@ public sealed class RankingsCalculator
         }
     }
 
-    private static double? GetInstrumentSkill(Dictionary<string, AccountMetrics> data, string instrument)
-        => data.TryGetValue(instrument, out var v) ? v.AdjustedRating : null;
-
     /// <summary>
     /// Fallback: load per-instrument metrics from DB when pre-loaded data is not available.
     /// </summary>
     private Dictionary<string, Dictionary<string, AccountMetrics>> LoadPerInstrumentMetrics(
         IReadOnlyList<string> instruments)
-    {
-        var result = new Dictionary<string, Dictionary<string, AccountMetrics>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var instrument in instruments)
-        {
-            var db = _persistence.GetOrCreateInstrumentDb(instrument);
-            var dict = new Dictionary<string, AccountMetrics>(StringComparer.OrdinalIgnoreCase);
-            foreach (var summary in db.GetAllRankingSummariesDetailed())
-                dict[summary.AccountId] = new AccountMetrics(
-                    summary.AdjustedSkillRating,
-                    summary.WeightedRating,
-                    summary.FcRate,
-                    summary.TotalScore,
-                    summary.MaxScorePercent,
-                    summary.SongsPlayed,
-                    summary.FullComboCount,
-                    summary.TotalChartedSongs,
-                    summary.RawSkillRating,
-                    summary.RawWeightedRating,
-                    summary.RawMaxScorePercent);
-            result[instrument] = dict;
-        }
-        return result;
-    }
+        => RankingDataLoader.LoadMetrics(
+            instruments,
+            instrument => _persistence.GetOrCreateInstrumentDb(instrument).GetAllRankingSummariesDetailed());
 
     /// <summary>
     /// Fallback: load per-instrument adjusted ranks from DB.
     /// </summary>
     private Dictionary<string, Dictionary<string, int>> LoadPerInstrumentRanks(
         IReadOnlyList<string> instruments)
-    {
-        var result = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var instrument in instruments)
-        {
-            var db = _persistence.GetOrCreateInstrumentDb(instrument);
-            var ranks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (accountId, _, _, rank) in db.GetAllRankingSummaries())
-                ranks[accountId] = rank;
-            result[instrument] = ranks;
-        }
-        return result;
-    }
+        => RankingDataLoader.LoadCompositeSkillRanks(
+            instruments,
+            instrument => _persistence.GetOrCreateInstrumentDb(instrument).GetAllRankingSummaries());
 }
