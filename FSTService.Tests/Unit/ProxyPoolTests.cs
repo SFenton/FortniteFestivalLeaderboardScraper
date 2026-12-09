@@ -662,6 +662,28 @@ public sealed class ProxyPoolTests
     }
 
     [Fact]
+    public async Task TargetEndpoints_SeededExitTargetsOnlyServersInItsOwnList()
+    {
+        var options = CreatePiaRotationOptions();
+        options.ProxyRegionRotationTargetEndpoints = true;
+        options.ProxyRegionRotationSeedServerCatalog = true;
+        var recycler = new RecordingRecycler();
+        using var pool = new ProxyPool(options, _log, recycler, new RecordingRegionRotator());
+        var own = IPAddress.Parse("198.51.100.123");
+        var peers = IPAddress.Parse("198.51.100.124");
+        var stale = IPAddress.Parse("198.51.100.125");
+        pool.RecordKnownServer(stale, "US Seattle", DateTimeOffset.UtcNow - TimeSpan.FromDays(30));
+        recycler.ServerLists["gluetun-1"] = [new(own, "US Seattle")];
+        recycler.ServerLists["gluetun-2"] = [new(peers, "US Seattle")];
+
+        await pool.SeedServerCatalogAsync(CancellationToken.None);
+
+        Assert.Equal(own, pool.TryReserveTarget(0, [])?.Address);
+        Assert.Null(pool.TryReserveTarget(0, [own]));
+        Assert.Equal(peers, pool.TryReserveTarget(1, [])?.Address);
+    }
+
+    [Fact]
     public void TargetEndpoints_SeedRequiresTargeting()
     {
         var options = CreatePiaRotationOptions();
@@ -969,6 +991,62 @@ public sealed class ProxyPoolTests
         await WaitUntilAsync(() => Task.FromResult(pool.KnownServerCount), 1);
         // The adopting exit holds it, so it is not a target for anyone.
         Assert.Null(pool.TryReserveTarget(1, []));
+    }
+
+    [Fact]
+    public async Task TargetEndpoints_NatRotationCreditsAndHoldsThePinnedServerNotTheEgress()
+    {
+        var options = CreatePiaRotationOptions();
+        options.ProxyRegionRotationRateLimitThreshold = 1;
+        options.ProxyRegionRotationTargetEndpoints = true;
+        var pinned = IPAddress.Parse("198.51.100.130");
+        var other = IPAddress.Parse("198.51.100.131");
+        var rotator = new RecordingRegionRotator
+        {
+            RotatedRegion = "US Seattle",
+            RotatedEgress = IPAddress.Parse("203.0.113.130"),
+            RotatedServer = pinned,
+        };
+        using var pool = new ProxyPool(options, _log, new RecordingRecycler(), rotator);
+        var old = DateTimeOffset.UtcNow - TimeSpan.FromHours(2);
+        pool.RecordKnownServer(pinned, "US Seattle", old - TimeSpan.FromHours(1));
+        pool.RecordKnownServer(other, "US Seattle", old);
+        using var request = RequestFor(0, "gluetun-1");
+
+        pool.ReportRateLimited(request, null);
+        await rotator.Started.WaitAsync(TimeSpan.FromSeconds(2));
+        rotator.Complete(ProxyRegionRotationOutcome.Rotated);
+        await rotator.Finished.WaitAsync(TimeSpan.FromSeconds(2));
+
+        await WaitUntilAsync(() => Task.FromResult(pool.TryReserveTarget(1, [])?.Address), other);
+        Assert.Null(pool.TryReserveTarget(1, [other]));
+        Assert.Equal(2, pool.KnownServerCount);
+    }
+
+    [Fact]
+    public void TargetEndpoints_FewerFailedPinsRankBeforeLongerRest()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "fst-pia-catalog-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(directory);
+            var recent = DateTimeOffset.UtcNow.AddHours(-1).ToString("O");
+            File.WriteAllText(Path.Combine(directory, ProxyPool.ServerCatalogFileName),
+                "{\"version\":1,\"savedAt\":\"2026-12-09T00:00:00Z\",\"servers\":["
+                + "{\"address\":\"198.51.100.140\",\"region\":\"US Seattle\",\"lastUsedAt\":\"2000-01-01T00:00:00Z\",\"failedUntil\":\"2000-01-01T00:00:00Z\",\"failures\":3},"
+                + "{\"address\":\"198.51.100.141\",\"region\":\"US Seattle\",\"lastUsedAt\":\"" + recent + "\",\"failures\":0}]}");
+            using var pool = new ProxyPool(
+                CreatePersistentCatalogOptions(directory), _log, new RecordingRecycler(), new RecordingRegionRotator());
+
+            var healthy = IPAddress.Parse("198.51.100.141");
+            Assert.Equal(healthy, pool.TryReserveTarget(0, [])?.Address);
+            Assert.Equal(IPAddress.Parse("198.51.100.140"), pool.TryReserveTarget(1, [healthy])?.Address);
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]
@@ -1455,6 +1533,7 @@ public sealed class ProxyPoolTests
         public int MaxObservedConcurrency => Volatile.Read(ref _maxConcurrent);
         public IPAddress? RotatedEgress { get; set; } = IPAddress.Parse("198.51.100.7");
         public string? RotatedRegion { get; set; }
+        public IPAddress? RotatedServer { get; set; }
         public Func<Uri, IPAddress?> Egress { get; set; } = _ => null;
 
         public async Task<ProxyRegionRotationResult> RotateAsync(
@@ -1476,7 +1555,8 @@ public sealed class ProxyPoolTests
                 _finished.TrySetResult();
                 return new(outcome,
                     outcome == ProxyRegionRotationOutcome.Rotated ? RotatedEgress : null,
-                    outcome == ProxyRegionRotationOutcome.Rotated ? RotatedRegion : null);
+                    outcome == ProxyRegionRotationOutcome.Rotated ? RotatedRegion : null,
+                    Server: outcome == ProxyRegionRotationOutcome.Rotated ? RotatedServer : null);
             }
             finally
             {

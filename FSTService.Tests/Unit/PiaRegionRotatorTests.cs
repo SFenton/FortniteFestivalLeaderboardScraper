@@ -61,6 +61,34 @@ public sealed class PiaRegionRotatorTests
         Assert.Equal(["198.51.100.50"], server.PutEndpoints);
         Assert.Equal(0, server.Reconnects);
         Assert.Empty(claims.FailedTargets);
+        Assert.Equal(rested, result.Server);
+    }
+
+    [Fact]
+    public async Task RotateAsync_TargetEndpoints_NatEgressRejectionIsNotATargetFailure()
+    {
+        var server = new RecordingControlServer();
+        var claims = new RecordingClaims();
+        var shared = IPAddress.Parse("198.51.100.53");
+        var fresh = IPAddress.Parse("198.51.100.54");
+        claims.Targets.Enqueue(new(shared, "US Seattle"));
+        claims.Targets.Enqueue(new(fresh, "US Seattle"));
+        claims.Peers.Add(IPAddress.Parse("203.0.113.53"));
+        using var client = new HttpClient(server);
+        var probe = new RecordingEgressProbe(server)
+        {
+            NatEgress = { ["198.51.100.53"] = "203.0.113.53", ["198.51.100.54"] = "203.0.113.54" },
+        };
+        var rotator = CreateRotator(client, new RecordingHealthRecycler(server), probe,
+            maxAttempts: 2, attemptTimeout: TimeSpan.FromSeconds(5));
+
+        var result = await rotator.RotateAsync(
+            Request(claims, ["US Seattle"], targetEndpoints: true), CancellationToken.None);
+
+        Assert.Equal(ProxyRegionRotationOutcome.Rotated, result.Outcome);
+        Assert.Equal(IPAddress.Parse("203.0.113.54"), result.Egress);
+        Assert.Equal(fresh, result.Server);
+        Assert.Empty(claims.FailedTargets);
     }
 
     [Fact]
@@ -193,6 +221,7 @@ public sealed class PiaRegionRotatorTests
         Assert.Equal("0.0.0.0", server.EndpointIp);
         Assert.Equal(2, claims.FailedTargets.Count);
         Assert.Equal(0, recycler.RestartCount);
+        Assert.Null(result.Server);
     }
 
     [Fact]
@@ -717,13 +746,15 @@ public sealed class PiaRegionRotatorTests
             => _server = server;
 
         public HashSet<string> DeadEndpoints { get; } = [];
+        /// <summary>Pinned server address to its (PIA NAT) egress address.</summary>
+        public Dictionary<string, string> NatEgress { get; } = [];
 
         public async Task<IPAddress?> GetAddressAsync(Uri proxyUri, CancellationToken ct)
         {
             if (_server.EndpointIp != "0.0.0.0")
                 return DeadEndpoints.Contains(_server.EndpointIp)
                     ? null
-                    : IPAddress.Parse(_server.EndpointIp);
+                    : IPAddress.Parse(NatEgress.GetValueOrDefault(_server.EndpointIp, _server.EndpointIp));
             if (DeadRegions.Contains(_server.CurrentRegion))
                 return null;
             if (_server.CurrentRegion == "US Las Vegas"

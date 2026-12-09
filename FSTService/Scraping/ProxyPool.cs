@@ -757,6 +757,8 @@ internal sealed class ProxyPool :
                     endpoint.RestartableCooldownFailures = 0;
                     endpoint.CooldownUntil = Max(endpoint.CooldownUntil, DateTimeOffset.UtcNow + _baseCooldown);
                     endpoint.PreferContainerRestart = false;
+                    // A restarted Gluetun drops runtime pins.
+                    endpoint.PinnedServer = null;
                     endpoint.AdvanceGeneration(egress: null);
                     oldInvoker = endpoint.ResetInvoker();
                 }
@@ -909,7 +911,8 @@ internal sealed class ProxyPool :
                     regions,
                     candidateOffset,
                     _regionRotationReconnectInPlace,
-                    _targetEndpoints);
+                    _targetEndpoints,
+                    endpoint.PinnedServer);
                 _stats.RotationsStarted++;
             }
 
@@ -941,15 +944,24 @@ internal sealed class ProxyPool :
                 _stats.RotationMilliseconds += (long)elapsed.TotalMilliseconds;
                 var wasQuarantined = endpoint.CooldownUntil == DateTimeOffset.MaxValue;
                 if (result.Outcome is ProxyRegionRotationOutcome.Rotated
+                        or ProxyRegionRotationOutcome.Restored)
+                    endpoint.PinnedServer = result.Server;
+                if (result.Outcome is ProxyRegionRotationOutcome.Rotated
                         or ProxyRegionRotationOutcome.Restored
-                    && result.Egress is { } adopted
                     && result.Region is { } adoptedRegion)
                 {
-                    RecordKnownServerLocked(adopted, adoptedRegion, now);
-                    if (_knownServers.TryGetValue(adopted, out var adoptedServer))
+                    // PIA egress is NAT-translated: credit the pinned server,
+                    // not the observed egress, so the least-recently-used
+                    // order moves on and no other exit pins it meanwhile.
+                    var credited = result.Server ?? result.Egress;
+                    if (credited is not null)
                     {
-                        adoptedServer.Failures = 0;
-                        adoptedServer.FailedUntil = default;
+                        RecordKnownServerLocked(credited, adoptedRegion, now);
+                        if (_knownServers.TryGetValue(credited, out var adoptedServer))
+                        {
+                            adoptedServer.Failures = 0;
+                            adoptedServer.FailedUntil = default;
+                        }
                     }
                 }
                 if (wasQuarantined
@@ -1127,9 +1139,9 @@ internal sealed class ProxyPool :
     }
 
     /// <summary>
-    /// Learns that <paramref name="address"/> is a server (PIA egress equals the
-    /// server address) of <paramref name="region"/>. A changed region clears
-    /// any failure backoff recorded under the old pair.
+    /// Learns that <paramref name="address"/> is a server of
+    /// <paramref name="region"/>. A changed region clears any failure backoff
+    /// recorded under the old pair.
     /// </summary>
     internal void RecordKnownServer(IPAddress address, string region, DateTimeOffset? usedAt = null)
     {
@@ -1194,13 +1206,17 @@ internal sealed class ProxyPool :
             lists++;
             var regions = new HashSet<string>(
                 servers.Select(server => server.Region), StringComparer.OrdinalIgnoreCase);
+            var listed = servers.Select(server => server.Address).ToHashSet();
             lock (_lock)
             {
                 if (_disposed)
                     return added;
                 foreach (var endpoint in _endpoints.Where(endpoint =>
                     string.Equals(endpoint.ContainerName, container, StringComparison.OrdinalIgnoreCase)))
+                {
                     endpoint.AvailableRegions = regions;
+                    endpoint.ListedServers = listed;
+                }
                 foreach (var server in servers)
                 {
                     if (TryAddSeededServerLocked(server, evictWhenFull: false))
@@ -1549,9 +1565,11 @@ internal sealed class ProxyPool :
 
     /// <summary>
     /// Reserves (as the exit's pending egress) the known server address in a
-    /// qualified region that was used least recently, skipping addresses any
-    /// exit holds or is claiming, addresses inside the rate-limited window,
-    /// addresses still backing off after a failed pin, and
+    /// qualified region with the fewest failed pins, then used least
+    /// recently, skipping addresses any exit holds, is pinned to, or is
+    /// claiming, addresses inside the rate-limited window, addresses still
+    /// backing off after a failed pin, addresses outside the exit's own
+    /// Gluetun server list once that list is known, and
     /// <paramref name="exclude"/>.
     /// </summary>
     internal ProxyEgressTarget? TryReserveTarget(
@@ -1565,17 +1583,23 @@ internal sealed class ProxyPool :
             var now = DateTimeOffset.UtcNow;
             var inUse = InUseEgressLocked(endpointIndex);
             var available = _endpoints[endpointIndex].AvailableRegions;
+            var listed = _endpoints[endpointIndex].ListedServers;
+            if (listed is { Count: 0 })
+                listed = null;
             IPAddress? bestAddress = null;
             KnownServer? best = null;
             foreach (var (address, server) in _knownServers)
             {
                 if (!IsTargetableLocked(address, server, inUse, now)
                     || exclude.Contains(address)
-                    || (available is not null && !available.Contains(server.Region)))
+                    || (available is not null && !available.Contains(server.Region))
+                    || (listed is not null && !listed.Contains(address)))
                     continue;
                 if (best is null
-                    || server.LastUsedAt < best.LastUsedAt
-                    || (server.LastUsedAt == best.LastUsedAt && server.Tiebreak < best.Tiebreak))
+                    || server.Failures < best.Failures
+                    || (server.Failures == best.Failures
+                        && (server.LastUsedAt < best.LastUsedAt
+                            || (server.LastUsedAt == best.LastUsedAt && server.Tiebreak < best.Tiebreak))))
                 {
                     best = server;
                     bestAddress = address;
@@ -1617,6 +1641,8 @@ internal sealed class ProxyPool :
         {
             if (endpoint.KnownEgress is { } known)
                 inUse.Add(known);
+            if (endpoint.PinnedServer is { } pinned)
+                inUse.Add(pinned);
             if (endpoint.Index != reservingIndex && endpoint.PendingEgress is { } pending)
                 inUse.Add(pending);
         }
@@ -2271,6 +2297,14 @@ internal sealed class ProxyPool :
         /// region its list lacks, and each container's list differs.
         /// </summary>
         public HashSet<string>? AvailableRegions { get; set; }
+        /// <summary>
+        /// Server addresses in this exit's own Gluetun server list; targets
+        /// are drawn only from it when known, so exits with disjoint lists
+        /// never pin the same server.
+        /// </summary>
+        public HashSet<IPAddress>? ListedServers { get; set; }
+        /// <summary>The server this exit's tunnel is pinned to, if known.</summary>
+        public IPAddress? PinnedServer { get; set; }
         public IPAddress? PendingEgress { get; set; }
         public DateTimeOffset EgressObservedAt { get; set; }
 
