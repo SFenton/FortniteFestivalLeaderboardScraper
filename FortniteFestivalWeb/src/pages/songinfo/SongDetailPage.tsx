@@ -128,7 +128,7 @@ export default function SongDetailPage() {
   }, []);
   /* v8 ignore stop */
   const {
-    state: { songs },
+    state: { songs, isLoading: songsLoading },
   } = useFestival();
   const { player } = useTrackedPlayer();
   const { profile } = useSelectedProfile();
@@ -144,6 +144,7 @@ export default function SongDetailPage() {
   // Ingested after the current publication: no published leaderboard data
   // exists yet, so publication-bound reads are skipped and render empty.
   const awaitingPublication = song?.awaitingPublication === true;
+  const skipPublishedReads = awaitingPublication || (!song && !songsLoading);
   const configuredInstruments = visibleInstruments(settings);
   const activeInstruments = useMemo(
     () => song ? configuredInstruments.filter((instrument) => serverSongSupportsInstrument(song, instrument)) : configuredInstruments,
@@ -234,14 +235,14 @@ export default function SongDetailPage() {
   });
 
   const scoreHistory = scoreHistoryQuery.data ?? [];
-  const scoreHistoryReady = !selectedAccountId || awaitingPublication || !scoreHistoryQuery.isPending;
+  const scoreHistoryReady = !selectedAccountId || skipPublishedReads || !scoreHistoryQuery.isPending;
   const instrumentData = useMemo<Record<InstrumentKey, InstrumentData>>(() => {
     const error = queryErrorMessage(leaderboardsQuery.error);
     const nextData = Object.fromEntries(
       INSTRUMENT_KEYS.map((key) => [key, {
         entries: [],
-        loading: leaderboardsQuery.isPending && !awaitingPublication,
-        error: awaitingPublication ? null : error,
+        loading: leaderboardsQuery.isPending && !skipPublishedReads,
+        error: skipPublishedReads ? null : error,
       }]),
     ) as unknown as Record<InstrumentKey, InstrumentData>;
 
@@ -258,12 +259,12 @@ export default function SongDetailPage() {
       }
     }
     return nextData;
-  }, [leaderboardsQuery.data, leaderboardsQuery.error, leaderboardsQuery.isPending, awaitingPublication]);
+  }, [leaderboardsQuery.data, leaderboardsQuery.error, leaderboardsQuery.isPending, skipPublishedReads]);
   const bandData = useMemo<Record<PlayerBandType, SongBandData>>(() => {
     const error = queryErrorMessage(bandLeaderboardsQuery.error);
     const nextData = createSongBandData(
-      bandLeaderboardsQuery.isPending && !awaitingPublication,
-      awaitingPublication ? null : error,
+      bandLeaderboardsQuery.isPending && !skipPublishedReads,
+      skipPublishedReads ? null : error,
     );
     for (const band of bandLeaderboardsQuery.data?.bands ?? []) {
       const bandType = band.bandType as PlayerBandType;
@@ -280,13 +281,13 @@ export default function SongDetailPage() {
       }
     }
     return nextData;
-  }, [bandLeaderboardsQuery.data, bandLeaderboardsQuery.error, bandLeaderboardsQuery.isPending, awaitingPublication]);
+  }, [bandLeaderboardsQuery.data, bandLeaderboardsQuery.error, bandLeaderboardsQuery.isPending, skipPublishedReads]);
   const showLeaderboardEntryTotals = leaderboardsQuery.data?.showLeaderboardEntryTotals === true
     || bandLeaderboardsQuery.data?.showLeaderboardEntryTotals === true;
   const selectedMemberScores: SelectedMemberSongScore[] = selectedMemberScoresQuery.data?.scores ?? [];
   const selectedMemberScoresReady = selectedBandMemberAccountIds.length === 0
     || activeInstruments.length === 0
-    || awaitingPublication
+    || skipPublishedReads
     || !selectedMemberScoresQuery.isPending;
   const mountedWithRemoteDataRef = useRef(
     !!leaderboardsQuery.data
