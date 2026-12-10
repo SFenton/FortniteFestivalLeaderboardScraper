@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: operations
-last_verified: 2026-09-27
-last_verified_commit: 0e06e61e
+last_verified: 2026-12-09
+last_verified_commit: 7f91c282
 sources:
   - FSTService/Program.cs
   - FSTService/ScraperOptions.cs
@@ -191,8 +191,12 @@ candidate after a short settle. Neither a `running` control response, Docker
 
 #### Targeted server selection
 
-A PIA exit's egress address is the address of the OpenVPN server it connected
-to (verified on 2026-10-04 on live exits), and Gluetun's control API accepts
+On 2026-10-04 a PIA exit's egress address was the address of the OpenVPN
+server it connected to. Since the December 2026 server migration it is a
+separate NAT address (a pin to `145.63.172.133` egressed as
+`158.173.185.223`), so the worker tracks the pinned server and the observed
+egress separately (see [December 2026](#december-2026-port-1198-withdrawal-and-one-session-per-server)).
+Gluetun's control API accepts
 `server_selection.openvpn.endpoint_ip`: with a region selector it connects to
 exactly that server, using the server's own name for TLS verification, in
 about 3 seconds (8/8 on a disposable clone across two regions). `0.0.0.0`
@@ -203,13 +207,18 @@ successful refreshes needed about 15,000 more rejected or failed candidates
 refresh averaged about 10 seconds.
 
 With `ProxyRegionRotationTargetEndpoints`, the pool keeps a catalog of known
-server addresses per region, learned from verified refreshes and from new
-candidate egress rejected only as rate-limited or peer-held (never from a
-merely unchanged egress). Each attempt first reserves, as the exit's pending
-egress, the least recently used catalog address in a qualified region that no
-exit holds or claims, that is outside the rate-limited window, and that is not
-backing off after a failed pin (10 minutes, doubling to 6 hours; a verified
-use or a corrected region clears it). With
+server addresses per region, learned from verified refreshes (the pinned
+server when there is one, otherwise the egress) and from new candidate egress
+rejected only as rate-limited or peer-held (never from a merely unchanged
+egress). Each attempt first reserves, as the exit's pending egress, a catalog
+address in a qualified region that no exit holds, claims, or is pinned to,
+that is outside the rate-limited window, that is not backing off after a
+failed pin (10 minutes, doubling to 6 hours; a verified use or a corrected
+region clears it), and, once the exit's own server list has been seeded, that
+is in that list. Candidates with fewer consecutive failed pins come first,
+then the least recently used. A pin counts as failed only when its tunnel
+yields no egress at all; a NAT egress rejected as rate-limited or peer-held
+is a normal candidate rejection, not a server failure. With
 `ProxyRegionRotationTargetMinRestSeconds`, a target must also have been
 unused for that long. Equally rested servers (for example never-used seeded
 ones) are chosen in random order. The attempt pins the exit to that server
@@ -427,6 +436,90 @@ make US Las Vegas, CA Toronto, or Switzerland connect: OpenVPN TLS key
 negotiation still failed. The in-tunnel updater also times out reaching PIA's
 server list.
 
+#### December 2026: port 1198 withdrawal and one session per server
+
+From 2026-12-02 leaderboard fetch rose from about 35 to about 160 minutes
+with no FST release. On 2026-12-09 (scrape `2360`) the worker reported
+`exits selectable=9–11 quarantined=63–65 knownEgress=12–13/75`. Docker
+showed 14–17 healthy exits, and in one hour the exits logged 77 OpenVPN
+`Initialization Sequence Completed` lines against 5,638
+`TLS key negotiation failed` lines (`read UDPv4 [EHOSTUNREACH]`).
+
+Findings (read-only UDP OpenVPN reset probes from the host plus disposable
+spare Gluetun clones with ipify only):
+
+- **PIA stopped answering UDP 1198**, the port of Gluetun's `normal`
+  encryption preset. Of 432 addresses in a freshly generated list for the
+  eight rotation regions, 31 replied on 1198 and 354 on 8080. PIA's
+  advertised UDP ports (8080, 853, 123, 53) require the `strong` preset
+  (RSA-4096 CA); a strong/8080 clone connected 20 of 20 pins.
+- **PIA moved its servers to new address ranges.** A random sample of 80
+  worker-catalog addresses outside the fresh list's prefixes replied on
+  neither port (0/80), and the worker's 5,540-address catalog was about 85%
+  stale. The Gluetun image's embedded list (image built 2026-11-07) and the
+  containers' updater copies were stale too.
+- **Egress is now a NAT address** unrelated to the server address. The
+  worker recorded the egress as the server and never touched the pinned
+  server's last-use time, so the same least-recently-used server was
+  re-pinned to several exits (four on one address). The in-use exclusion
+  compared egress against server addresses and never matched.
+- **PIA drops one of two concurrent sessions on one server address.**
+  After switching to strong/8080 with a shared list, exits logged
+  `Inactivity timeout (--ping-restart)` about every two minutes plus
+  `AEAD Decrypt error` (111 kicks across 38 exits in 7 minutes). Exits sharing
+  a server address were kicked 31 of 34 times, exits alone on theirs 5 of 12.
+  The one same-name, different-address pair stayed up, so the limit is per
+  address. A pin outside the container's list succeeds (HTTP 200); a region
+  missing from it returns 400.
+
+Recovery (operator-approved, Gluetun containers only; `fstworker` and
+`fstservice` were not restarted):
+
+1. In the production overlay's `x-pia-env` anchor, set
+   `PRIVATE_INTERNET_ACCESS_OPENVPN_ENCRYPTION_PRESET` to
+   `${PIA_OPENVPN_ENCRYPTION_PRESET:-strong}`, `OPENVPN_ENDPOINT_PORT` to
+   `${PIA_OPENVPN_ENDPOINT_PORT:-8080}`, and `UPDATER_PERIOD` to
+   `${PIA_UPDATER_PERIOD:-0}`. The backup is
+   `docker-compose.pia-30.yml.pre-pia-recovery-20261209`.
+2. Generate a fresh list with the image's updater on the host network
+   (`update -providers "private internet access"` with
+   `STORAGE_SERVERS_DIRECTORY_PATH=/gluetun/servers` and an output volume).
+3. Probe every address of the exits' static regions with a UDP OpenVPN hard
+   reset on port 8080 and keep only those that reply (490 of 601).
+4. Partition them so that no address belongs to two exits: each exit gets up
+   to three addresses of its static region, and leftover addresses in the
+   eight rotation regions are spread round-robin over the other exits.
+5. Recreate each exit with `up --no-start --no-deps --force-recreate`, copy
+   the full storage directory and then that exit's partition into
+   `/gluetun/servers/private internet access.json`, and start it. The storage
+   manifest uses absolute paths, so a plain recreate silently falls back to
+   the stale image list; `docker restart` keeps the injected list.
+6. Keep `UPDATER_PERIOD` at `0`, so the 24-hour in-tunnel updater cannot
+   overwrite the disjoint lists. With the updater off, repeat steps 2–5 when
+   PIA moves servers again.
+
+The scripts, probe, and per-exit lists are on the FST drive under
+`fst-data/ops/pia-recovery-20261209/` (no credentials).
+
+Results at 18:57Z, after both rollouts:
+
+- Docker: 75 of 75 healthy.
+- ipify through each exit's proxy: 72 of 75, with no shared server address and
+  no duplicate egress.
+- Kicks: 2 inactivity timeouts and 0 AEAD errors across 75 exits in the
+  6 minutes after the disjoint rollout.
+- The running worker's quarantine retries readmitted exits without a restart:
+  `exits selectable=62 cooling=1 quarantined=12 knownEgress=64/75`.
+
+The worker fix tracks each exit's pinned server and keeps it out of every
+other exit's targets. It credits and rests the server rather than the NAT
+egress, and fails a pin only when it yields no egress. It also restricts
+targets to the exit's own seeded list (disjoint in production) and ranks
+fewer failed pins first. A worker built with it no longer depends on the
+stale catalog to avoid shared servers. Unpinned refreshes still learn their
+NAT egress as a catalog address; a seeded exit never targets such an entry
+because it is not in the exit's own list.
+
 ## Self-heal boundary
 
 Repeated tunnel-level transport failures can restart the aligned container
@@ -498,7 +591,7 @@ and do not enable or target the worker profile.
 | Root template | Four core services; proxy examples inactive |
 | `deploy/` template | Four optional AirVPN Gluetun endpoints |
 | Production base | Core services plus a larger provider pool |
-| Standard PIA overlay | 60 canonical services and 50 effective aligned endpoints as of 2026-10-04 (30 effective on 2026-10-03, 24 on 2026-09-26) |
+| Standard PIA overlay | 75 effective aligned endpoints; since 2026-12-09 OpenVPN `strong` preset on UDP 8080, updater off, disjoint per-exit server lists (60 canonical / 50 effective on 2026-10-04) |
 | Optional expansion overlays | Additional endpoints/recovery variants owned by the production project |
 
 The PIA guard requires the overlay filename `docker-compose.pia-30.yml` (a
@@ -585,8 +678,10 @@ reached only 21–30 of the 51–96 addresses in the image's server list. Each
 container's runtime server list (refreshed by `UPDATER_PERIOD`) differs; one
 from 2026-09-27 shared only 135 of its 775 qualified-region addresses with the
 image's 658, and the scrape reached 1,046 distinct server addresses in total.
-A pin works for an address absent from the container's own list (6/6), so a
-learned catalog is valid for every exit. Exit containers stayed negligible:
+A pin works for an address absent from the container's own list (6/6, and
+again on 2026-12-09), but since 2026-12-09 a seeded exit is offered only
+addresses in its own list, because production lists are disjoint so that no
+two exits share a PIA server. Exit containers stayed negligible:
 50 Gluetun containers used about 2.3 GiB and about half of one CPU in total
 during acquisition.
 

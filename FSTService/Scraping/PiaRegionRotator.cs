@@ -24,13 +24,21 @@ internal enum ProxyRegionRotationOutcome
     Unsafe,
 }
 
+/// <param name="Server">
+/// The server address the tunnel is left pinned to, or <c>null</c> when
+/// Gluetun selected the server itself. PIA egress is not the server address.
+/// </param>
 internal readonly record struct ProxyRegionRotationResult(
     ProxyRegionRotationOutcome Outcome,
     IPAddress? Egress = null,
     string? Region = null,
-    int Attempts = 0);
+    int Attempts = 0,
+    IPAddress? Server = null);
 
-/// <summary>A known PIA server address (which is also its egress) and its region.</summary>
+/// <summary>
+/// A known PIA server address and its region. Since December 2026 PIA egress
+/// is NAT-translated, so the server address is not the egress.
+/// </summary>
 internal readonly record struct ProxyEgressTarget(IPAddress Address, string Region);
 
 /// <summary>
@@ -69,7 +77,8 @@ internal sealed record ProxyRegionRotationRequest(
     IReadOnlyList<string> Regions,
     int CandidateOffset,
     bool ReconnectInPlace,
-    bool TargetEndpoints = false);
+    bool TargetEndpoints = false,
+    IPAddress? PinnedServer = null);
 
 internal interface IProxyRegionRotator
 {
@@ -250,6 +259,7 @@ internal sealed class PiaRegionRotator : IProxyRegionRotator
         // A pinned endpoint makes an in-place reconnect return to the same
         // server, so random fallbacks clear the pin instead.
         var pinned = request.TargetEndpoints && current.Pinned;
+        IPAddress? pinnedServer = pinned ? request.PinnedServer : null;
         var tried = new List<IPAddress>();
         var fallback = 0;
         var attempts = 0;
@@ -305,11 +315,14 @@ internal sealed class PiaRegionRotator : IProxyRegionRotator
                         // Gluetun may have applied the pin before the request
                         // failed; assume it did unless the settings say otherwise.
                         pinned = true;
+                        pinnedServer = failed.Address;
                     }
                     if (await TryGetSelectionAsync(tunnel.ControlUri, overall.Token) is { } after)
                     {
                         runtimeRegion = after.Region;
                         pinned = request.TargetEndpoints && after.Pinned;
+                        if (!pinned)
+                            pinnedServer = null;
                     }
                     continue;
                 }
@@ -325,11 +338,14 @@ internal sealed class PiaRegionRotator : IProxyRegionRotator
                         {
                             request.Claims.ReportTargetFailed(failed.Address);
                             pinned = true;
+                            pinnedServer = failed.Address;
                         }
                         if (await TryGetSelectionAsync(tunnel.ControlUri, overall.Token) is { } after)
                         {
                             runtimeRegion = after.Region;
                             pinned = after.Pinned;
+                            if (!pinned)
+                                pinnedServer = null;
                         }
                     }
                     continue;
@@ -338,6 +354,7 @@ internal sealed class PiaRegionRotator : IProxyRegionRotator
                 runtimeRegion = candidate;
                 if (request.TargetEndpoints)
                     pinned = target is not null;
+                pinnedServer = target?.Address;
                 using var attempt = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
                 attempt.CancelAfter(_attemptTimeout);
                 var observed = new StrongBox<IPAddress?>();
@@ -368,12 +385,12 @@ internal sealed class PiaRegionRotator : IProxyRegionRotator
                         originalRegion, candidate,
                         (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds,
                         attempts);
-                    return new(ProxyRegionRotationOutcome.Rotated, verified, candidate, attempts);
+                    return new(ProxyRegionRotationOutcome.Rotated, verified, candidate, attempts, pinnedServer);
                 }
 
-                // Reaching the targeted address but rejecting it is not a
-                // server failure; no egress (or another address) is.
-                if (target is { } missed && !missed.Address.Equals(observed.Value))
+                // A pinned server that produced a (rejected) egress works: PIA
+                // NATs egress, so only a missing egress is a server failure.
+                if (target is { } missed && observed.Value is null)
                     request.Claims.ReportTargetFailed(missed.Address);
 
                 _log.LogDebug(
@@ -410,7 +427,8 @@ internal sealed class PiaRegionRotator : IProxyRegionRotator
         try
         {
             var restored = await RestoreAsync(
-                tunnel, originalRegion, runtimeRegion, pinned, request, recoveryDeadline.Token);
+                tunnel, originalRegion, runtimeRegion, pinned, pinned ? pinnedServer : null,
+                request, recoveryDeadline.Token);
             if (restored is { } result)
                 return result with { Attempts = attempts };
         }
@@ -457,6 +475,7 @@ internal sealed class PiaRegionRotator : IProxyRegionRotator
         string originalRegion,
         string runtimeRegion,
         bool pinned,
+        IPAddress? pinnedServer,
         ProxyRegionRotationRequest request,
         CancellationToken ct)
     {
@@ -476,7 +495,7 @@ internal sealed class PiaRegionRotator : IProxyRegionRotator
                     _log.LogInformation(
                         "PIA proxy {Container} kept its working {Region} tunnel after rejected candidates.",
                         tunnel.ContainerName, runtimeRegion);
-                    return new(ProxyRegionRotationOutcome.Restored, current, runtimeRegion);
+                    return new(ProxyRegionRotationOutcome.Restored, current, runtimeRegion, Server: pinnedServer);
                 }
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
