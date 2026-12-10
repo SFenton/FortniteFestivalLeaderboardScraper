@@ -343,7 +343,7 @@ from the `1510` boundary (`159dbe28`), all now merged. The worker env adds:
   `docker compose ... --profile worker up -d --no-deps fstworker`, as in
   November. Rollback: restore the `*.pre-1a135cb4` copies of both Compose
   files.
-- Scrapes `2348` to `2350`, `2353` to `2355` and `2357` to `2359` failed in
+- Scrapes `2348` to `2350`, `2353` to `2355`, and `2357` to `2360` failed in
   `post_process` with `OutOfMemoryException` in
   `RankingsCalculator.ComputeCompositeRankings`. The worker cgroup showed
   `memory.peak` at the 12 GiB limit, `memory.events max` 633, `oom_kill` 0
@@ -353,9 +353,26 @@ from the `1510` boundary (`159dbe28`), all now merged. The worker env adds:
   structures on top of 3.2 GiB of loaded ranking data. The pass sat just at
   the limit, and ranking rows grow about 0.5% a month, so runs failed
   intermittently and then every time. The compact composite builder
-  ([derived ranking memory](../components/worker.md#derived-ranking-memory))
-  fixes this but is not deployed yet. Until it is, `fstworker` runs
-  `1a135cb4` and can keep failing in `post_process`.
+  ([derived ranking memory](../components/worker.md#derived-ranking-memory),
+  #244) resolved this: scrape `2361` completed all ranking phases at 5.07 GiB
+  peak container memory and published cleanly.
+- Since 2026-12-10 04:22Z the worker and API run `18980d6d` (#244 + #245),
+  pinned as `ghcr.io/sfenton/fstservice@sha256:79e06a18…` in the `fstservice`
+  service of `docker-compose.yml` and the `fstworker` service of
+  `docker-compose.pia-30.yml`, after an interim local verification build
+  (`9bcc6f85`) proved the OOM fix on scrape `2361`. All 75 PIA exits were
+  restarted in batches with expanded 60-region disjoint server lists (1,585
+  probe-verified UDP 8080 IPs; `pg1-fstworker.env` backed up as
+  `pg1-fstworker.env.pre-region-expansion-20261209`), and
+  `PIA_MAX_REQUESTS_PER_SECOND` was set to `70` in `.env` to stay below
+  Epic's ~72.5 req/s aggregate non-HTML rate limit after scrapes `2362`
+  (`incomplete=9`) and `2363` (`incomplete=2`) hit 4-attempt retry exhaustion
+  at 800 RPS. Both `fstservice` (`/readyz` 200) and `fstworker`
+  (`fst-worker-compose-guard.sh --recreate`: `healthy=75 unique_egress=75
+  dns=75 control=75 max_rps=70`) started cleanly, and scrape `2364` ran past
+  21,500 requests with 0 HTTP 429s and 0 rotations. Rollback: restore the
+  `*.pre-18980d6d` copies of `.env`, `docker-compose.yml`, and
+  `docker-compose.pia-30.yml`.
 
 Check the running image's
 `org.opencontainers.image.revision` label before deploying a master image:

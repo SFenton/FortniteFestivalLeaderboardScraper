@@ -467,11 +467,25 @@ internal sealed class ProxyPool :
             var now = DateTimeOffset.UtcNow;
             endpoint.Failures++;
             _stats.RateLimited++;
-            if (mediaType is not null
-                && mediaType.Contains("html", StringComparison.OrdinalIgnoreCase))
+            var isHtmlEdgeRateLimit = mediaType is not null
+                && mediaType.Contains("html", StringComparison.OrdinalIgnoreCase);
+            if (isHtmlEdgeRateLimit)
                 _stats.RateLimitedHtml++;
             if (retryAfter is { } positive && positive > TimeSpan.Zero)
                 endpoint.RetryAfterUntil = Max(endpoint.RetryAfterUntil, AddCooldownSafely(now, positive));
+
+            // On a refresh-enabled pool, an explicitly non-HTML 429 (e.g. JSON or
+            // API-gateway throttle rather than an HTML edge block) indicates an
+            // aggregate/account limit rather than a burned exit IP. Honor any
+            // explicit Retry-After, but do not burn the egress, bench the exit for
+            // the full base cooldown, or churn VPN tunnels.
+            if (_regionRotationEnabled && mediaType is not null && !isHtmlEdgeRateLimit)
+            {
+                if (retryAfter is { } explicitDelay && explicitDelay > TimeSpan.Zero)
+                    CoolDown(endpoint, ProxyFailureKind.RateLimited, explicitDelay);
+                return;
+            }
+
             if (endpoint.KnownEgress is { } egress && _burnedEgressTtl > TimeSpan.Zero)
                 _rateLimitedEgress[egress] = now;
             CoolDown(

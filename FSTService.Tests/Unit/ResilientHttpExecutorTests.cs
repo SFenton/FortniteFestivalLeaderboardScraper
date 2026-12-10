@@ -644,6 +644,55 @@ public sealed class ResilientHttpExecutorTests
         Assert.Equal(expectedSends, sends);
     }
 
+    [Fact]
+    public async Task SendAsync_MaxRateLimitRetries_ExtendsNonHtml429BudgetWithoutExtending5xx()
+    {
+        var (executor, handler) = CreateExecutor();
+        // 3 consecutive non-HTML 429s followed by 200 OK (exceeds maxRetries=1, within maxRateLimitRetries=4)
+        for (int i = 0; i < 3; i++)
+        {
+            var limited = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("""{"errorCode":"errors.com.epicgames.common.throttled"}""", System.Text.Encoding.UTF8, "application/json"),
+            };
+            limited.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMilliseconds(10));
+            handler.EnqueueResponse(limited);
+        }
+        handler.EnqueueJsonOk("""{"result":"ok"}""");
+
+        using var okRes = await executor.SendAsync(
+            MakeRequest, maxRetries: 1, label: "non-html-429-extended", maxRateLimitRetries: 4);
+        Assert.Equal(HttpStatusCode.OK, okRes.StatusCode);
+        Assert.Equal(4, handler.Requests.Count);
+
+        // Verify 500 still respects maxRetries=1 (2 total sends), not maxRateLimitRetries=4
+        var (executor500, handler500) = CreateExecutor();
+        for (int i = 0; i < 5; i++)
+            handler500.EnqueueError(HttpStatusCode.InternalServerError, "boom");
+
+        using var errRes = await executor500.SendAsync(
+            MakeRequest, maxRetries: 1, label: "500-stays-capped", maxRateLimitRetries: 4);
+        Assert.Equal(HttpStatusCode.InternalServerError, errRes.StatusCode);
+        Assert.Equal(2, handler500.Requests.Count);
+    }
+
+    [Fact]
+    public async Task SendAsync_Terminal429_SampledDiagnosticPreservesResponseBody()
+    {
+        var (executor, handler) = CreateExecutor();
+        var bodyJson = """{"errorCode":"errors.com.epicgames.common.throttled","numericErrorCode":1041,"originatingService":"events"}""";
+        handler.EnqueueResponse(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Content = new StringContent(bodyJson, System.Text.Encoding.UTF8, "application/json"),
+        });
+
+        using var response = await executor.SendAsync(
+            MakeRequest, maxRetries: 0, label: "429-diag-body-preserve");
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
+        Assert.Equal(bodyJson, await response.Content.ReadAsStringAsync());
+    }
+
     private sealed class DeferringRotator : IProxyRegionRotator
     {
         public Task<ProxyRegionRotationResult> RotateAsync(

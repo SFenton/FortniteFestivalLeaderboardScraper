@@ -17,6 +17,7 @@ public abstract class PageFetcherBase<TEntry>
 {
     private const string EventsBase = "https://events-public-service-live.ol.epicgames.com";
     private const int MaxRetries = 3;
+    private const int MaxRateLimitRetries = 10;
 
     protected readonly ResilientHttpExecutor Executor;
     protected readonly SharedDopPool Pool;
@@ -151,7 +152,8 @@ public abstract class PageFetcherBase<TEntry>
                     await Pool.Limiter
                         .AcquireRateTokenAsync(ct);
                 }
-                res = await Executor.SendAsync(CreateRequest, Pool.Limiter, label, MaxRetries, ct);
+                res = await Executor.SendAsync(
+                    CreateRequest, Pool.Limiter, label, MaxRetries, ct, maxRateLimitRetries: MaxRateLimitRetries);
             }
             catch (HttpRequestException ex)
             {

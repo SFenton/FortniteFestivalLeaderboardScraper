@@ -96,7 +96,11 @@ namespace FortniteFestival.Core.Scraping
 #pragma warning restore CS8632
         private readonly int _rateBucketIntervalMs;
         private readonly int _tokensPerTick;
+        private readonly int _remainderTokensPerTick;
+        private readonly int _maxRateBucketTokens;
         private readonly int _maxRequestsPerSecond;
+        private readonly object _rateBucketLock = new object();
+        private int _rateBucketRemainder;
 
         /// <summary>Current effective DOP.</summary>
         public int CurrentDop
@@ -160,21 +164,34 @@ namespace FortniteFestival.Core.Scraping
             {
                 if (_maxRequestsPerSecond >= DefaultRateBucketTicksPerSecond)
                 {
-                    // High RPS: standard 50ms interval, multiple tokens per tick
+                    // High RPS: standard 50ms interval, exact average via remainder accumulation
                     _rateBucketIntervalMs = DefaultRateBucketIntervalMs;
                     _tokensPerTick = _maxRequestsPerSecond / DefaultRateBucketTicksPerSecond;
+                    _remainderTokensPerTick = _maxRequestsPerSecond % DefaultRateBucketTicksPerSecond;
+                    _maxRateBucketTokens = _tokensPerTick + (_remainderTokensPerTick > 0 ? 1 : 0);
                 }
                 else
                 {
                     // Low RPS (<20): 1 token per stretched interval
                     _tokensPerTick = 1;
+                    _remainderTokensPerTick = 0;
+                    _maxRateBucketTokens = 1;
                     _rateBucketIntervalMs = 1000 / _maxRequestsPerSecond;
                 }
-                _rateBucket = new SemaphoreSlim(_tokensPerTick, _tokensPerTick);
+                _rateBucket = new SemaphoreSlim(_maxRateBucketTokens, _maxRateBucketTokens);
                 _rateBucketTimer = new Timer(RefillRateBucket, null, _rateBucketIntervalMs, _rateBucketIntervalMs);
-                _log.LogInformation(
-                    "Rate limiter active: {MaxRps} req/s ({TokensPerTick} tokens every {IntervalMs}ms)",
-                    _maxRequestsPerSecond, _tokensPerTick, _rateBucketIntervalMs);
+                if (_remainderTokensPerTick > 0)
+                {
+                    _log.LogInformation(
+                        "Rate limiter active: {MaxRps} req/s ({MinTokens}-{MaxTokens} tokens every {IntervalMs}ms)",
+                        _maxRequestsPerSecond, _tokensPerTick, _maxRateBucketTokens, _rateBucketIntervalMs);
+                }
+                else
+                {
+                    _log.LogInformation(
+                        "Rate limiter active: {MaxRps} req/s ({TokensPerTick} tokens every {IntervalMs}ms)",
+                        _maxRequestsPerSecond, _tokensPerTick, _rateBucketIntervalMs);
+                }
             }
 
             // ── Periodic health logging (every 60 s when active) ──
@@ -226,15 +243,34 @@ namespace FortniteFestival.Core.Scraping
             }
         }
 
+        private int NextRateBucketTickTokens()
+        {
+            int tokens = _tokensPerTick;
+            if (_remainderTokensPerTick > 0)
+            {
+                lock (_rateBucketLock)
+                {
+                    _rateBucketRemainder += _remainderTokensPerTick;
+                    if (_rateBucketRemainder >= DefaultRateBucketTicksPerSecond)
+                    {
+                        _rateBucketRemainder -= DefaultRateBucketTicksPerSecond;
+                        tokens++;
+                    }
+                }
+            }
+            return tokens;
+        }
+
         private void RefillRateBucket(object state)
         {
             if (_rateBucket == null) return;
 
-            // Release up to _tokensPerTick, but don't exceed the semaphore maximum.
+            int tokensThisTick = NextRateBucketTickTokens();
+            // Release up to tokensThisTick, but don't exceed the semaphore maximum.
             // Timer callbacks can overlap when the thread pool is saturated, so two
             // threads may both read CurrentCount, both compute toRelease > 0, and
             // both call Release() — the second hits SemaphoreFullException. Catch it.
-            int toRelease = Math.Min(_tokensPerTick, _tokensPerTick - _rateBucket.CurrentCount);
+            int toRelease = Math.Min(tokensThisTick, _maxRateBucketTokens - _rateBucket.CurrentCount);
             if (toRelease > 0)
             {
                 try

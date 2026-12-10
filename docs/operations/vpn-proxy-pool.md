@@ -304,16 +304,21 @@ A rotated exit is immediately selectable (its old cooldown belonged to the
 spent egress); an explicit `Retry-After` is still honored. While refresh is
 enabled, an HTML edge 429 on a proxied request is handled per exit and is not
 reported to the adaptive concurrency limiter; otherwise the expected ~3% of
-per-IP 429s pins global DOP at its floor. JSON 429s (which may be account
-scoped) still reduce DOP.
+per-IP 429s pins global DOP at its floor. Non-HTML 429s (which indicate an
+aggregate or account-level throttle rather than a burned exit IP) still reduce
+global DOP, honor any explicit `Retry-After`, and do not burn egress, apply
+the 45-second exit cooldown, or trigger VPN tunnel rotation.
 
 Those per-exit edge 429s also have their own retry budget (12 retries, each
 routed to another exit) before they consume the caller's status-retry budget.
-Leaderboard pages allow four status attempts; at a 3–5% edge-429 rate, four
-consecutive 429s on one page is roughly a once-per-scrape event across
-hundreds of thousands of pages, and the scope-completeness gate then fails
-the whole scrape (scrape `1438`: two pages, `incomplete=2`). JSON 429s and 5xx
-responses keep the original budget.
+Leaderboard pages allow four status attempts for 5xx/409 responses (`MaxRetries
+= 3`) and up to 10 retries (`MaxRateLimitRetries = 10`) with capped exponential
+backoff and jitter for non-HTML HTTP 429 responses so transient aggregate rate
+limits do not drop pages and fail `scope_completeness` (scrapes `2362` and
+`2363`). `ResilientHttpExecutor` also logs a sampled (once per 60 seconds)
+sanitized HTTP 429 diagnostic carrying `Content-Type`, `Retry-After`, and JSON
+Epic error metadata fields (`errorCode`, `numericErrorCode`,
+`originatingService`) without leaking headers, tokens, or raw bodies.
 
 HTTP 409 responses are retried like 5xx (same budget, routed to another exit,
 not counted by the adaptive limiter). Epic's edge returns them as HTML pages
@@ -519,6 +524,30 @@ fewer failed pins first. A worker built with it no longer depends on the
 stale catalog to avoid shared servers. Unpinned refreshes still learn their
 NAT egress as a catalog address; a seeded exit never targets such an entry
 because it is not in the exit's own list.
+
+#### December 2026: aggregate non-HTML 429 ceiling and exact RPS pacing
+
+Expanding the disjoint per-exit lists from 8 rotation regions (368 IPs) to
+60 fast UDP 8080 regions (1,585 disjoint IPs, artifacts under
+`fst-data/ops/pia-region-egress-20261209/` and
+`fst-data/ops/pia-region-expansion-20261209/`) quadrupled successful rotations
+from ~21/min to 80–115/min with 0 failed pins, yet sustained throughput on
+scrapes `2362` and `2363` stayed flat near **~4,310–4,380 ok/min (~72.5
+req/s)** with `html=0` non-HTML 429s hitting fresh cross-region tunnels within
+seconds of rotation. Faster rotation doubled the non-HTML 429 rate from ~3.1%
+to ~6.5–7%, causing 4-attempt retry exhaustion (`incomplete=9` on scrape
+`2362`, `incomplete=2` on scrape `2363`).
+
+Lowering `PIA_MAX_REQUESTS_PER_SECOND` to `70` on `18980d6d` dropped scrape
+`2364` to **0 HTTP 429s, 0 rotations, 0 ms lease wait, and 75/75 selectable
+exits** across 21,500+ requests, confirming the ~72.5 req/s ceiling is
+aggregate rather than per-IP. Because `AdaptiveConcurrencyLimiter` previously
+truncated `maxRequestsPerSecond / 20` via integer division on 50 ms ticks
+(turning `70` into `60 req/s`), the token bucket now uses remainder
+accumulation across 50 ms ticks so any configured RPS `>= 20` averages to the
+exact target rate. Non-HTML 429s on a refresh-enabled pool no longer burn
+egress or trigger tunnel rotation, and leaderboard page fetches now retry
+non-HTML 429s up to 10 times with capped exponential backoff.
 
 ## Self-heal boundary
 

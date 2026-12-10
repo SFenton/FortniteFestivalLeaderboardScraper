@@ -379,6 +379,25 @@ public class AdaptiveConcurrencyLimiterTests : IDisposable
     }
 
     [Fact]
+    public async Task MaxRequestsPerSecond_NonMultipleOf20_DoesNotTruncateToLowerBucket()
+    {
+        // 35 RPS previously truncated via integer division (35 / 20 = 1 token / 50ms = 20 RPS).
+        // With remainder accumulation, acquiring 25 tokens takes ~700ms instead of ~1200ms.
+        _limiter = new AdaptiveConcurrencyLimiter(16, 4, 64, _log, maxRequestsPerSecond: 35);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < 25; i++)
+            await _limiter.AcquireRateTokenAsync(cts.Token);
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds < 1050,
+            $"Expected 25 tokens at 35 RPS to finish well under 1050ms (20 RPS truncation would take ~1200ms), actual {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds >= 450,
+            $"Expected 25 tokens at 35 RPS to remain rate-limited (>= 450ms), actual {sw.ElapsedMilliseconds}ms");
+    }
+
+    [Fact]
     public async Task MaxRequestsPerSecond_CoexistsWithAimd()
     {
         // Rate-limited + AIMD: report successes, DOP should still increase
