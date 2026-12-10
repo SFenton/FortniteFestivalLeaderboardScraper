@@ -162,7 +162,7 @@ public sealed class PublicationPathPromotionTests : IDisposable
     }
 
     [Fact]
-    public async Task Staged_promotion_requires_a_rebuilt_canonical_songs_cache()
+    public async Task Staged_promotion_requires_rebuilt_cached_responses()
     {
         await SeedCatalogAsync("song-a");
         var scrapeId = Db.StartScrapeRun();
@@ -182,7 +182,7 @@ public sealed class PublicationPathPromotionTests : IDisposable
                 scrapeId,
                 promoteCachedResponses: false));
         Assert.Contains(
-            "canonical songs cache must be rebuilt",
+            "response cache must be rebuilt",
             failure.Message,
             StringComparison.Ordinal);
     }
@@ -363,7 +363,7 @@ public sealed class PublicationPathPromotionTests : IDisposable
     }
 
     [Fact]
-    public async Task Preparation_rejects_a_songs_cache_with_different_song_ids()
+    public async Task Preparation_allows_a_legacy_songs_cache_with_different_song_ids()
     {
         await SeedCatalogAsync("song-a");
         var scrapeId = Db.StartScrapeRun();
@@ -372,18 +372,15 @@ public sealed class PublicationPathPromotionTests : IDisposable
         Db.CompleteScrapeRun(scrapeId, 1, 10, 1, 100);
         StageSongsCache(publicationId, "song-b");
 
-        var failure = Assert.Throws<InvalidOperationException>(
-            () => Db.PrepareScrapePublication(
-                scrapeId,
-                promoteCachedResponses: true));
-        Assert.Contains(
-            "canonical songs payload does not match",
-            failure.Message,
-            StringComparison.Ordinal);
+        var preparation = Db.PrepareScrapePublication(
+            scrapeId,
+            promoteCachedResponses: true);
+
+        Assert.Equal(publicationId, preparation.PublicationId);
     }
 
     [Fact]
-    public async Task Deferred_commit_rejects_a_tampered_songs_cache_catalog_identity()
+    public async Task Deferred_commit_ignores_legacy_songs_cache_catalog_identity()
     {
         await SeedCatalogAsync("song-a");
         var firstScrapeId = Db.StartScrapeRun();
@@ -427,18 +424,13 @@ public sealed class PublicationPathPromotionTests : IDisposable
                         tampered));
             });
 
-        var failure = Assert.Throws<InvalidOperationException>(
-            () => Db.CommitPreparedScrapePublication(preparation));
-        Assert.Contains(
-            "canonical songs cache does not match",
-            failure.Message,
-            StringComparison.Ordinal);
-        Assert.Equal(
-            currentPublicationId,
-            Db.GetPublicationPointerState().CurrentPublicationId);
+        Db.CommitPreparedScrapePublication(preparation);
         Assert.Equal(
             publicationId,
-            Db.GetPublicationPointerState().WorkingPublicationId);
+            Db.GetPublicationPointerState().CurrentPublicationId);
+        Assert.NotEqual(
+            currentPublicationId,
+            publicationId);
     }
 
     [Theory]
@@ -536,7 +528,7 @@ public sealed class PublicationPathPromotionTests : IDisposable
         var failure = Assert.Throws<InvalidOperationException>(
             () => Db.CommitPreparedScrapePublication(preparation));
         Assert.Contains(
-            "promotion-compatible canonical songs cache",
+            "promotion-compatible cache inheritance",
             failure.Message,
             StringComparison.Ordinal);
         Assert.Equal(

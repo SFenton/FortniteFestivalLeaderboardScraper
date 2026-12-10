@@ -1516,7 +1516,7 @@ public sealed class ScrapePassPathGenerationOptionsTests
     }
 
     [Fact]
-    public void Legacy_automatic_generation_stays_rejected()
+    public void Automatic_generation_requires_runtime_key()
     {
         var result = new ScraperOptionsValidator().Validate(
             null,
@@ -1527,46 +1527,56 @@ public sealed class ScrapePassPathGenerationOptionsTests
 
         Assert.True(result.Failed);
         Assert.Contains(
-            "not supported",
+            "MidiEncryptionKey",
             result.FailureMessage,
             StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Admin_regeneration_is_rejected_in_publication_bound_mode()
+    public void Admin_regeneration_allows_publication_bound_mode_without_pending_staging()
     {
-        // The primary rejection: while publication-bound path artifacts are
-        // the read source, immediate live promotion is never a supported
-        // operation, regardless of pointer state or the API role's own
-        // (non-authoritative) staging flag.
-        Assert.Equal(
-            AdminPathRegenerationGate.PublicationBoundReason,
+        Assert.Null(
             AdminPathRegenerationGate.GetConflictReason(
                 new ScraperOptions
                 {
                     UsePublicationPathArtifacts = true,
                     EnableScrapePassPathGeneration = false,
                 },
-                () => new PublicationPointerState(1, null, null, 1, null)));
+                () => new PublicationPointerState(1, null, null, 1, null),
+                _ => false));
         Assert.Equal(
-            AdminPathRegenerationGate.PublicationBoundReason,
+            AdminPathRegenerationGate.StagingEnabledReason,
             AdminPathRegenerationGate.GetConflictReason(
                 new ScraperOptions
                 {
                     UsePublicationPathArtifacts = true,
                     EnableScrapePassPathGeneration = true,
                 },
-                () => new PublicationPointerState(1, null, 2, 1, null)));
+                () => new PublicationPointerState(1, null, 2, 1, null),
+                _ => false));
     }
 
     [Fact]
-    public void Admin_regeneration_in_publication_bound_mode_needs_no_pointer_read()
-        => Assert.Equal(
-            AdminPathRegenerationGate.PublicationBoundReason,
+    public void Admin_regeneration_checks_working_publication_only_for_pending_staging()
+    {
+        var pointer = new PublicationPointerState(1, null, 2, 1, null);
+
+        Assert.Null(
             AdminPathRegenerationGate.GetConflictReason(
                 new ScraperOptions { UsePublicationPathArtifacts = true },
-                () => throw new InvalidOperationException(
-                    "The gate must not need publication pointer state.")));
+                () => pointer,
+                publicationId =>
+                {
+                    Assert.Equal(2, publicationId);
+                    return false;
+                }));
+        Assert.Equal(
+            AdminPathRegenerationGate.WorkingPublicationReason,
+            AdminPathRegenerationGate.GetConflictReason(
+                new ScraperOptions { UsePublicationPathArtifacts = true },
+                () => pointer,
+                _ => true));
+    }
 
     [Fact]
     public void Admin_regeneration_is_rejected_even_when_the_source_flag_is_off()
@@ -1594,7 +1604,7 @@ public sealed class ScrapePassPathGenerationOptionsTests
     }
 
     [Fact]
-    public void Admin_regeneration_is_allowed_only_in_legacy_live_mode()
+    public void Admin_regeneration_is_allowed_without_pending_staging()
         => Assert.Null(AdminPathRegenerationGate.GetConflictReason(
             new ScraperOptions
             {
@@ -1616,7 +1626,8 @@ public sealed class DeploymentRolePathGenerationConfigTests
         var role = ReadRoleEnv("fstservice-role.env");
 
         Assert.Equal("true", role["Scraper__UsePublicationPathArtifacts"]);
-        Assert.Equal("false", role["Scraper__EnableAutomaticPathGeneration"]);
+        Assert.Equal("true", role["Scraper__EnableAutomaticPathGeneration"]);
+        Assert.Equal("1", role["Scraper__PathGenerationParallelism"]);
 
         // The service role must not run the worker-only generator.
         Assert.False(
@@ -1624,12 +1635,12 @@ public sealed class DeploymentRolePathGenerationConfigTests
     }
 
     [Fact]
-    public void Worker_role_enables_the_publication_safe_generator()
+    public void Worker_role_disables_both_path_generation_owners()
     {
         var role = ReadRoleEnv("fstworker-role.env");
 
         Assert.Equal("true", role["Scraper__UsePublicationPathArtifacts"]);
-        Assert.Equal("true", role["Scraper__EnableScrapePassPathGeneration"]);
+        Assert.Equal("false", role["Scraper__EnableScrapePassPathGeneration"]);
         Assert.Equal("false", role["Scraper__EnableAutomaticPathGeneration"]);
         Assert.False(role.ContainsKey(
             "Scraper__ScrapePassPathGenerationAllowChangedMaxima"));
@@ -1681,7 +1692,8 @@ public sealed class DeploymentRolePathGenerationConfigTests
                 options.ItemShopRefreshInterval =
                     TimeSpan.Parse(shopRefreshInterval);
             }
-            if (options.EnableScrapePassPathGeneration)
+            if (options.EnableAutomaticPathGeneration
+                || options.EnableScrapePassPathGeneration)
             {
                 // Secrets stay outside tracked role files; inject the
                 // deployment prerequisite for option-shape validation.

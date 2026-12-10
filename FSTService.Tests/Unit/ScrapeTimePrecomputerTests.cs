@@ -209,7 +209,7 @@ public sealed class ScrapeTimePrecomputerTests : IDisposable
     }
 
     [Fact]
-    public async Task Candidate_precompute_uses_the_supplied_publication_catalog()
+    public async Task Candidate_precompute_stages_population_tiers_without_songs_payload()
     {
         var persistence = new FestivalPersistence(
             _metaFixture.DataSource);
@@ -251,26 +251,33 @@ public sealed class ScrapeTimePrecomputerTests : IDisposable
             _metaFixture.DataSource.OpenConnection();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT convert_from(json_data, 'UTF8')
-            FROM publication_api_response_cache_staging
-            WHERE publication_id = @publicationId
-              AND cache_key = @cacheKey
+            SELECT
+                EXISTS (
+                    SELECT 1
+                    FROM publication_api_response_cache_staging
+                    WHERE publication_id = @publicationId
+                      AND cache_key = @populationTiersKey
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM publication_api_response_cache_staging
+                    WHERE publication_id = @publicationId
+                      AND cache_key = @songsKey
+                )
             """;
         command.Parameters.AddWithValue(
             "publicationId",
             publicationId);
         command.Parameters.AddWithValue(
-            "cacheKey",
+            "populationTiersKey",
+            PublicationApiCacheKeys.PopulationTiers);
+        command.Parameters.AddWithValue(
+            "songsKey",
             PublicationApiCacheKeys.Songs);
-        var json = Assert.IsType<string>(
-            command.ExecuteScalar());
-        using var document = JsonDocument.Parse(json);
-        var songs = document.RootElement
-            .GetProperty("songs");
-        Assert.Equal(1, songs.GetArrayLength());
-        Assert.Equal(
-            "published-song",
-            songs[0].GetProperty("songId").GetString());
+        using var reader = command.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.True(reader.GetBoolean(0));
+        Assert.False(reader.GetBoolean(1));
     }
 
     [Fact]
@@ -679,7 +686,7 @@ public sealed class ScrapeTimePrecomputerTests : IDisposable
                     SELECT json_data
                     FROM publication_api_response_cache_staging
                     WHERE publication_id = @publicationId
-                      AND cache_key = @songsCacheKey
+                      AND cache_key = @populationTiersCacheKey
                 ),
                 (
                     SELECT json_data
@@ -699,8 +706,8 @@ public sealed class ScrapeTimePrecomputerTests : IDisposable
             "cacheKey",
             $"lb:{songId}:10:");
         command.Parameters.AddWithValue(
-            "songsCacheKey",
-            PublicationApiCacheKeys.Songs);
+            "populationTiersCacheKey",
+            PublicationApiCacheKeys.PopulationTiers);
         command.Parameters.AddWithValue(
             "instrumentCacheKey",
             PublicationApiCacheKeys.InstrumentLeaderboard(
@@ -722,12 +729,15 @@ public sealed class ScrapeTimePrecomputerTests : IDisposable
         Assert.Equal(
             100,
             guitar.GetProperty("totalEntries").GetInt32());
-        var songsJson =
+        var populationTiersJson =
             JsonDocument.Parse(reader.GetFieldValue<byte[]>(2));
         Assert.Equal(
             songId,
-            songsJson.RootElement
-                .GetProperty("songs")[0]
+            populationTiersJson.RootElement
+                .EnumerateArray()
+                .Single(entry =>
+                    entry.GetProperty("instrument")
+                        .GetString() == instrument)
                 .GetProperty("songId")
                 .GetString());
         var instrumentJson =

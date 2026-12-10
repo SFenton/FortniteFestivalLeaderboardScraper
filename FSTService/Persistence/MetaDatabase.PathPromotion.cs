@@ -11,6 +11,22 @@ namespace FSTService.Persistence;
 /// </summary>
 public sealed partial class MetaDatabase
 {
+    public bool HasPendingStagedPathPromotions(long publicationId)
+    {
+        using var conn = _ds.OpenConnection();
+        using var command = conn.CreateCommand();
+        command.CommandText = """
+            SELECT EXISTS (
+                SELECT 1
+                FROM publication_path_artifacts
+                WHERE publication_id = @publicationId
+                  AND promotion_pending
+            )
+            """;
+        command.Parameters.AddWithValue("publicationId", publicationId);
+        return command.ExecuteScalar() is true;
+    }
+
     /// <summary>
     /// Returns true when an immutable generation is referenced by live song
     /// state or any retained publication snapshot/promotion row.

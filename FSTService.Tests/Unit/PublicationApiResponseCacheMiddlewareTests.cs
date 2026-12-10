@@ -157,7 +157,7 @@ public sealed class PublicationApiResponseCacheMiddlewareTests
     }
 
     [Fact]
-    public async Task Frozen_songs_hit_serves_L2_without_build()
+    public async Task Frozen_songs_bypasses_publication_cache_and_reaches_live_endpoint()
     {
         var json = Encoding.UTF8.GetBytes("{\"songs\":[1]}");
         var fixture = Fixture(
@@ -194,24 +194,16 @@ public sealed class PublicationApiResponseCacheMiddlewareTests
             fixture.Telemetry,
             cacheService: fixture.Cache);
 
-        Assert.False(nextCalled);
+        Assert.True(nextCalled);
         Assert.Equal(
             StatusCodes.Status200OK,
             context.Response.StatusCode);
-        Assert.Equal(
-            "hit",
+        Assert.Empty(
             context.Response.Headers[
-                "X-FST-Public-Cache"]);
-        Assert.Equal(
-            "l2",
-            context.Response.Headers[
-                "X-FST-Public-Cache-Tier"]);
-        Assert.Equal(
-            "public, max-age=1800, stale-while-revalidate=3600",
-            context.Response.Headers.CacheControl);
-        Assert.Equal(
-            "{\"songs\":[1]}",
-            await Body(context));
+                "X-FST-Public-Cache"].ToString());
+        fixture.MetaDb.DidNotReceive()
+            .GetCurrentCacheLookup(
+                Arg.Any<string>());
         fixture.MetaDb.DidNotReceive()
             .TrySetCurrentCachedResponse(
                 Arg.Any<long>(),
@@ -278,7 +270,7 @@ public sealed class PublicationApiResponseCacheMiddlewareTests
     }
 
     [Fact]
-    public async Task Frozen_miss_fails_closed_without_write_or_next()
+    public async Task Frozen_songs_miss_reaches_live_endpoint_without_write()
     {
         var fixture = Fixture(
             new PublicReadFreezeState(
@@ -308,9 +300,9 @@ public sealed class PublicationApiResponseCacheMiddlewareTests
             fixture.Telemetry,
             cacheService: fixture.Cache);
 
-        Assert.False(nextCalled);
+        Assert.True(nextCalled);
         Assert.Equal(
-            StatusCodes.Status503ServiceUnavailable,
+            StatusCodes.Status200OK,
             context.Response.StatusCode);
         fixture.MetaDb.DidNotReceive()
             .TrySetCurrentCachedResponse(

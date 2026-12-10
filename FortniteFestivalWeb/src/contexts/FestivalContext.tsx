@@ -32,16 +32,17 @@ export const FestivalContext = createContext<FestivalContextValue | null>(null);
 const EMPTY_SONGS: Song[] = [];
 
 /**
- * Appends ingested-but-unpublished songs to the published catalog. Published
- * entries always win, so a song's metadata never changes before publication.
+ * Appends only songs absent from the live catalog. Live entries always win,
+ * including their max scores and generated path metadata; the incoming
+ * response remains a compatibility fallback for not-yet-listed songs.
  */
-export function mergeIncomingSongs(published: Song[], incoming: Song[] | undefined): Song[] {
-  if (!incoming || incoming.length === 0) return published;
-  const publishedIds = new Set(published.map(song => song.songId));
+export function mergeIncomingSongs(liveCatalog: Song[], incoming: Song[] | undefined): Song[] {
+  if (!incoming || incoming.length === 0) return liveCatalog;
+  const liveSongIds = new Set(liveCatalog.map(song => song.songId));
   const additions = incoming
-    .filter(song => !publishedIds.has(song.songId))
+    .filter(song => !liveSongIds.has(song.songId))
     .map(song => ({ ...song, awaitingPublication: true }));
-  return additions.length === 0 ? published : [...published, ...additions];
+  return additions.length === 0 ? liveCatalog : [...liveCatalog, ...additions];
 }
 
 export function FestivalProvider({ children }: { children: ReactNode }) {
@@ -56,8 +57,8 @@ export function FestivalProvider({ children }: { children: ReactNode }) {
     gcTime: 10 * 60 * 1000,
   });
 
-  // Songs ingested after the current publication. Failures never block the
-  // published catalog; they only defer showing the new songs.
+  // Compatibility fallback for songs not yet listed by the live catalog.
+  // Failures never block that catalog; they only defer showing fallback songs.
   const { data: incoming } = useQuery<IncomingSongsResponse>({
     queryKey: queryKeys.incomingSongs(),
     queryFn: ({ signal }) => api.getIncomingSongs({ signal }),
@@ -73,10 +74,10 @@ export function FestivalProvider({ children }: { children: ReactNode }) {
     ]);
   }, [qc]);
 
-  const publishedSongs = data?.songs ?? cachedResponse?.songs;
+  const liveSongs = data?.songs ?? cachedResponse?.songs;
   const songs = useMemo(
-    () => mergeIncomingSongs(publishedSongs ?? EMPTY_SONGS, incoming?.songs),
-    [publishedSongs, incoming?.songs],
+    () => mergeIncomingSongs(liveSongs ?? EMPTY_SONGS, incoming?.songs),
+    [liveSongs, incoming?.songs],
   );
 
   const value = useMemo<FestivalContextValue>(() => ({

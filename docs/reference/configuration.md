@@ -1,9 +1,10 @@
 ---
 status: canonical
 owner: operations
-last_verified: 2026-09-30
-last_verified_commit: b801fdf3
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
+  - FSTService/AutomaticPathGenerationWorker.cs
   - FSTService/appsettings.json
   - FSTService/ScraperOptions.cs
   - FSTService/Scraping/PiaRegionRotator.cs
@@ -203,12 +204,12 @@ benchmarks, freeze tests, documentation, and a separate promotion decision.
 | `Scraper:SongSyncInterval` | `00:05:00` | Boundary-aligned interval for fetching and persisting the exact Spark Tracks catalog |
 
 The public service role owns this refresh. A successful exact change updates
-`live_song_catalog` and live song metadata, invalidates process-local song
-state, emits aggregate `songs_changed` telemetry, and retries later when the
-publication lock is busy. It does not generate paths and, with publication
-path artifacts enabled, does not mutate the canonical published
-`/api/songs` row, maxima, rankings, or publication pointer. Those surfaces
-remain tied to the catalog captured when the worker allocated its publication.
+`live_song_catalog` and live `songs`, primes `SongsCacheService`, and emits
+aggregate `songs_changed` telemetry. Additions and metadata changes also
+non-blockingly wake `AutomaticPathGenerationWorker.TriggerSweep()`. The
+refresher does not publish leaderboard/ranking state or advance the
+publication pointer. Published rankings and their population tiers remain
+tied to the catalog captured by the worker at allocation.
 
 The repository Compose files contain only a commented 15-minute example.
 Production keeps the code default unless the production-owned Compose project
@@ -235,8 +236,8 @@ surface.
 |---|---|---|
 | `Scraper:CHOptPath` | `tools/CHOpt` | Bundled CHOpt launcher or binary |
 | `Scraper:EnablePathGeneration` | `true` | Allows explicit path generation |
-| `Scraper:EnableAutomaticPathGeneration` | `false` | Legacy API-owned pending-song promotion. Rejected at startup until publication-safe scrape-pass staging replaces it |
-| `Scraper:UsePublicationPathArtifacts` | `false` | Backend-only source flag. Serves effective published path state and CHOpt maxima from the publication-bound `publication_path_artifacts` snapshot instead of live `songs` rows |
+| `Scraper:EnableAutomaticPathGeneration` | `false` | Service-owned pending-song generation and compare-and-swap promotion into live `songs` |
+| `Scraper:UsePublicationPathArtifacts` | `false` | Backend-only Phase A source flag for publication-bound consumers; captures and reads `publication_path_artifacts` instead of mutable live path rows |
 | `Scraper:EnableScrapePassPathGeneration` | `false` | Worker-only publication-safe scrape-pass staging. Stages pending-song generations into the working publication snapshot; live rows change only at publication commit |
 | `Scraper:ScrapePassPathGenerationMaxSongs` | `25` | Maximum pending songs staged per scrape pass (1–500) |
 | `Scraper:ScrapePassPathGenerationTimeout` | `00:20:00` | Whole-batch staging budget (1 minute–6 hours) |
@@ -248,23 +249,29 @@ documentation, artifacts, or commands. Profile changes invalidate selected
 older generations but do not select the full catalogue; use the guarded
 sequential procedure in [Path generation](../components/path-generation.md).
 
-The scrape-pass staging options have no browser exposure and are owned by the
-`fstworker` role only; the `fstservice` role ignores them apart from the admin
-regeneration gate. `Scraper:EnableScrapePassPathGeneration` requires both
-`Scraper:EnablePathGeneration` and `Scraper:UsePublicationPathArtifacts`,
-because staged generations are only readable through the publication-bound
-snapshot. Out-of-range max-song or timeout values are rejected at startup, and
-`Scraper:EnableAutomaticPathGeneration=true` is still rejected at startup.
+`Scraper:EnableAutomaticPathGeneration` and
+`Scraper:EnableScrapePassPathGeneration` are mutually exclusive. Whichever is
+enabled requires `Scraper:EnablePathGeneration=true` and a valid 32- or
+64-character hexadecimal MIDI key. Only scrape-pass staging additionally
+requires `UsePublicationPathArtifacts=true`.
+
+Production assigns live automatic generation to `fstservice`, with
+`PathGenerationParallelism=1`. It registers only in `ApiOnly` or
+`FrontendOnly` modes through publication-startup gating, runs a startup
+sweep, responds to non-blocking trigger signals (including catalog
+changes/rearm), and runs a five-minute fallback sweep. The production worker
+disables both generation modes while retaining Phase A snapshots at scrape
+allocation.
 
 Staging failures never abort a scrape pass, and songs deferred for review or
 retry are excluded from automatic selection until an explicit successful
 promotion, a provider catalog identity change, or
 `POST /api/admin/path-generation/rearm` re-arms them.
 
-Automatic staging runs only when the resolved phase set is `ScrapePhase.All`.
-Phase-selective runs leave pending songs untouched because staged maxima may be
-published only with rebuilt rankings, statistics, and the canonical
-`public-api:songs:v1` payload.
+Optional automatic staging runs only when the resolved phase set is
+`ScrapePhase.All`. Phase-selective runs leave pending songs untouched because
+staged maxima may be published only with rebuilt rankings and statistics. This
+mode is not the production path.
 
 When automatic staging is enabled, `Scraper:MidiEncryptionKey` is a startup
 prerequisite and must be a 32- or 64-character hexadecimal AES key. The worker
@@ -639,29 +646,25 @@ row (millions for Band_Quad).
 
 `deploy/config/fstservice-role.env` enables published-source reads while
 disabling published-source writes, stored-rank rollout, unchanged-snapshot
-reuse, legacy automatic path generation, and publication read context. It sets
-`Scraper__UsePublicationPathArtifacts=true`, so the service serves path state
-and CHOpt maxima from the publication snapshot and rejects immediate admin path
-regeneration. It intentionally does not set
-`Scraper__EnableScrapePassPathGeneration`: staging is worker-only.
+reuse, and publication read context. It sets
+`Scraper__UsePublicationPathArtifacts=true` for Phase A worker/publication
+consumers, and enables
+`Scraper__EnableAutomaticPathGeneration=true` with
+`Scraper__PathGenerationParallelism=1`. Live `/api/songs` and `/api/paths` read
+live state regardless of the Phase A source flag.
 The service role also sets `Scraper__EnableItemShopRefresh=true` and
 `Scraper__ItemShopRefreshInterval=00:15:00`, making it the sole supported
 provider-refresh owner.
 
 `deploy/config/fstworker-role.env` sets
-`Scraper__UsePublicationPathArtifacts=true` and
-`Scraper__EnableScrapePassPathGeneration=true` with the bounded
-`ScrapePassPathGenerationMaxSongs=25`,
-`ScrapePassPathGenerationTimeout=00:20:00`. Validated MIDI-driven maximum
-changes apply automatically through candidate publication, without an approval
-setting. The retired `ScrapePassPathGenerationAllowChangedMaxima` key is
-ignored if it remains in older deployment configuration. Legacy
-`Scraper__EnableAutomaticPathGeneration` stays `false` on both roles and is
-rejected at startup, so the supported production configuration replaces the
-legacy generator rather than leaving the catalog without one. The shipped
-option defaults remain `false` for generic safety; enabling them is a role
-configuration decision, and either flag can be reverted independently on
-restart.
+`Scraper__UsePublicationPathArtifacts=true` but sets both
+`Scraper__EnableAutomaticPathGeneration=false` and
+`Scraper__EnableScrapePassPathGeneration=false`. It still captures a Phase A
+snapshot at every `StartScrapeRun`. The staging limits remain present as
+bounded options for an explicitly enabled non-production Phase B rollout. The
+retired `ScrapePassPathGenerationAllowChangedMaxima` key is ignored if it
+remains in older deployment configuration. The shipped option defaults remain
+`false` for generic safety.
 
 `deploy/config/fstworker-role.env` also skips startup schema initialization, enables
 the three publication correctness gates, writes published scope sources, keeps

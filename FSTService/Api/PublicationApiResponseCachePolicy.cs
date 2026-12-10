@@ -25,11 +25,21 @@ public sealed record PublicApiCacheRequestPlan(
     bool AllowWriteThrough,
     TimeSpan MaxBuildDuration,
     int MaxPayloadBytes,
-    string? ResponseCacheControl = null,
-    bool SongsRoute = false);
+    string? ResponseCacheControl = null);
 
 public static class PublicationApiCacheKeys
 {
+    /// <summary>
+    /// Published process-independent population tiers consumed by the live
+    /// songs endpoint.
+    /// </summary>
+    public const string PopulationTiers =
+        "internal:population-tiers:v1";
+
+    /// <summary>
+    /// Legacy publication-owned songs payload. Retained for zero-downtime
+    /// rollout reads until the new population-tiers row is available.
+    /// </summary>
     public const string Songs = "public-api:songs:v1";
 
     public static string InstrumentLeaderboard(
@@ -69,6 +79,7 @@ internal static class PublicApiResponseCachePolicy
         "/api/progress",
         "/api/service-info",
         "/api/shop",
+        "/api/songs",
         "/api/status",
         "/api/version",
     ];
@@ -110,19 +121,7 @@ internal static class PublicApiResponseCachePolicy
             '/',
             StringSplitOptions.RemoveEmptyEntries);
 
-        var songsRoute = string.Equals(
-            path,
-            "/api/songs",
-            StringComparison.OrdinalIgnoreCase);
-        if (songsRoute)
-        {
-            candidates.Add(new(PublicationApiCacheKeys.Songs));
-            freezeCritical = true;
-            allowWriteThrough = true;
-            responseCacheControl =
-                "public, max-age=1800, stale-while-revalidate=3600";
-        }
-        else if (IsPublishedBandSongRequest(
+        if (IsPublishedBandSongRequest(
                      request,
                      segments))
         {
@@ -194,8 +193,7 @@ internal static class PublicApiResponseCachePolicy
             allowWriteThrough,
             TimeSpan.FromSeconds(1),
             2 * 1024 * 1024,
-            responseCacheControl,
-            songsRoute);
+            responseCacheControl);
         return true;
     }
 
@@ -262,39 +260,6 @@ internal static class PublicApiResponseCachePolicy
         cacheKey = BuildCacheKey(request);
         return true;
     }
-
-    /// <summary>
-    /// Rewrites the <c>/api/songs</c> plan for publication-bound songs reads.
-    /// The canonical <c>public-api:songs:v1</c> row is the only readable and
-    /// writable key: route-key rows are neither consulted nor written, so a
-    /// process-local endpoint build can never create or shadow the canonical
-    /// payload.
-    /// </summary>
-    public static PublicApiCacheRequestPlan ToPublicationBoundSongsPlan(
-        PublicApiCacheRequestPlan plan)
-    {
-        ArgumentNullException.ThrowIfNull(plan);
-        if (!plan.SongsRoute)
-            return plan;
-
-        return plan with
-        {
-            RequestCacheKey = PublicationApiCacheKeys.Songs,
-            LookupCandidates =
-            [
-                new PublicApiCacheLookupCandidate(
-                    PublicationApiCacheKeys.Songs),
-            ],
-            AllowWriteThrough = false,
-        };
-    }
-
-    /// <summary>
-    /// Durable route-key rows for <c>/api/songs</c>. Publication-bound mode
-    /// purges these so the canonical key wins immediately after rollout.
-    /// </summary>
-    public const string SongsRouteCacheKeyPrefix =
-        "public-route:/api/songs";
 
     internal static string BuildCacheKey(
         HttpRequest request)

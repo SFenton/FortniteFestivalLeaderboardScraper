@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: data
-last_verified: 2026-09-30
-last_verified_commit: b801fdf3
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
   - FSTService/Persistence/PublicationPathArtifactSchema.cs
   - FSTService/Persistence/MetaDatabase.PathPromotion.cs
@@ -10,6 +10,8 @@ sources:
   - FSTService/Scraping/ScrapePassPathIngestion.cs
   - FSTService/Scraping/ScrapeOrchestrator.cs
   - FSTService/Scraping/PathGenerationCoordinator.cs
+  - FSTService/AutomaticPathGenerationWorker.cs
+  - FSTService/SongCatalogRefreshWorker.cs
   - FSTService/Api/AdminPathRegenerationGate.cs
   - FSTService/Api/AdminEndpoints.cs
   - FSTService/Persistence/PublicationPathArtifactReleaseGate.cs
@@ -46,21 +48,26 @@ update_triggers:
 
 `publication_path_artifacts` is a durable data family that binds path
 generation state and CHOpt maxima to a specific publication generation, so
-published reads never depend on the mutable live `songs` table.
+publication-bound worker/scrape/ranking reads never depend on the mutable live
+`songs` table.
 
 The family has two layers:
 
 - **Phase A** — publication-bound capture, binding, retention, and effective
-  reads behind `Scraper:UsePublicationPathArtifacts`.
-- **Phase B** — publication-safe scrape-pass path staging behind
+  reads behind `Scraper:UsePublicationPathArtifacts`. This remains the
+  production worker snapshot boundary.
+- **Phase B** — optional publication-safe scrape-pass path staging behind
   `Scraper:EnableScrapePassPathGeneration`. Staging only writes the working
   publication snapshot; live `songs` rows change exclusively inside the
-  publication commit transaction that advances the pointer.
+  publication commit transaction that advances the pointer. Production
+  disables Phase B.
 
-Legacy API-owned automatic generation
-(`Scraper:EnableAutomaticPathGeneration`) remains rejected at startup in both
-layers because it promotes mutable live rows outside the publication
-pipeline.
+Production live generation is instead service-owned:
+`EnableAutomaticPathGeneration=true` runs on `fstservice`, promotes live
+`songs` rows outside the publication transaction, and makes those changes
+visible through operational-live `/api/songs` and `/api/paths`. The next
+`StartScrapeRun` captures that live state into Phase A. Service automatic
+generation and worker scrape-pass staging are mutually exclusive.
 
 ## Ownership
 
@@ -76,7 +83,9 @@ pipeline.
 | Candidate staged promotion | `MetaDatabase.ApplyWorkingPublicationPathPromotion` |
 | Commit-time live promotion | `MetaDatabase.PromoteStagedPathArtifacts` |
 | Admin regeneration race gate | `AdminPathRegenerationGate` |
-| Automatic-staging deferral state | `songs.path_generation_*` deferral columns + `PathDataStore` |
+| Automatic-generation deferral state | `songs.path_generation_*` deferral columns + `PathDataStore` |
+| Automatic live generation | `AutomaticPathGenerationWorker` + `PathGenerationCoordinator` |
+| Catalog change wake-up | `SongCatalogRefreshWorker` |
 | Readiness and source evidence | `PublicationReadinessEvaluator`, `MetaDatabase.GetPublicationSurfaceSourceEvidence` |
 
 Startup bootstrap is insert-only for the current `path_artifacts` binding.
@@ -241,13 +250,14 @@ carries a content hash.
    snapshot for the new working publication in the same transaction that
    captures the catalog, emits the `generation_candidate_snapshot` binding, and
    fails allocation if the snapshot is incomplete.
-3. **Scrape-pass staging (Phase B).** On a full resolved pipeline only,
+3. **Optional scrape-pass staging (Phase B).** When explicitly enabled, on a
+   full resolved pipeline only,
    immediately after allocation and before the scrape opens its publication
    read scope, `ScrapePassPathIngestion` stages generations for pending catalog
    songs and applies each validated generation to the candidate snapshot,
    rebinding the ready manifest each time. Phase-selective passes skip staging
    so maxima cannot change without rebuilding rankings, statistics, and the
-   canonical songs cache together. The snapshot stays complete even when songs
+   published cache surface together. The snapshot stays complete even when songs
    are excluded, blocked, or failed.
 4. **Publication preparation.** Preparation re-emits the binding as
    `generation_prepared_snapshot`. It no longer overwrites the surface with the
@@ -257,8 +267,8 @@ carries a content hash.
    compare-and-swaps the staged state into live rows immediately before the
    publication pointer advances. Fresh and deferred commits first revalidate
    manifest version, exact row count, canonical hash, and that a candidate with
-   staged promotions owns a rebuilt rather than inherited canonical songs
-   cache.
+   staged promotions owns a rebuilt rather than inherited maximum-dependent
+   cache surface.
 6. **Max-score maintenance.** The final same-publication apply/rollback
    transaction refreshes the current publication rows from the restored or
    promoted `songs` rows and recomputes the binding count and hash before the
@@ -271,7 +281,7 @@ carries a content hash.
 ## Reads
 
 `Scraper:UsePublicationPathArtifacts` (backend-only, default `false`) selects
-the read source:
+the read source for publication-bound consumers:
 
 - **Off** — every read is a live `songs` read. Behavior is byte-compatible with
   the pre-Phase-A service.
@@ -287,10 +297,10 @@ includes `PathGenerationCoordinator` and `MaxScoreMaintenanceService`.
 Scrape allocation opens the new working publication's read scope before
 network threshold/support selection. The worker reopens the same scope for
 post-processing, rankings, statistics, and publication cleanup, while
-`ScrapeTimePrecomputer` scopes its canonical songs payload to the exact cache
-target publication. An out-of-band live generation after allocation therefore
-belongs to a later publication and cannot change the current candidate's
-thresholds, derived rows, or advertised generation ID.
+`ScrapeTimePrecomputer` scopes published population tiers and cache inputs to
+the exact target publication. An out-of-band live generation after allocation
+therefore belongs to a later publication and cannot change that candidate's
+thresholds or derived rows; live operational endpoints can still advertise it.
 
 ### Read scoping
 
@@ -298,8 +308,9 @@ thresholds, derived rows, or advertised generation ID.
 scope. `PublicationReadContextMiddleware` and
 `PublicationBoundaryReadLeaseMiddleware` open the scope with the exact request
 `PublicationReadContext` publication ID before downstream execution, so every
-publication-bound consumer, not only `/api/songs` and `/api/paths`, reads the
-same generation. Concurrent requests and background tasks stay isolated because
+publication-bound consumer reads the same generation. `/api/songs` and
+`/api/paths` are `OperationalLive` and do not open this scope. Concurrent
+requests and background tasks stay isolated because
 the scope flows with the asynchronous control flow and is restored on dispose.
 
 Resolution order when the flag is on:
@@ -316,69 +327,36 @@ written into the shared live max-score cache.
 
 ### `/api/songs`
 
-With the flag on, `/api/songs` is built strictly from the bound publication
-catalog plus the scoped snapshot. Mutable live catalog fields are not overlaid.
-With the flag off the existing build path, including the frozen published
-fallback, is unchanged.
+`/api/songs` is deliberately independent of `UsePublicationPathArtifacts`.
+It builds exact live catalog metadata, album art, live maxima, and live path
+metadata for all songs, adds `currentSeason`, and joins the published
+`populationTiers` projection. It remains available during scrape/maintenance
+freezes. `X-FST-Publication-Id` and
+`Vary: X-FST-Publication-Id` are compatibility response headers, not a
+request-pinning contract, and `?publicationId=` is ignored.
 
 ### Songs cache ownership
 
-Song `doubleBassSupported` metadata is read from the immutable generation
-manifest or hash-bound supplement for the generation referenced by each
-snapshot row, never from a newer live generation.
-The optional field needs no database column or snapshot-manifest version
-change. Unclassified generations, missing files, and invalid or mismatched
-identities yield unknown support. The resulting value is serialized into the
-publication-owned songs payload; an existing durable payload is not rewritten
-to add it.
+`SongsCacheService` owns a 30-second process cache of live `/api/songs` bytes.
+Catalog refresh, successful automatic path promotion, and content maintenance
+invalidate/prime it. `doubleBassSupported` comes from the selected live
+immutable generation manifest or verified supplement; unclassified or invalid
+state remains unknown.
 
-With the flag on, the durable current-publication `public-api:songs:v1` row is
-owned by the publication pipeline, which builds it during scrape-time
-precompute with population tiers and promotes it at publication commit.
-
-Every other process is a reader. `SongsCacheService` is constructed with
-`publicationBoundReads` from `Scraper:UsePublicationPathArtifacts`, and in that
-mode:
-
-- `Prime` (startup priming, catalog-refresh priming, and the
-  `SetDurableRefresh` callback) hydrates the in-process cache from the durable
-  row instead of rebuilding it, and verifies byte/ETag identity before
-  installing it;
-- `TrySetIfBuildTokenUnchanged` refuses to persist any process-local build, so
-  no code path can overwrite the canonical row;
-- a same-publication content change clears the in-process cache but does not
-  mark the durable key stale, because that row is bound to the published
-  catalog snapshot rather than this process's live catalog;
-- when no usable durable row exists, a local build may populate the in-process
-  cache only, but it is built from the exact bound publication catalog and path
-  snapshot rather than mutable live catalog state. It is never persisted, so a
-  degraded payload cannot poison the publication cache or expose an unpublished
-  song.
-
-The public response cache middleware follows the same ownership rule. For
-`/api/songs` in publication-bound mode the request plan is rewritten so the
-canonical key is the only lookup candidate and write-through is disabled, which
-means a degraded endpoint build can neither create nor be served from a
-`public-route:/api/songs...` row. Startup additionally purges any pre-existing
-route-key rows for that path so the canonical key wins immediately after
-rollout; the purge is best effort because the plan rewrite already makes those
-rows unreadable in this mode.
-
-Hydration is also race-tolerant: when the publication pointer moves between
-capturing the build token and reading the durable row, hydration retries
-against the new pointer, bounded by
-`SongsCacheService.MaxHydrationAttempts`, instead of falling back to a
-process-local build.
-
-This is the fix for a live canary regression: restarting the service role with
-the flag on rebuilt `public-api:songs:v1` from process-local state whose
-precomputer had no population tiers, and persisted a 725 KB payload over the
-canonical 4.49 MB one. With the flag off, cache behavior is unchanged.
+`ScrapeTimePrecomputer` stages published population tiers under
+`internal:population-tiers:v1`. `SongsCacheService` hydrates those tiers from
+the current publication and caches them per `CurrentPublicationId`, with a
+read-only rollout fallback to legacy `public-api:songs:v1` while older
+publications lack the dedicated row. Publication change and maintenance
+freeze release invalidate the hydration. No worker precomputes or verifies a
+`public-api:songs:v1` payload anymore.
 
 ## Scrape-pass staging (Phase B)
 
 `Scraper:EnableScrapePassPathGeneration` (worker-only, default `false`) turns
-on publication-safe staging. `ScrapeOrchestrator` invokes it once per pass,
+on optional publication-safe staging. Production disables it because the
+service-owned automatic generator is enabled. When selected,
+`ScrapeOrchestrator` invokes it once per pass,
 after `StartScrapeRun` captured the candidate snapshot and before
 `BeginPublicationRead`, so the scrape's thresholds, instrument support,
 rankings, and precompute all consume the updated candidate.
@@ -386,7 +364,9 @@ rankings, and precompute all consume the updated candidate.
 `Scraper:EnableScrapePassPathGeneration` requires
 `Scraper:UsePublicationPathArtifacts` and `Scraper:EnablePathGeneration`;
 startup rejects any other combination, because a staged generation is only
-readable through the publication-bound snapshot.
+readable through the publication-bound snapshot. It is mutually exclusive
+with `EnableAutomaticPathGeneration`; either enabled mode also requires the
+valid 32- or 64-character hexadecimal MIDI key.
 
 Staging is best-effort infrastructure for the scrape pass, never a gate on it.
 Selection, admission, provider, generation, validation, and repository failures
@@ -404,12 +384,12 @@ Selection and execution:
 
 - Phase-selective passes do not run automatic staging. Only
   `ScrapePhase.All` can publish staged maxima because it rebuilds every
-  maximum-dependent ranking/statistics surface and `public-api:songs:v1`.
+  maximum-dependent ranking/statistics and population-tier surface.
 - Pending song IDs and per-song state are read from live `songs` rows
   explicitly (`GetPendingPathGenerationSongIds`,
   `GetAutomaticPathGenerationCandidates`, `GetLivePathGenerationStates`).
 - Songs deferred for review or backoff are excluded from automatic selection
-  (see [Automatic staging deferral state](#automatic-staging-deferral-state)).
+  (see [Automatic generation deferral state](#automatic-generation-deferral-state)).
 - A `SongPathRequest` is built for exact catalog songs that have an encrypted
   chart. Empty provider instrument metadata is admitted because the coordinator
   decrypts the MIDI and discovers non-empty supported tracks; a genuinely empty
@@ -455,7 +435,7 @@ Each pass logs and reports pending, selected, staged, applied-to-candidate,
 bootstrap, identical-refresh, changed-refresh, failed, conflicted, and
 remaining counts, and publishes a `scrape.path_staging` worker operation.
 
-### Automatic staging deferral state
+### Automatic generation deferral state
 
 `songs` carries additive deferral columns that decide only whether an
 *automatic* attempt may run now. They never clear `path_generation_pending`:
@@ -622,53 +602,45 @@ the exact remediation while the public API can keep serving persisted reads.
 ### Admin regeneration race gate
 
 Immediate generation promotes mutable live rows directly, so it must never race
-a staged promotion that owns a live compare-and-swap.
-`POST /api/admin/regenerate-paths` therefore returns `409 Conflict` when:
+a staged promotion that owns a live compare-and-swap. Phase A snapshot reads
+alone do not create that race. `POST /api/admin/regenerate-paths` therefore
+returns `409 Conflict` only when:
 
-1. `Scraper:UsePublicationPathArtifacts` is enabled, unconditionally; or
-2. `Scraper:EnableScrapePassPathGeneration` is enabled; or
-3. any working publication exists.
+1. `Scraper:EnableScrapePassPathGeneration` is enabled; or
+2. a working publication has pending staged path promotions
+   (`HasPendingStagedPathPromotions`).
 
-Rule 1 is the primary policy. In publication-bound mode the supported ways to
-change path state are worker scrape-pass staging, guarded max-score
-maintenance, and `POST /api/admin/path-generation/rearm` - never immediate live
-promotion. The API role cannot observe whether a worker is staging right now,
-and its own copy of `Scraper:EnableScrapePassPathGeneration` is not
-authoritative for the worker role, so neither signal may be trusted to allow
-the operation. Rule 1 also needs no publication pointer read.
-
-Rules 2 and 3 remain as defense in depth for a disabled or misconfigured source
-flag. The route, auth, and payload shape are unchanged.
+The route remains available with
+`Scraper:UsePublicationPathArtifacts=true`, including the normal production
+service-owned automatic mode. A working publication without pending staged
+promotions does not by itself block it.
 
 ## Limitations and rollback
 
 - Only the **current** publication is bootstrapped. Prior publication history
   cannot be reconstructed from mutable live rows and is intentionally not
   fabricated.
-- A candidate snapshot is captured at scrape allocation. Path generations
-  performed after that allocation, other than scrape-pass staging applied
-  before the read scope opens, are not reflected in that publication's snapshot
-  until the next capture or a max-score maintenance refresh.
-- Legacy API-owned `Scraper:EnableAutomaticPathGeneration` remains rejected at
-  startup. The song catalog refresher no longer generates paths at all, so a
-  configuration mistake cannot reintroduce out-of-band live promotion.
-- Changed existing maxima are excluded by default and stay pending, marked
-  review-required, for max-score maintenance review. Clearing that state is an
-  explicit operator or successful-promotion action.
+- A candidate snapshot is captured at scrape allocation. Service-owned live
+  promotions after that allocation are not reflected in that candidate
+  snapshot; the next allocation (or max-score maintenance refresh) captures
+  them. Live `/api/songs` and `/api/paths` still serve them immediately.
+- Automatic generation honors retry/review deferral in
+  `GetAutomaticPathGenerationCandidates`; a per-song failure/conflict backs
+  off without blocking the batch. Catalog changes and explicit rearm clear
+  eligibility at the documented identity boundary.
 - Candidate cleanup already cascades from the failed publication generation.
   Generations attached to a candidate that later fails remain on disk for
   separate retention work; only never-attached rejected generations are
   reference-checked and removed by this phase.
-- Supported production configuration enables both flags:
-  `deploy/config/fstservice-role.env` sets
-  `Scraper__UsePublicationPathArtifacts=true`, and
-  `deploy/config/fstworker-role.env` sets that plus
-  `Scraper__EnableScrapePassPathGeneration=true`, so the catalog is never left
-  without a generator. The shipped option defaults stay `false` for generic
-  safety.
+- Supported production configuration enables Phase A on both roles,
+  service-owned automatic generation only on `fstservice`, and neither
+  automatic mode on `fstworker`. The shipped option defaults stay `false` for
+  generic safety.
 - Rollback is a configuration change: set
-  `Scraper__EnableScrapePassPathGeneration=false` to stop staging, and
-  `Scraper__UsePublicationPathArtifacts=false` to return reads to live rows.
+  `Scraper__EnableAutomaticPathGeneration=false` to stop service sweeps or
+  `Scraper__EnableScrapePassPathGeneration=false` to stop optional staging, and
+  `Scraper__UsePublicationPathArtifacts=false` to return publication-bound
+  consumers to live rows.
   Both take effect on restart. Reverting the source flag does not revert the
   manifest version: bindings stay at version 2 and remain valid, because the
   hash function is not downgraded. The table, bindings, and migration remain in

@@ -16,6 +16,7 @@ public sealed class PublicationChangeMonitorService : BackgroundService
     private readonly ILogger<PublicationChangeMonitorService> _log;
     private readonly PublicationApiResponseCacheService?
         _publicationApiCache;
+    private readonly ScrapeTimePrecomputer? _precomputer;
 
     public PublicationChangeMonitorService(
         StartupInitializer startup,
@@ -27,7 +28,8 @@ public sealed class PublicationChangeMonitorService : BackgroundService
         IPathDataStore? pathStore = null,
         ISongInstrumentSupportCache? instrumentSupportCache = null,
         PublicationApiResponseCacheService?
-            publicationApiCache = null)
+            publicationApiCache = null,
+        ScrapeTimePrecomputer? precomputer = null)
     {
         _startup = startup;
         _metaDb = metaDb;
@@ -38,6 +40,7 @@ public sealed class PublicationChangeMonitorService : BackgroundService
         _instrumentSupportCache = instrumentSupportCache;
         _log = log;
         _publicationApiCache = publicationApiCache;
+        _precomputer = precomputer;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -71,6 +74,8 @@ public sealed class PublicationChangeMonitorService : BackgroundService
                     _instrumentSupportCache
                         ?.InvalidateSongInstrumentSupport();
                     _songsCache.Invalidate();
+                    _precomputer
+                        ?.InvalidatePublishedPopulationTiersCache();
                     _publicationApiCache?.Reset();
                     await _notifications.NotifyPublicationChangedAsync(
                         currentPublicationId.Value,
@@ -87,6 +92,8 @@ public sealed class PublicationChangeMonitorService : BackgroundService
                         _instrumentSupportCache
                             ?.InvalidateSongInstrumentSupport();
                         _songsCache.Invalidate();
+                        _precomputer
+                            ?.InvalidatePublishedPopulationTiersCache();
                         _publicationApiCache?.Reset();
                     }
                     previousPublicationId = currentPublicationId;
@@ -110,6 +117,8 @@ public sealed class PublicationChangeMonitorService : BackgroundService
                 _instrumentSupportCache
                     ?.InvalidateSongInstrumentSupport();
                 _songsCache.Invalidate();
+                _precomputer
+                    ?.InvalidatePublishedPopulationTiersCache();
                 _publicationApiCache?.Reset();
                 await _notifications.NotifyPublicationChangedAsync(
                     currentPublicationId.Value);

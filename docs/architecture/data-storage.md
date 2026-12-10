@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: data
-last_verified: 2026-09-29
-last_verified_commit: f65a3a4a
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
   - FSTService/Persistence/MetaDatabase.FrozenAcquisitionAbandonment.cs
   - tools/postgres-snapshot-archive-retire.py
@@ -71,6 +71,7 @@ sources:
   - FSTService/Api/PublicationApiResponseCachePolicy.cs
   - FSTService/Api/PublicationReadiness.cs
   - FSTService/SongCatalogRefreshWorker.cs
+  - FSTService/AutomaticPathGenerationWorker.cs
   - tools/postgres-retire-ix-le-song-rank.py
   - FSTService/Scraping/BackfillOrchestrator.cs
   - FSTService/Scraping/RegistrationMutationCoordinator.cs
@@ -264,87 +265,33 @@ re-creates and re-attaches a child. Older retired generations are not kept.
 ### Freeze-safe publication API cache
 
 `publication_api_response_cache` is the authoritative L2 for covered JSON
-responses. Its primary key `(publication_id, cache_key)` already owns the
-required read and uniqueness path; no additional index or schema rewrite is
-needed. Each row stores deterministic JSON bytes, ETag, and `cached_at`.
-Service lookup derives the full SHA-256 and fixed JSON content type and combines
-those with publication ID and the public-read safety revision for L1 identity.
-The warm current-publication L1 path reads current publication, durable freeze,
-and failed-candidate isolation through one combined PostgreSQL snapshot query.
-No schema/index is added. Publication ID remains in the L1 key, and any
-publication/freeze/failure change increments the process safety revision and
-clears current L1 entries.
+responses classified `PublicationBound`. Each row stores deterministic JSON
+bytes, ETag, and `cached_at`. The primary key remains
+`(publication_id, cache_key)`, and current publication, durable freeze, and
+failed-candidate isolation combine with the request identity for L1 safety.
+`OperationalLive` `/api/songs` and `/api/paths` cannot enter this cache.
 
 Publication cleanup retains only current and previous generations. Full
-precompute uses staging and atomic swap. Same-publication max-score maintenance
-rebuilds and swaps the same surface before unfreeze. Guarded same-publication
-path/max-score changes write the canonical songs row only after a
-content-mutation token remains current; service L1 is invalidated before
-mutation and after the durable update. Periodic API catalog refresh instead
-updates `live_song_catalog` and live song metadata without rewriting the
-publication-owned canonical row. It compares canonical provider hashes, so
-same-count metadata changes still advance live catalog identity and lag
-telemetry.
+precompute uses staging and atomic swap. `ScrapeTimePrecomputer` now stages
+`internal:population-tiers:v1` as the sole published song response dependency;
+`public-api:songs:v1` is not precomputed or verified at publication commit.
+`fstservice` hydrates and caches population tiers per current publication. It
+may read the legacy songs row only as a rollout fallback when the dedicated
+tier row is absent. Publication advance and same-publication maintenance
+freeze release invalidate that process-local hydration.
 
-Publication preparation validates the staged canonical songs count and exact
-ID set against `publication_song_catalog`; deferred commit validates the
-prepared generation again. Cache inheritance requires equal exact catalog
-hashes. Service-info reads only scalar versions, hashes, counts, and path
-pending totals on each poll. A full per-song catalog comparison runs only when
-the live/published hashes differ and is cached in-process by both exact
-version/hash identities.
+Live song payload bytes are process-owned instead of publication-owned.
+`SongsCacheService` builds from the exact live catalog and live `songs` path
+state, plus current season and published population tiers. Its TTL is 30
+seconds, and catalog/path mutation invalidates and primes it. A normal
+five-minute catalog refresh therefore advances live catalog metadata
+immediately without rewriting a publication cache row.
 
-Bounded lazy writes use the shared publication advisory lock, require the
-expected current publication, no working publication, and unfrozen reads, then
-upsert both generation and compatibility rows in one short transaction.
-The surface binding row count/hash/timestamp is updated in the same commit.
-Frozen or transition-raced writes return no row and cannot poison L1.
-An exact current byte/ETag match is returned without an upsert, so service
-restart recovery does not rewrite an already-current songs payload.
-
-The current production surface has 9,255 rows and about 245 MB of JSON for one
-publication. The candidate adds at most 6,319 eager rows (one songs row plus
-6,318 published song/instrument top-10 rows). A read-only stratified sample of
-180 standalone instrument payloads across 20 evenly spaced catalog songs
-measured a `1.09696` standalone-to-leaderboard-all byte ratio, yielding
-19.02 MB logical payload per publication. Keep 20.74 MB as the conservative
-upper bound until a full candidate precompute measures every row. The only lazy space is ten finite overview
-metric/size variants, at most 1.59 MB from measured payloads. Current and
-previous generation rows plus the required current `api_response_cache`
-compatibility mirror therefore add about 57.06 MB logical payload centrally,
-with 62.22 MB retained as the conservative upper bound. If all ten lazy variants exist in both retained generations, their
-current compatibility mirror raises the lazy upper bound to about 4.76 MB;
-table/index overhead is additional. Full precompute writes both compatibility
-and generation staging tables, so incremental eager staging is about 38.04 MB
-centrally and 41.48 MB conservatively. Existing live generation/compatibility
-relations compress logical JSON materially; the current ratios imply roughly
-24.83-27.08 MB steady physical growth, but this is indicative only.
-Incremental WAL, table overhead, and
-promotion-copy cost remain full-scrape A/B measurements rather than inferred
-acceptance evidence.
-
-The rejected service-only A/B on publication 1302 measured the full current
-cache build directly. Head `5a227954` staged 15,574 rows and 267,948,123
-logical JSON bytes, then atomically swapped current while retaining publication
-77. Relative to the 9,255-row baseline, current generation and compatibility
-mirror each added 6,319 rows and 22,805,709 logical bytes. Physical database
-growth was 24,453,120 bytes and filesystem growth 24,596,480 bytes. Peak
-staging/free-space excursion was 409,980,928 bytes, WAL was 466,458,000 bytes,
-and PostgreSQL temp-file/byte deltas were zero. The core precompute took
-167.94 seconds. These measurements bind to the rejected Unicode-escaping head;
-the repaired encoder must be remeasured before service promotion.
-
-The accepted repeat A/B on head `cf044631` staged the repaired current cache
-without changing publication/freeze state. After two bounded lazy overview
-rows, current held 15,576 rows and 264,511,124 logical bytes: `+6,321` rows and
-`+19,368,712` logical bytes over baseline. WAL was 469,401,072 bytes,
-PostgreSQL temp delta remained zero, physical database growth was 13,484,032
-bytes, and peak free-space excursion was 296,656,896 bytes. Current and
-previous generations remained intact and staging was empty after swap.
-
-The accepted cache remains current on publication 80 with 15,576 rows and
-264,511,124 logical JSON bytes; publication 77 remains retained and staging is
-empty. Official deployment did not move publication/freeze pointers.
+Published response measurements from the earlier accepted
+`public-api:songs:v1` trial are historical cache-capacity evidence only; they
+must not be used as the current row count or payload estimate now that the
+large songs row is outside precompute. The bounded lazy and
+leaderboard-derived cache limits remain unchanged.
 
 ### Solo ranking denominator ownership
 
@@ -1052,9 +999,13 @@ exclusive lock.
 
 `publication_path_artifacts` binds one canonical path/max-score row per
 publication catalog song, including authoritative null-generation rows, so
-published path reads do not depend on the mutable `songs` table. Its schema,
+scrape and publication-bound reads do not depend on the mutable `songs` table.
+Operational-live `/api/songs` and `/api/paths` intentionally read live state
+instead, and can therefore reflect service-owned path promotion before the
+next scrape snapshot. Its schema,
 canonical manifest hash, binding contract, retention, read scoping, staged
-promotion metadata, the `Scraper:UsePublicationPathArtifacts` and
+promotion metadata, service-owned automatic promotion, the
+`Scraper:UsePublicationPathArtifacts` and
 `Scraper:EnableScrapePassPathGeneration` flags, and the commit-time
 compare-and-swap into live `songs` rows are owned by
 [Publication path artifact snapshots](../database/PublicationPathArtifactSnapshots.md).

@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: worker
-last_verified: 2026-09-14
-last_verified_commit: d15cbdf7
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
   - FSTService/ScraperWorker.cs
   - FSTService/SnapshotGenerationRetentionSafePointQueue.cs
@@ -43,6 +43,7 @@ sources:
   - FSTService/Scraping/PlayerStatsTierRebuilder.cs
   - FSTService/Scraping/ScrapeTimePrecomputer.cs
   - FSTService/SongCatalogRefreshWorker.cs
+  - FSTService/AutomaticPathGenerationWorker.cs
   - FSTService/Persistence/SongCatalogSnapshot.cs
   - FSTService/Scraping/GlobalLeaderboardScraper.cs
   - FSTService/Scraping/RegistrationBackfillWorker.cs
@@ -126,16 +127,17 @@ read-serving health does not admit the next scrape or imply source readiness.
    - An inexact/safety-merged capture aborts before scrape allocation.
    - Resume mode reloads the immutable catalog bound to the resumed scrape.
    - The selected catalog is carried through `ScrapePassContext` into cleanup
-     precompute. Neither an ordinary pass nor resume may rebuild canonical
-     `/api/songs` from the service singleton after allocation.
+     precompute. Neither an ordinary pass nor resume may rebuild published
+     cache inputs from the service singleton after allocation.
    - Allocation also captures the complete publication-bound path artifact
      snapshot for the new working publication and emits a ready
      `path_artifacts` binding. See
      [Publication path artifact snapshots](../database/PublicationPathArtifactSnapshots.md).
-   - With `Scraper:EnableScrapePassPathGeneration` enabled, the pass then
-     stages pending-song path generations into that candidate snapshot, before
-     the publication read scope opens and before instrument support and scrape
-     requests are built. Staging never writes live `songs` rows.
+   - With optional Phase B `Scraper:EnableScrapePassPathGeneration` enabled,
+     the pass stages pending-song path generations into that candidate
+     snapshot before the publication read scope opens. Production disables
+     this mode because `fstservice` promotes live generations independently;
+     Phase A snapshot capture always remains in the scrape.
 4. **Freeze public reads**
    - Persist the public-read freeze and freeze response-cache expiry.
    - Existing published cache hits remain usable; candidate state is not public.
@@ -191,13 +193,13 @@ read-serving health does not admit the next scrape or imply source readiness.
      critical failures retain the existing enforcement policy.
    - PostgreSQL finalization does not schedule retired wrapper checkpoint or
      rankings-cache-warm calls.
-   - Publication precompute stages canonical freeze-critical JSON: songs,
+   - Publication precompute stages freeze-critical JSON: population tiers,
      page-1 rankings, registered-player defaults, leaderboard bootstrap rows,
      and existing derived cache families. Request aliases project contained
      ranking windows from canonical rows instead of duplicating payloads.
-   - Canonical songs serialization uses the exact publication catalog passed
-     by the scrape context. An absent or supplied-empty candidate catalog
-     fails instead of silently staging an empty or newer live payload.
+   - `internal:population-tiers:v1` is the published catalog-dependent data
+     consumed by live `/api/songs`. `public-api:songs:v1` is no longer staged
+     or verified at publication commit.
    - Dedicated registration workers and the run-once drain own durable
      registration backlog/history work; the retired deferred post-scrape sync
      is not a publication phase.
@@ -232,10 +234,8 @@ read-serving health does not admit the next scrape or imply source readiness.
      report evidence preserves retired identity after older publication-owned
      source maps leave the serving window.
    - Prepare the next publication generation outside the final commit.
-   - When caches are promoted, require the canonical songs payload count and
-     exact song-ID set to match the candidate catalog. When caches are
-     inherited, require the candidate and current exact catalog hashes to be
-     identical.
+   - Population tiers and every other publication-bound cache remain bound to
+     the exact candidate catalog/scope.
 8. **Commit publication**
    - Record commit intent, drain bounded readers, and atomically advance the
      publication pointer and generation-owned state.
@@ -253,8 +253,8 @@ read-serving health does not admit the next scrape or imply source readiness.
    - Contention can defer a prepared publication for retry without exposing it.
      A deferred or restarted commit reconstructs promotion inputs from
      `publication_path_artifacts` alone.
-   - A deferred/restarted commit revalidates the prepared canonical songs
-     payload against the exact publication catalog before pointer movement.
+   - A deferred/restarted commit revalidates prepared publication cache
+     bindings against the exact catalog before pointer movement.
 9. **Release and notify**
    - Unfreeze public reads and invalidate in-process caches.
    - Retire the generation that just left current/previous/working only after
@@ -329,19 +329,24 @@ The service polls Spark Tracks every five minutes by default and persists a
 successful exact provider snapshot into `live_song_catalog` plus live song
 metadata. Allocation and refresh share the publication advisory lock. This
 keeps catalog ingestion current without letting a refresh amend an already
-captured candidate or current publication.
+captured candidate or current publication. A changed live catalog primes the
+30-second songs cache and broadcasts `songs_changed`; additions or metadata
+changes non-blockingly wake `AutomaticPathGenerationWorker`.
 
 `publication_song_catalog` remains the immutable song source for canonical
-songs, path maxima, ranking denominators, and publication caches. Service-info
-reports aggregate live-versus-published additions, removals, and changed
-provider entries; `songs_changed` asks clients to refresh that operational
-telemetry. Songs added to the live catalog after the current publication are
-exposed immediately, metadata only, through operational-live
-`/api/songs/incoming`, so an ingestion during a scrape or post-process does
-not wait for publication to appear. That list never includes maxima, paths,
-ranking denominators, metadata changes, or removals, and it does not alter the
-publication-bound `/api/songs` payload or its caches. Missing exact baselines
-produce unknown lag and an empty incoming list, and full JSON comparison is
+path maxima, ranking denominators, and publication-bound caches. Live
+`/api/songs`, however, immediately combines the exact live catalog and live
+path/max-score rows for all songs with `currentSeason` and published
+population tiers. Temporary ranking percentage mismatch is accepted until the
+next publication commit. `/api/paths` independently resolves the same live path
+state and is not freeze-gated.
+
+Service-info reports aggregate live-versus-published additions, removals, and
+changed provider entries; `songs_changed` asks clients to refresh both live
+songs and the compatibility incoming result. Operational-live
+`/api/songs/incoming` remains for released clients and carries metadata-only
+additions, not maxima, paths, population tiers, or ranking data. Missing exact
+baselines produce unknown lag and an empty incoming list, and full JSON comparison is
 memoized by catalog version/hash so health polling stays bounded.
 
 Matched control scrape `1299` and candidate scrape `1300` accepted the retired
@@ -464,8 +469,8 @@ derived rows while retaining the same published scrape/publication ID.
    publication's completed notification marker is not reopened.
 8. The strict published-source-plus-overlay read context remains active while
    a complete current-publication API cache is built and validated in staging,
-   including canonical songs and per-song/per-instrument top-10 leaderboard
-   rows;
+   including published population tiers and per-song/per-instrument top-10
+   leaderboard rows; `public-api:songs:v1` is no longer included;
    active snapshots, worker projection rows, and legacy fallback are forbidden.
    Base, leeway, and rank-offset keys must exactly match the frozen
    publication scopes. Both staging tables must match, and every key, ETag,
@@ -544,17 +549,11 @@ derived rows while retaining the same published scrape/publication ID.
     depend on `working_publication_id` remaining null, and scrape allocation
     rejects the active max-score freeze/token before creating a generation.
 
-During this maintenance freeze, `/api/songs` may serve its stable process
-cache, immutable current-generation path PNG/JSON files may be served when
-present, and outer-cache exact solo leaderboards may be served. When the songs
-cache was warmed before path promotion, its prior generation ID is temporary
-skew rather than an invalid client path: PNG and JSON requests carrying that
-valid stale ID return `503` with `Retry-After: 30` and never read the old
-immutable directory. Other cold dependent reads use the same `503` path before
-publication read-context or boundary-lease acquisition, so maintenance lock
-waits cannot surface as `500`. Ordinary publication transitions still acquire
-and hold their existing read leases and retain stale-ID `400`/missing-artifact
-`404` behavior. Cacheable ranking/player/band routes otherwise serve the prior
+During this maintenance freeze, live `/api/songs` and path PNG/JSON remain
+available. Outer-cache exact solo leaderboards may serve published rows, while
+other cold dependent publication-bound reads use `503` before publication
+read-context or boundary-lease acquisition, so maintenance lock waits cannot
+surface as `500`. Cacheable ranking/player/band routes otherwise serve the prior
 published cache or return `503`; exact solo leaderboards never fall through to
 current max-score/leeway reads. Player tracking, selected-profile registration
 activity, manual `POST /api/backfill/{accountId}`, and band sync registration
@@ -635,7 +634,8 @@ When `Scraper:UsePublicationPathArtifacts` is enabled, the publication read
 middleware also opens a `PathDataStore` publication read scope for the exact
 request publication before downstream execution, so every publication-bound
 consumer resolves path state and CHOpt maxima from that generation's snapshot.
-See
+Live `/api/songs` and `/api/paths` are outside this scope and therefore never
+use publication pinning. See
 [Publication path artifact snapshots](../database/PublicationPathArtifactSnapshots.md).
 
 Covered service reads first resolve an L1 entry bound to publication and the

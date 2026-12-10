@@ -8,6 +8,7 @@ import { createPopulatedScenario, E2E_NOW, type AppScenario } from '../../../fix
 // Titles sort into the first rows of the default title sort on every viewport.
 const INCOMING_TITLE = 'Aardvark Incoming Song';
 const REFRESHED_TITLE = 'Aardvark Refreshed Song';
+const REFRESHED_CATALOG_TITLE = 'Aardvark Live Catalog Song';
 
 function createIncomingSong(template: ServerSong, title: string): ServerSong {
   return {
@@ -71,11 +72,16 @@ test('pending catalog changes list incoming songs without a banner', async ({
   await expect(page.getByText(INCOMING_TITLE, { exact: true })).toBeVisible();
   await expectNoCatalogBanner(page);
 
-  // A catalog change refreshes the incoming list and still shows no banner.
+  // A catalog change refreshes both live and incoming song data.
   await expect.poll(() => api.socketConnections).toBeGreaterThanOrEqual(1);
+  const catalogRequests = api.count('/api/songs');
   const incomingRequests = api.count('/api/songs/incoming');
-  const incoming = api.current().incomingSongs;
-  incoming.songs = [createIncomingSong(incoming.songs[0]!, REFRESHED_TITLE)];
+  const scenario = api.current();
+  scenario.songs.songs[1]!.title = REFRESHED_CATALOG_TITLE;
+  scenario.songsEtag = '"e2e-songs-v2"';
+  scenario.incomingSongs.songs = [
+    createIncomingSong(scenario.incomingSongs.songs[0]!, REFRESHED_TITLE),
+  ];
   api.send({
     type: 'songs_changed',
     total: 13,
@@ -83,8 +89,11 @@ test('pending catalog changes list incoming songs without a banner', async ({
     awaitingPublication: 4,
     at: E2E_NOW,
   });
+  await expect.poll(() => api.count('/api/songs'))
+    .toBeGreaterThan(catalogRequests);
   await expect.poll(() => api.count('/api/songs/incoming'))
     .toBeGreaterThan(incomingRequests);
+  await expect(page.getByText(REFRESHED_CATALOG_TITLE, { exact: true })).toBeVisible();
   await expect(page.getByText(REFRESHED_TITLE, { exact: true })).toBeVisible();
   await expectNoCatalogBanner(page);
 });

@@ -17,11 +17,15 @@ public static partial class ApiEndpoints
 
     public static void MapSongEndpoints(this WebApplication app)
     {
-        app.MapGet("/api/songs", (HttpContext httpContext, FestivalService service, IPathDataStore pathStore, IMetaDatabase metaDb, GlobalLeaderboardPersistence persistence, SongsCacheService songsCache, ScrapeTimePrecomputer precomputer, PublicReadGateService publicReadGate, IOptions<ScraperOptions> scraperOptions, ILoggerFactory loggerFactory, [FromKeyedServices("LeaderboardAllCache")] ResponseCacheService publicationCache) =>
+        app.MapGet("/api/songs", (HttpContext httpContext, FestivalService service, IPathDataStore pathStore, IMetaDatabase metaDb, GlobalLeaderboardPersistence persistence, SongsCacheService songsCache, ScrapeTimePrecomputer precomputer, ILoggerFactory loggerFactory) =>
         {
-            httpContext.Response.Headers.CacheControl = "public, max-age=1800, stale-while-revalidate=3600";
+            httpContext.Response.Headers.CacheControl =
+                "public, max-age=60, stale-while-revalidate=300";
+            SetSongsPublicationHeaders(
+                httpContext,
+                metaDb,
+                loggerFactory);
 
-            // ── Check cache ──────────────────────────────────────
             {
                 var result = CacheHelper.ServeIfCached(httpContext, songsCache.Get());
                 if (result is not null)
@@ -31,70 +35,6 @@ public static partial class ApiEndpoints
                 }
             }
 
-            var canUsePublishedFallback =
-                publicReadGate.FailedCandidateIsolationActive
-                || publicReadGate.IsFrozen
-                   && !publicReadGate.RequiresCachedReads;
-            var usePublicationPathArtifacts =
-                scraperOptions.Value.UsePublicationPathArtifacts;
-            var boundPublicationId =
-                httpContext.GetPublicationReadContext()?.PublicationId
-                ?? (usePublicationPathArtifacts
-                    ? metaDb.GetPublicationPointerState()
-                        .CurrentPublicationId
-                    : null);
-            if (canUsePublishedFallback &&
-                !scraperOptions.Value.EnableAutomaticPathGeneration)
-            {
-                try
-                {
-                    var fallbackJsonOptions = httpContext.RequestServices
-                        .GetRequiredService<IOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>>()
-                        .Value.SerializerOptions;
-                    var publishedJson =
-                        usePublicationPathArtifacts
-                        && boundPublicationId is long fallbackPublicationId
-                            ? SongsCacheService
-                                .BuildBoundPublicationSongsJson(
-                                    fallbackPublicationId,
-                                    pathStore,
-                                    metaDb,
-                                    persistence,
-                                    precomputer,
-                                    fallbackJsonOptions)
-                            : SongsCacheService.BuildPublishedSongsJson(
-                                pathStore,
-                                metaDb,
-                                persistence,
-                                precomputer,
-                                fallbackJsonOptions);
-                    httpContext.Response.Headers.CacheControl = "no-store";
-                    httpContext.Response.Headers.ETag =
-                        ResponseCacheService.ComputeETag(publishedJson);
-                    httpContext.Response.Headers["X-FST-Songs-Source"] =
-                        "published-catalog-fallback";
-                    httpContext.Response.ContentType =
-                        "application/json; charset=utf-8";
-                    return Results.Bytes(
-                        publishedJson,
-                        "application/json");
-                }
-                catch (Exception ex)
-                {
-                    loggerFactory
-                        .CreateLogger("FSTService.Api.SongEndpoints")
-                        .LogWarning(
-                            ex,
-                            "Failed to build the published /api/songs fallback during the public-read freeze.");
-                }
-            }
-
-            var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(
-                httpContext,
-                publicationCache);
-            if (frozenMiss is not null) return frozenMiss;
-
-            // ── Build response ───────────────────────────────────
             var jsonOpts = httpContext.RequestServices
                 .GetRequiredService<IOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>>()
                 .Value.SerializerOptions;
@@ -103,77 +43,38 @@ public static partial class ApiEndpoints
             string etag;
             try
             {
-                // Publication-bound mode: the durable row is owned by the
-                // publication pipeline. Hydrate from it instead of rebuilding
-                // and persisting process-local state.
-                var hydrated =
-                    songsCache.PublicationBoundReads
-                    && songsCache.TryHydrateFromDurablePublicationCache()
-                        ? songsCache.Get()
-                        : null;
-                if (hydrated is not null)
-                {
-                    httpContext.Response.ContentType =
-                        "application/json; charset=utf-8";
-                    return CacheHelper.ServeIfCached(
-                        httpContext,
-                        hydrated)!;
-                }
-
                 while (true)
                 {
                     var token = songsCache.CaptureBuildToken();
-                    jsonBytes =
-                        usePublicationPathArtifacts
-                        && boundPublicationId is long buildPublicationId
-                            ? SongsCacheService
-                                .BuildBoundPublicationSongsJson(
-                                    buildPublicationId,
-                                    pathStore,
-                                    metaDb,
-                                    persistence,
-                                    precomputer,
-                                    jsonOpts)
-                            : SongsCacheService.BuildSongsJson(
-                                service,
-                                pathStore,
-                                metaDb,
-                                persistence,
-                                precomputer,
-                                jsonOpts);
+                    jsonBytes = SongsCacheService.BuildSongsJson(
+                        service,
+                        pathStore,
+                        metaDb,
+                        persistence,
+                        precomputer,
+                        jsonOpts);
                     var writeResult = songsCache.TrySetIfBuildTokenUnchanged(
                         jsonBytes,
                         token,
-                        out etag,
-                        persistPublicationCache:
-                            !songsCache.PublicationBoundReads);
+                        out etag);
                     if (writeResult == SongsCacheWriteResult.Stored)
                     {
                         break;
                     }
-                    if (writeResult is
-                        SongsCacheWriteResult.Blocked or
-                        SongsCacheWriteResult.DurableStoreFailed)
+                    if (writeResult ==
+                        SongsCacheWriteResult.Blocked)
                     {
-                        httpContext.Response.Headers.CacheControl = "no-store";
-                        httpContext.Response.Headers["Retry-After"] = "30";
-                        return Results.Problem(
-                            title: "Published songs unavailable",
-                            detail: "A stable songs response is not available while public reads are transitioning. Retry shortly.",
-                            statusCode:
-                                StatusCodes.Status503ServiceUnavailable);
+                        httpContext.Response.Headers.ETag = etag;
+                        httpContext.Response.ContentType =
+                            "application/json; charset=utf-8";
+                        return Results.Bytes(
+                            jsonBytes,
+                            "application/json");
                     }
                 }
             }
             catch (Exception ex)
             {
-                if (usePublicationPathArtifacts
-                    && ex is
-                        PublicationPathArtifactsUnavailableException)
-                {
-                    throw;
-                }
-
                 var stale = songsCache.GetStale();
                 if (stale is not null)
                 {
@@ -302,17 +203,18 @@ public static partial class ApiEndpoints
             string instrument,
             string difficulty,
             string? generationId,
-            PathArtifactResolver resolver,
-            PublicReadGateService publicReadGate) =>
-            GetPathArtifactResult(
+            PathArtifactResolver resolver) =>
+        {
+            httpContext.Response.Headers.CacheControl =
+                GetPathArtifactCacheControl(generationId);
+            return GetPathArtifactResult(
                 songId,
                 instrument,
                 difficulty,
                 "png",
                 generationId,
-                resolver,
-                httpContext,
-                publicReadGate))
+                resolver);
+        })
         .WithTags("Paths")
         .RequireRateLimiting("public");
 
@@ -323,17 +225,18 @@ public static partial class ApiEndpoints
             string instrument,
             string difficulty,
             string? generationId,
-            PathArtifactResolver resolver,
-            PublicReadGateService publicReadGate) =>
-            GetPathArtifactResult(
+            PathArtifactResolver resolver) =>
+        {
+            httpContext.Response.Headers.CacheControl =
+                GetPathArtifactCacheControl(generationId);
+            return GetPathArtifactResult(
                 songId,
                 instrument,
                 difficulty,
                 "json",
                 generationId,
-                resolver,
-                httpContext,
-                publicReadGate))
+                resolver);
+        })
         .WithTags("Paths")
         .RequireRateLimiting("public");
     }
@@ -344,9 +247,7 @@ public static partial class ApiEndpoints
         string difficulty,
         string extension,
         string? generationId,
-        PathArtifactResolver resolver,
-        HttpContext? httpContext = null,
-        PublicReadGateService? publicReadGate = null)
+        PathArtifactResolver resolver)
     {
         if (!PathGenerationInstruments.Definitions.Any(
                 definition => definition.Instrument == instrument))
@@ -379,13 +280,6 @@ public static partial class ApiEndpoints
                 PathArtifactResolutionFailure
                     .UnavailableInCurrentGeneration)
             {
-                var unavailable =
-                    ServePathUnavailableDuringMaxScoreMaintenance(
-                        httpContext,
-                        publicReadGate);
-                if (unavailable is not null)
-                    return unavailable;
-
                 if (resolutionFailure ==
                     PathArtifactResolutionFailure
                         .UnavailableInCurrentGeneration)
@@ -403,13 +297,6 @@ public static partial class ApiEndpoints
         }
         if (!File.Exists(artifact.FilePath))
         {
-            var unavailable =
-                ServePathUnavailableDuringMaxScoreMaintenance(
-                    httpContext,
-                    publicReadGate);
-            if (unavailable is not null)
-                return unavailable;
-
             return Results.NotFound(new
             {
                 error = extension == "png"
@@ -423,33 +310,41 @@ public static partial class ApiEndpoints
             extension == "png" ? "image/png" : "application/json");
     }
 
-    private static IResult?
-        ServePathUnavailableDuringMaxScoreMaintenance(
-            HttpContext? httpContext,
-            PublicReadGateService? publicReadGate)
+    private static string GetPathArtifactCacheControl(
+        string? generationId) =>
+        string.IsNullOrEmpty(generationId)
+            ? "public, max-age=300"
+            : "public, max-age=31536000, immutable";
+
+    private static void SetSongsPublicationHeaders(
+        HttpContext httpContext,
+        IMetaDatabase metaDb,
+        ILoggerFactory loggerFactory)
     {
-        if (httpContext is null
-            || publicReadGate is null)
+        httpContext.Response.Headers.Append(
+            "Vary",
+            PublicationReadContextMiddleware.PublicationHeader);
+        try
         {
-            return null;
+            var publicationId =
+                metaDb.GetPublicationPointerState()
+                    .CurrentPublicationId;
+            if (publicationId.HasValue)
+            {
+                httpContext.Response.Headers[
+                    PublicationReadContextMiddleware.PublicationHeader] =
+                    publicationId.Value.ToString(
+                        System.Globalization.CultureInfo
+                            .InvariantCulture);
+            }
         }
-
-        var state = publicReadGate.GetState();
-        if (!state.MaxScoreMaintenance
-            || !state.RequiresCachedReads)
+        catch (Exception ex)
         {
-            return null;
+            loggerFactory
+                .CreateLogger("FSTService.Api.SongEndpoints")
+                .LogWarning(
+                    ex,
+                    "Could not attach the current publication id to the live songs response.");
         }
-
-        httpContext.Response.Headers.CacheControl =
-            "no-store";
-        httpContext.Response.Headers["Retry-After"] =
-            "30";
-        return Results.Problem(
-            title: "Published path unavailable",
-            detail:
-                "The requested published path artifact is not available while max-score maintenance owns the current publication. Retry after maintenance completes.",
-            statusCode:
-                StatusCodes.Status503ServiceUnavailable);
     }
 }

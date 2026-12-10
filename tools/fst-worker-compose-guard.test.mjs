@@ -934,7 +934,7 @@ function buildLeaderboardRivalsBatchRunonceConfig({
     Scraper__LeaderboardRivalsMaxDegreeOfParallelism:
       accountBatchSize,
     Scraper__UsePublicationPathArtifacts: "true",
-    Scraper__EnableScrapePassPathGeneration: "true",
+    Scraper__EnableScrapePassPathGeneration: "false",
     Scraper__EnableAutomaticPathGeneration: "false",
     Features__EnforcePublicationCriticalPhases: "true",
     Features__EnforceScopeCompletenessManifests: "true",

@@ -25,7 +25,8 @@ public sealed class PathDataStore : IPathDataStore
     private DateTime _maxScoresCacheTime;
     private long _maxScoresCacheRevision;
     private readonly object _maxScoresCacheLock = new();
-    private static readonly TimeSpan MaxScoresCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan MaxScoresCacheTtl =
+        TimeSpan.FromSeconds(30);
 
     // ── Publication-scoped caches (never mixed with the live cache) ──
     private readonly object _publicationCacheLock = new();
@@ -130,6 +131,30 @@ public sealed class PathDataStore : IPathDataStore
         cmd.Parameters.AddWithValue("songId", songId);
         using var r = cmd.ExecuteReader();
         return r.Read() ? ReadPathGenerationState(r) : null;
+    }
+
+    public PathGenerationState?
+        GetPublicationPathGenerationStateByGenerationId(
+            string songId,
+            string generationId)
+    {
+        using var conn = _ds.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT {PublicationPathArtifactSchema.ReadColumns}
+            FROM publication_path_artifacts artifact
+            WHERE artifact.song_id = @songId
+              AND artifact.path_artifact_generation_id =
+                    @generationId
+            ORDER BY artifact.publication_id DESC
+            LIMIT 1
+            """;
+        cmd.Parameters.AddWithValue("songId", songId);
+        cmd.Parameters.AddWithValue("generationId", generationId);
+        using var reader = cmd.ExecuteReader();
+        return reader.Read()
+            ? ReadPathGenerationState(reader)
+            : null;
     }
 
     public IDisposable BeginPublicationRead(long publicationId)

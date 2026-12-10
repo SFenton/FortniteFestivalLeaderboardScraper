@@ -259,6 +259,51 @@ describe('api/client', () => {
       expect(stored.data.songs[0].songId).toBe('s2');
     });
 
+    it('replaces same-publication cache data when the live catalog ETag changes', async () => {
+      localStorage.setItem(SONGS_CACHE_KEY, JSON.stringify({
+        version: SONGS_CACHE_VERSION,
+        scope: PUBLIC_CATALOG_CACHE_SCOPE,
+        publicationId: 42,
+        data: {
+          songs: [{ songId: 's1', title: 'Old', artist: 'Artist' }],
+          count: 1,
+          currentSeason: 6,
+        },
+        etag: '"old-live-etag"',
+      }));
+      const refreshed = {
+        songs: [{
+          songId: 's1',
+          title: 'Updated',
+          artist: 'Artist',
+          awaitingPublication: true,
+          maxScores: { Solo_Guitar: 209100 },
+          pathArtifactGenerationId: 'generation-live',
+        }],
+        count: 1,
+        currentSeason: 6,
+      };
+      (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve(refreshed),
+        headers: new Headers({ etag: '"new-live-etag"' }),
+      });
+
+      await expect(api.getSongs()).resolves.toEqual(refreshed);
+      expect(global.fetch).toHaveBeenCalledWith('/api/songs', {
+        headers: { 'If-None-Match': '"old-live-etag"' },
+        cache: 'no-cache',
+      });
+      expect(JSON.parse(localStorage.getItem(SONGS_CACHE_KEY)!)).toEqual({
+        version: SONGS_CACHE_VERSION,
+        scope: PUBLIC_CATALOG_CACHE_SCOPE,
+        publicationId: 42,
+        data: refreshed,
+        etag: '"new-live-etag"',
+      });
+    });
+
     it('preserves ETag and no-cache semantics when a caller supplies a signal', async () => {
       const cached = { songs: [{ songId: 's1', title: 'Old', artist: 'Artist' }], count: 1, currentSeason: 5 };
       localStorage.setItem(SONGS_CACHE_KEY, JSON.stringify({

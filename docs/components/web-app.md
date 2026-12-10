@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: web
-last_verified: 2026-10-07
-last_verified_commit: a4b8bf4d
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
   - FortniteFestivalWeb/src/pages/songs/modals/SortModal.tsx
   - FortniteFestivalWeb/src/pages/suggestions/components/SuggestionsMixLimit.tsx
@@ -71,6 +71,9 @@ sources:
   - FortniteFestivalWeb/src/hooks/data/useServiceInfo.ts
   - FortniteFestivalWeb/src/hooks/data/useIncomingSongsRefresh.ts
   - FortniteFestivalWeb/src/pages/songs/SongsPage.tsx
+  - FortniteFestivalWeb/src/pages/songinfo/SongDetailPage.tsx
+  - FortniteFestivalWeb/src/pages/songinfo/components/path/PathsModal.tsx
+  - FortniteFestivalWeb/src/pages/songinfo/firstRun/demo/PathPreviewDemo.tsx
   - FortniteFestivalWeb/src/hooks/ui/useScrollUpdateScheduler.ts
   - FortniteFestivalWeb/src/hooks/ui/useVirtualListScrollMargin.ts
   - FortniteFestivalWeb/e2e/specs/responsive/settings-progress.spec.ts
@@ -544,17 +547,27 @@ is added, and publication-boundary cache/reset ownership is unchanged.
 
 `FestivalContext` also loads `/api/songs/incoming` (query key
 `['songs','incoming']`, one-minute stale time, five-minute refetch) and appends
-songs missing from the published catalog with `awaitingPublication: true`, so a
-song ingested mid-scrape or mid-post-process is listed and routable immediately
-with empty leaderboards until publication. On the Songs page,
-`useIncomingSongsRefresh` subscribes to the shared application WebSocket and
-invalidates only that query after `songs_changed`.
-The song detail page skips publication-bound leaderboard, band, member-score,
-and score-history reads for such a song (during a scrape freeze those routes
-would otherwise return `503` because the song is absent from the publication
-cache) and renders empty cards without blocking page readiness.
-Published entries always win, so metadata changes and removals still wait for
-publication, and an incoming-list failure never blocks the published catalog.
+songs missing from the live `/api/songs` catalog with
+`awaitingPublication: true`. This remains a backward-compatibility fallback for
+released clients and transient catalog gaps; live entries always win.
+`useIncomingSongsRefresh` is mounted on both the Songs page and the song detail
+page. It subscribes to the shared application WebSocket and invalidates both
+`queryKeys.songs()` and `queryKeys.incomingSongs()` after `songs_changed`, so
+catalog metadata, live maxima, and generated path metadata refresh together.
+
+An incoming-only song still has no published leaderboard state, so the detail
+page skips publication-bound leaderboard, band, member-score, and score-history
+queries and renders their empty cards without blocking page readiness. Path
+viewing is different: `View Paths` is enabled as soon as
+`pathArtifactGenerationId` is present, including when
+`awaitingPublication: true`. `PathsModal` and `PathPreviewDemo` request the live
+`/api/paths/...` endpoints without publication-pinning query parameters; they
+retain only the immutable `?generationId=...` selector.
+
+Live entries always win over the compatibility incoming result, and an
+incoming-list failure never blocks the live catalog. Catalog changes, including
+metadata changes and removals, are now observable through `/api/songs`
+immediately rather than waiting for a leaderboard publication.
 
 Catalog publication lag (`serviceInfo.catalog`) is operational state only. The
 Songs page does not show a catalog-update banner or any count of changes

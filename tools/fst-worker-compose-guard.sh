@@ -1237,7 +1237,6 @@ if data_profile == "leaderboard-rivals-batch":
             "Scraper__LeaderboardRivalsMaxDegreeOfParallelism=4")
     for name in (
         "Scraper__UsePublicationPathArtifacts",
-        "Scraper__EnableScrapePassPathGeneration",
         "Features__EnforcePublicationCriticalPhases",
         "Features__EnforceScopeCompletenessManifests",
         "Features__RequireSuccessfulScrapeWriters",
@@ -1256,6 +1255,7 @@ if data_profile == "leaderboard-rivals-batch":
                 f"requires {name}=true")
     for name in (
         "Scraper__EnableAutomaticPathGeneration",
+        "Scraper__EnableScrapePassPathGeneration",
         "Features__UseStoredSoloProjectionRanksForFilteredReads",
         "Features__WriteLogicalLeaderboardVersions",
         "DatabaseMaintenance__SnapshotRetentionRewriteEnabled",

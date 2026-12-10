@@ -1,8 +1,8 @@
 ---
 status: living-runbook
 owner: data
-last_verified: 2026-09-30
-last_verified_commit: b801fdf3
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
   - FSTService/ScraperOptions.cs
   - FSTService/Api/AdminEndpoints.cs
@@ -34,6 +34,7 @@ sources:
   - FSTService/Scraping/BandRankingRepairService.cs
   - FSTService/Persistence/BandCurrentProjectionBuilder.cs
   - FSTService/Scraping/PathGenerationCoordinator.cs
+  - FSTService/AutomaticPathGenerationWorker.cs
   - FSTService/Api/PublicReadGateService.cs
   - FSTService/Api/PublicationReadContext.cs
   - FSTService/Api/SongEndpoints.cs
@@ -44,8 +45,10 @@ update_triggers:
 
 # Max-score correction maintenance
 
-Routine MIDI updates automatically regenerate paths and maxima through worker
-scrape-pass staging and publish with the completed scrape, without approval.
+Routine MIDI updates automatically regenerate paths and maxima through the
+service-owned `AutomaticPathGenerationWorker` and promote the live `songs`
+row independently of the next scrape publication. Phase A snapshots preserve
+the corresponding immutable path state for that future worker scrape.
 See [path generation](../components/path-generation.md). This runbook covers
 explicit repairs outside that normal publication flow.
 
@@ -75,7 +78,11 @@ Before plan or apply:
    marker, and completed visible routine player and band detection lanes;
 5. require each target's current v2 immutable generation directory, manifest,
    complete expected artifact tree, and hashes to be present and coherent;
-6. keep `Scraper__EnableAutomaticPathGeneration=false`.
+6. run every maintenance CLI command with
+   `Scraper__EnableAutomaticPathGeneration=false`; this prevents the bounded
+   one-shot maintenance process from also registering a service background
+   generator. It does not redefine the normal role file, where `fstservice`
+   keeps automatic generation enabled outside this procedure.
 
 Stage acquires the distributed path-generation lease, creates complete
 immutable generations serially, and never changes a `songs` pointer. Discovery

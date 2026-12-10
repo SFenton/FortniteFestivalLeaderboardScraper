@@ -22,7 +22,7 @@ public sealed class PublicationApiCacheBenchmarkTests
     }
 
     [Fact]
-    public void Representative_songs_payload_meets_cold_and_warm_targets()
+    public void Representative_publication_payload_meets_cold_and_warm_targets()
     {
         using var fixture = new InMemoryMetaDatabase();
         var metaDb = fixture.Db;
@@ -52,7 +52,7 @@ public sealed class PublicationApiCacheBenchmarkTests
             + "\"}");
         Assert.NotNull(metaDb.TrySetCurrentCachedResponse(
             publicationId,
-            PublicationApiCacheKeys.Songs,
+            "rankings:overview:adjusted:10",
             json,
             ResponseCacheService.ComputeETag(json)));
         var gate = new PublicReadGateService(
@@ -66,16 +66,16 @@ public sealed class PublicationApiCacheBenchmarkTests
                 PublicationApiResponseCacheService>.Instance);
         var context = new DefaultHttpContext();
         context.Request.Method = HttpMethods.Get;
-        context.Request.Path = "/api/songs";
+        context.Request.Path = "/api/rankings/overview";
         context.SetEndpoint(new RouteEndpoint(
             _ => Task.CompletedTask,
-            RoutePatternFactory.Parse("/api/songs"),
+            RoutePatternFactory.Parse("/api/rankings/overview"),
             order: 0,
             new EndpointMetadataCollection(
                 new HttpMethodMetadata(
                     [HttpMethods.Get]),
                 PublicationBound.Instance),
-            displayName: "/api/songs"));
+            displayName: "/api/rankings/overview"));
         Assert.True(
             PublicApiResponseCachePolicy
                 .TryCreateRequestPlan(

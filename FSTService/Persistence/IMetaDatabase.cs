@@ -131,6 +131,7 @@ public interface IMetaDatabase : IDisposable
             PublicationPathPromotionRequest request);
     IReadOnlyList<PublicationPathPromotionRow>
         GetPublicationPathPromotions(long publicationId);
+    bool HasPendingStagedPathPromotions(long publicationId);
     bool IsPathArtifactGenerationReferenced(
         string songId,
         string generationId);

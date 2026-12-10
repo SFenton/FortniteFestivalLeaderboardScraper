@@ -192,6 +192,49 @@ public sealed class PathArtifactEndpointTests : IDisposable
             Assert.IsAssignableFrom<IStatusCodeHttpResult>(json).StatusCode);
     }
 
+    [Fact]
+    public void Explicit_superseded_generation_resolves_historical_publication_state()
+    {
+        const string songId = "transition";
+        const string supersededGeneration = "generation-1";
+        const string liveGeneration = "generation-2";
+        var store = new ResolverStore(
+            CreateState(songId, liveGeneration),
+            new Dictionary<string, PathGenerationState>
+            {
+                [supersededGeneration] =
+                    CreateState(songId, supersededGeneration),
+            });
+        var resolver = new PathArtifactResolver(
+            store,
+            Options.Create(new ScraperOptions
+            {
+                DataDirectory = _dataDirectory,
+            }));
+        WriteGenerationArtifact(
+            songId,
+            supersededGeneration,
+            "Solo_Guitar",
+            "{}");
+
+        var artifact = ApiEndpoints.GetPathArtifactResult(
+            songId,
+            "Solo_Guitar",
+            "expert",
+            "json",
+            supersededGeneration,
+            resolver);
+
+        var file =
+            Assert.IsType<PhysicalFileHttpResult>(artifact);
+        Assert.Contains(
+            Path.Combine(
+                "generations",
+                supersededGeneration),
+            file.FileName,
+            StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("Solo_PeripheralCymbals")]
     [InlineData("Solo_PeripheralDrums")]
@@ -382,7 +425,10 @@ public sealed class PathArtifactEndpointTests : IDisposable
                 ExpectedInstruments = ["Solo_Guitar"],
             });
 
-    private sealed class ResolverStore(PathGenerationState state) : IPathDataStore
+    private sealed class ResolverStore(
+        PathGenerationState state,
+        IReadOnlyDictionary<string, PathGenerationState>?
+            historicalStates = null) : IPathDataStore
     {
         public Dictionary<string, PathGenerationState> GetPathGenerationStates()
             => new(StringComparer.Ordinal) { [state.SongId] = state };
@@ -395,6 +441,18 @@ public sealed class PathArtifactEndpointTests : IDisposable
 
         public Dictionary<string, SongMaxScores> GetAllMaxScores()
             => new(StringComparer.Ordinal) { [state.SongId] = state.MaxScores };
+
+        public PathGenerationState?
+            GetPublicationPathGenerationStateByGenerationId(
+                string songId,
+                string generationId) =>
+            songId == state.SongId
+            && historicalStates is not null
+            && historicalStates.TryGetValue(
+                generationId,
+                out var historical)
+                ? historical
+                : null;
 
         public Task<PathGenerationPromotionOutcome> TryPromoteGenerationAsync(
             PathGenerationPromotion promotion,

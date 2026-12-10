@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: operations
-last_verified: 2026-12-09
-last_verified_commit: 1a135cb4
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
   - FSTService/Persistence/MetaDatabase.FrozenAcquisitionAbandonment.cs
   - docker-compose.yml
@@ -10,6 +10,7 @@ sources:
   - deploy/config/fstservice-role.env
   - deploy/config/fstworker-role.env
   - FSTService/StartupInitializer.cs
+  - FSTService/AutomaticPathGenerationWorker.cs
   - FSTService/Scraping/ItemShopService.cs
   - FSTService/Persistence/DatabaseInitializer.cs
   - FSTService/Persistence/PublicationGeneration.cs
@@ -105,8 +106,8 @@ and run as the same Unix owner, or set one explicit shared absolute lock path.
 | Service | Role | Key boundary |
 |---|---|---|
 | `postgres` | PostgreSQL 17 source of truth | Persistent data volume on the FST drive |
-| `fstservice` | API/frontend role | No Docker socket; scheduled scraper disabled; owns Item Shop provider reconciliation |
-| `fstworker` | Full mutation worker | `worker` profile, bounded process-crash restart, worker-only Docker socket, guarded host startup; loads persisted Item Shop state only |
+| `fstservice` | API/frontend and live catalog/path owner | No Docker socket; scheduled scraper disabled; owns Epic catalog refresh, automatic CHOpt generation/live promotion, and Item Shop provider reconciliation |
+| `fstworker` | Full mutation worker and Phase A snapshot owner | `worker` profile, bounded process-crash restart, worker-only Docker socket, guarded host startup; captures `publication_path_artifacts` for scrapes but generates no paths |
 | `festivalweb` | Nginx static SPA and reverse proxy | Can render maintenance UI independently of API readiness |
 
 Production PostgreSQL takes most settings from command-line arguments in the
@@ -129,6 +130,11 @@ also supports an embedded SPA fallback for single-container deployments.
 The service role sets `Scraper__EnableItemShopRefresh=true`; the worker role
 sets it to `false`, preventing two processes from replacing the same
 `item_shop_tracks` projection.
+The service role enables
+`Scraper__EnableAutomaticPathGeneration=true` with
+`Scraper__PathGenerationParallelism=1`. The worker explicitly sets both
+automatic live generation and optional scrape-pass staging to `false` while
+retaining `Scraper__UsePublicationPathArtifacts=true`.
 
 When rolling out this ownership split while a scrape is active, recreate
 `fstservice` first and leave the running worker untouched. The old worker
@@ -610,11 +616,13 @@ role. A legacy or partial current mapping is intentionally unhealthy rather
 than silently served; a role that deliberately retains the old read path may
 keep `UsePublishedScopeSources=false` during a coordinated rolling transition.
 
-The worker deployment must also provide `MIDI_ENCRYPTION_KEY` as a valid 32-
-or 64-character hexadecimal AES key when scrape-pass staging is enabled.
-Startup option validation fails before readiness when this prerequisite is
-missing or malformed; the API-only service role does not need the worker
-secret.
+The service deployment must provide `MIDI_ENCRYPTION_KEY` as a valid 32- or
+64-character hexadecimal AES key while automatic path generation is enabled.
+Startup option validation fails before readiness when the key is missing or
+malformed. If an operator explicitly enables optional worker scrape-pass
+staging instead, that mode has the same key requirement and is mutually
+exclusive with service-owned automatic generation. The normal worker role
+needs no CHOpt key because both automatic modes are disabled.
 
 Every publication commit also revalidates the candidate path manifest version,
 row count, canonical hash, and cache ownership. A stale deferred candidate or a

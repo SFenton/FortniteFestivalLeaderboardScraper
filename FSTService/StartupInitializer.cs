@@ -99,8 +99,6 @@ public sealed class StartupInitializer : IHostedService, IHealthCheck
             await VerifyPostgresTransactionModeAsync(ct);
             _log.LogInformation("Startup schema/admission selection completed before runtime pool construction.");
 
-            PurgeSongsRouteCacheRowsIfPublicationBound();
-
             // Clean up any leftover spool files from previous runs
             SpoolWriter<LeaderboardEntry>.CleanupStaleFiles(_log);
             ScraperDataCleanup.DeleteLegacyDatFiles(_scraperOptions.DataDirectory, _log);
@@ -193,40 +191,6 @@ public sealed class StartupInitializer : IHostedService, IHealthCheck
         }
     }
 
-    /// <summary>
-    /// Retires pre-existing <c>public-route:/api/songs</c> rows so the
-    /// canonical <c>public-api:songs:v1</c> row wins immediately after a
-    /// publication-bound rollout. Best effort: runtime plan filtering already
-    /// prevents route-key rows from being read or written in this mode.
-    /// </summary>
-    private void PurgeSongsRouteCacheRowsIfPublicationBound()
-    {
-        if (!_scraperOptions.UsePublicationPathArtifacts
-            || PostgresDefaultTransactionReadOnly)
-        {
-            return;
-        }
-
-        try
-        {
-            var purged = _persistence.Meta
-                .PurgeApiResponseCacheKeysWithPrefix(
-                    PublicApiResponseCachePolicy
-                        .SongsRouteCacheKeyPrefix);
-            if (purged > 0)
-            {
-                _log.LogInformation(
-                    "Purged {Count} legacy /api/songs route-key response cache row(s); the canonical publication songs key now owns the surface.",
-                    purged);
-            }
-        }
-        catch (Exception ex)
-        {
-            _log.LogWarning(
-                ex,
-                "Could not purge legacy /api/songs route-key response cache rows. Publication-bound reads still ignore them.");
-        }
-    }
 
     private async Task InitializeReadOnlyUntilAvailableAsync(CancellationToken ct)
     {

@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: worker
-last_verified: 2026-10-07
-last_verified_commit: b801fdf3
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
   - FSTService/Persistence/MetaDatabase.FrozenAcquisitionAbandonment.cs
   - FSTService/Persistence/MetaDatabase.StartupFrozenAcquisitionRecovery.cs
@@ -21,6 +21,7 @@ sources:
   - FSTService/SnapshotGenerationRetentionSafePointQueue.cs
   - FSTService/Scraping/ScrapePassPathIngestion.cs
   - FSTService/SongCatalogRefreshWorker.cs
+  - FSTService/AutomaticPathGenerationWorker.cs
   - FSTService/Scraping/ItemShopService.cs
   - FSTService/StartupInitializer.cs
   - FSTService/ScrapePhase.cs
@@ -346,12 +347,12 @@ state is excluded from this transition.
 
 The public service independently polls the Spark Tracks catalog on the
 boundary-aligned `Scraper:SongSyncInterval` (five minutes by default). It
-persists only successful exact provider snapshots and shares the publication
-advisory lock, so refresh defers rather than racing allocation or commit. This
-poller does not publish leaderboard data or generate paths. New/changed catalog
-entries become canonical only after a worker allocates a later publication and
-that pass completes its normal derived-state, cache, notification, and cleanup
-contract.
+persists successful exact provider snapshots to `live_song_catalog` and
+`songs`, refreshes the live songs cache, and broadcasts `songs_changed`.
+Additions and metadata changes non-blockingly wake the service-owned automatic
+path worker. The poller never publishes leaderboard data. New/changed catalog
+entries become part of the worker's publication snapshot only when a later
+scrape allocation captures them.
 
 The pre-scrape notification gate treats an exact published-scrape marker with
 all required notification surfaces already complete as terminal during a
@@ -387,14 +388,16 @@ try-acquire or orphaned durable token still fails immediately. Ordinary scrape
 freezes continue to use the existing background-work boundary rather than this
 max-score-only rejection.
 
-Optimal-path generation is a separate coordinated workload. The production
-worker enables bounded scrape-pass staging for pending songs. MIDI-driven
-maximum changes require no approval: validated immutable generations attach to
-the candidate and become public with the completed scrape. Legacy maximum-score
-review holds are automatically eligible again. Generic option defaults remain
-disabled; the old API-owned automatic generator is rejected at startup, and
-admin regeneration is blocked in publication-bound mode. Complete catalogue
-migrations remain sequential and resumable. See [Path generation](path-generation.md).
+Optimal-path generation is a separate coordinated workload owned by
+`fstservice`, not the full worker. The worker role sets
+`EnableAutomaticPathGeneration=false` and
+`EnableScrapePassPathGeneration=false`. Phase A remains enabled: each
+`StartScrapeRun` captures `publication_path_artifacts` from live state for the
+working publication, and those immutable rows remain the path/max-score source
+for worker scrapes, ranking/statistics work, and publication-bound consumers.
+Admin regeneration is allowed with Phase A snapshots and is blocked only by an
+enabled scrape-pass staging mode or a working publication that has pending
+staged promotions. See [Path generation](path-generation.md).
 
 New generations also record chart-derived double-bass support from the
 original decrypted plastic-drum MIDI, without additional CHOpt runs. This
@@ -423,15 +426,15 @@ reads frozen and notification recovery blocked forever. See
 
 Scrape allocation additionally captures the publication-bound path artifact
 snapshot for the new working publication, and publication preparation re-emits
-that binding. With `Scraper:EnableScrapePassPathGeneration` enabled, the scrape
-pass then stages generations for pending catalog songs into that candidate
-snapshot, between allocation and the publication read scope, bounded by
+that binding. The optional Phase B mode, when explicitly enabled, stages
+generations for pending catalog songs into that candidate snapshot between
+allocation and the publication read scope, bounded by
 `Scraper:ScrapePassPathGenerationMaxSongs` and
-`Scraper:ScrapePassPathGenerationTimeout`. Staging never writes live `songs`
-rows: staged rows are promoted by a compare-and-swap inside the publication
-commit transaction. `deploy/config/fstworker-role.env` enables staging and the
-publication-bound read source for the worker role, so the deployed
-configuration always has exactly one generator. Because the worker keeps
+`Scraper:ScrapePassPathGenerationTimeout`; staged rows are promoted by a
+compare-and-swap inside publication commit. Production disables this optional
+mode because `fstservice` owns live automatic promotion. The worker still sets
+`UsePublicationPathArtifacts=true`, so the deployed Phase A snapshot is always
+captured even though no worker-stage generation occurs. Because the worker keeps
 `SkipStartupSchemaInitialization=true` and never runs DDL, pre-pool startup
 verifies current/working path bindings before any mutation hosted service is
 constructed. Invalid/missing/unready bindings select sticky read-only serving:
@@ -440,12 +443,11 @@ worker, provider sync or publication recovery runs. Previous invalid bindings
 warn without blocking a valid current/working state. Require
 `startup.mutationReady=true` for worker admission; degraded HTTP 200 is only
 read availability and requires correction plus a fresh guarded restart.
-Staging is best-effort: subsystem failures are contained
-and logged, partial progress from a timed-out batch is kept, and blocked or
-repeatedly failing songs are durably deferred so they cannot monopolize later
-passes. The legacy API-owned
-`Scraper:EnableAutomaticPathGeneration=true` mode stays rejected at startup, and
-generation and maintenance code paths keep reading live `songs` rows. See
+When optional Phase B is enabled, staging is best-effort: subsystem failures
+are contained and logged, partial progress from a timed-out batch is kept, and
+blocked or repeatedly failing songs are durably deferred. Production instead
+runs the service-owned generator, whose live generation and maintenance code
+paths keep reading live `songs` rows. See
 [Publication path artifact snapshots](../database/PublicationPathArtifactSnapshots.md).
 
 Max-score correction is a separate CLI-only one-shot mode. It registers no
@@ -1482,24 +1484,28 @@ Role defaults intentionally differ:
 
 - worker writes candidate/published sources and enforces completeness/writer/
   critical-phase gates;
-- service resolves public reads through published sources;
+- service owns live catalog/path promotion and serves live `/api/songs` and
+  `/api/paths`;
+- publication-bound consumers resolve captured path state through Phase A
+  snapshots;
 - publication read-context rollout remains disabled until every bound surface
   is generation-addressable.
 
 A digest-owned max-score maintenance freeze is stricter than a normal scrape
-freeze: covered publication-bound cache misses, including `/api/songs`, return
-`503`; immutable path files keep their established endpoint ownership.
-After derived validation a complete cache swap, workflow completion, and
+freeze: covered publication-bound cache misses return `503`; operational-live
+song and path routes remain available and never consult those publication
+cache misses. After derived validation a complete cache swap, workflow completion, and
 unfreeze commit together. Maintenance precompute uses only frozen-catalog
 publication scopes and their captured populations for song keys and completion
 denominators.
 
-Precompute now stages the canonical `/api/songs` bytes from the same serializer
-as the endpoint and one top-10 per-song/per-instrument leaderboard payload from
-data already loaded for leaderboard-all. Existing overview, composite, generic
-band, registered-player, leaderboard-all, and song-band rows are reused by
-request aliases rather than duplicated. The extra eager surface is bounded by
-the publication catalog/scope set and adds no ranking/query pass.
+Precompute stages one published `internal:population-tiers:v1` row and one
+top-10 per-song/per-instrument leaderboard payload from data already loaded
+for leaderboard-all. Existing overview, composite, generic band,
+registered-player, leaderboard-all, and song-band rows are reused by request
+aliases rather than duplicated. `public-api:songs:v1` is no longer produced or
+verified at publication commit; it remains only a rollout fallback that
+population-tier hydration may read for older publications.
 
 The `caches_staged` checkpoint and every
 later pre-complete state make both staging tables immutable to ordinary cache

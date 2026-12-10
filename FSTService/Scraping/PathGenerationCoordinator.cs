@@ -12,6 +12,7 @@ using Microsoft.Extensions.Options;
 namespace FSTService.Scraping;
 
 public sealed partial class PathGenerationCoordinator
+    : IAutomaticPathGenerationRunner
 {
     private static readonly TimeSpan VersionTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ErrorRecordingTimeout =
@@ -25,6 +26,8 @@ public sealed partial class PathGenerationCoordinator
     private readonly ScrapeProgressTracker _progress;
     private readonly ILogger<PathGenerationCoordinator> _log;
     private readonly IPathGenerationAdmissionLeaseProvider _admissionLeaseProvider;
+    private readonly Func<string, string, bool>? _isGenerationReferenced;
+    private readonly Action? _refreshSongsCache;
     private readonly SemaphoreSlim _choptConcurrency;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _songLocks =
         new(StringComparer.OrdinalIgnoreCase);
@@ -36,7 +39,9 @@ public sealed partial class PathGenerationCoordinator
         IOptions<ScraperOptions> options,
         ScrapeProgressTracker progress,
         ILogger<PathGenerationCoordinator> log,
-        IPathGenerationAdmissionLeaseProvider admissionLeaseProvider)
+        IPathGenerationAdmissionLeaseProvider admissionLeaseProvider,
+        Func<string, string, bool>? isGenerationReferenced = null,
+        Action? refreshSongsCache = null)
     {
         _http = http;
         _store = store;
@@ -46,13 +51,26 @@ public sealed partial class PathGenerationCoordinator
         _log = log;
         _admissionLeaseProvider = admissionLeaseProvider
             ?? throw new ArgumentNullException(nameof(admissionLeaseProvider));
+        _isGenerationReferenced = isGenerationReferenced;
+        _refreshSongsCache = refreshSongsCache;
         _choptConcurrency = new SemaphoreSlim(
             Math.Max(1, options.Value.PathGenerationParallelism));
     }
 
-    public async Task<PathGenerationBatchResult> GeneratePathsAsync(
+    public Task<PathGenerationBatchResult> GeneratePathsAsync(
         IReadOnlyCollection<Song> songs,
         bool force,
+        CancellationToken ct)
+        => GeneratePathsAsync(
+            songs,
+            force,
+            scheduleAutomaticRetries: false,
+            ct);
+
+    private async Task<PathGenerationBatchResult> GeneratePathsAsync(
+        IReadOnlyCollection<Song> songs,
+        bool force,
+        bool scheduleAutomaticRetries,
         CancellationToken ct)
     {
         if (!_options.Value.EnablePathGeneration)
@@ -120,6 +138,8 @@ public sealed partial class PathGenerationCoordinator
                     requests.Count,
                     0);
             }
+
+            CleanupStalePathWorkDirectoriesBestEffort();
 
             PathGenerationExecutionContext execution;
             try
@@ -205,6 +225,14 @@ public sealed partial class PathGenerationCoordinator
                     ct);
             });
             var outcomes = await Task.WhenAll(tasks);
+            if (scheduleAutomaticRetries)
+            {
+                await ScheduleAutomaticRetriesAsync(
+                    requests,
+                    initialStates,
+                    outcomes,
+                    ct);
+            }
 
             var result = new PathGenerationBatchResult(
                 requests.Count,
@@ -288,6 +316,7 @@ public sealed partial class PathGenerationCoordinator
                 "Max-score maintenance staging could not acquire the path-generation lease within 30 seconds.");
         }
         await using var acquiredAdmissionLease = admissionLease;
+        CleanupStalePathWorkDirectoriesBestEffort();
         PathGenerationExecutionContext execution;
         try
         {
@@ -362,14 +391,23 @@ public sealed partial class PathGenerationCoordinator
                 new PathGenerationBatchResult(0, 0, 0, 0, 0));
         }
 
-        var pendingSongIds =
-            _store.GetPendingPathGenerationSongIds();
+        var pendingSongIds = _store
+            .GetAutomaticPathGenerationCandidates(DateTime.UtcNow)
+            .Select(candidate => candidate.SongId)
+            .ToHashSet(StringComparer.Ordinal);
         var candidates = songs
             .Where(song =>
                 SongPathRequest.FromSong(song) is { } request &&
                 pendingSongIds.Contains(request.SongId))
+            .OrderBy(
+                song => SongPathRequest.FromSong(song)!.SongId,
+                StringComparer.Ordinal)
             .ToArray();
-        return GeneratePathsAsync(candidates, force: false, ct);
+        return GeneratePathsAsync(
+            candidates,
+            force: false,
+            scheduleAutomaticRetries: true,
+            ct);
     }
 
     private async Task<PathGenerationAttemptResult> ProcessSongAsync(
@@ -700,6 +738,26 @@ public sealed partial class PathGenerationCoordinator
                 execution.Runtime,
                 expected,
                 maxScores);
+            try
+            {
+                _ = PathArtifactResolver.ValidateImmutableGeneration(
+                    dataDirectory,
+                    promotion.SongId,
+                    promotion.ArtifactGenerationId);
+            }
+            catch (Exception ex)
+                when (ex is not OperationCanceledException)
+            {
+                await CleanupRejectedGenerationAsync(
+                    request,
+                    promotion,
+                    generationDirectory);
+                throw new PathGenerationException(
+                    "artifact_validation",
+                    $"The immutable generation failed validation before promotion: {ex.Message}",
+                    innerException: ex);
+            }
+
             if (!promote)
             {
                 if (ownsProgress)
@@ -712,8 +770,6 @@ public sealed partial class PathGenerationCoordinator
             PathGenerationPromotionOutcome promotionOutcome;
             try
             {
-                using var cacheMutation =
-                    _songsCache.BeginContentMutation();
                 promotionOutcome = await _store.TryPromoteGenerationAsync(
                     promotion,
                     ct);
@@ -757,6 +813,7 @@ public sealed partial class PathGenerationCoordinator
                     Detail: detail);
             }
 
+            RefreshLivePathStateBestEffort();
             if (ownsProgress)
                 _progress.PathGenSongCompleted();
             return new PathGenerationAttemptResult(
@@ -843,6 +900,41 @@ public sealed partial class PathGenerationCoordinator
 
             if (lockAcquired)
                 songLock.Release();
+        }
+    }
+
+    private void RefreshLivePathStateBestEffort()
+    {
+        try
+        {
+            _store.InvalidateCachedState();
+            if (_refreshSongsCache is not null)
+            {
+                _refreshSongsCache();
+            }
+            else
+            {
+                _songsCache.InvalidateForContentChange();
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(
+                ex,
+                "A path generation was promoted, but live path and songs "
+                + "cache refresh failed. The next read or automatic sweep "
+                + "will retry it.");
+            try
+            {
+                _songsCache.InvalidateForContentChange();
+            }
+            catch (Exception invalidationException)
+            {
+                _log.LogWarning(
+                    invalidationException,
+                    "A path generation was promoted, but the songs cache "
+                    + "could not be invalidated after refresh failed.");
+            }
         }
     }
 
@@ -1311,6 +1403,46 @@ public sealed partial class PathGenerationCoordinator
             return;
         }
 
+        if (_isGenerationReferenced is not null)
+        {
+            try
+            {
+                if (_isGenerationReferenced(
+                        promotion.SongId,
+                        promotion.ArtifactGenerationId))
+                {
+                    _log.LogInformation(
+                        "Retained rejected path generation {GenerationId} " +
+                        "for {SongId} because a live or publication " +
+                        "reference still uses it.",
+                        promotion.ArtifactGenerationId,
+                        promotion.SongId);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                var detail =
+                    "Could not verify publication references for the " +
+                    $"rejected immutable generation; retained it: {ex.Message}";
+                _log.LogWarning(
+                    ex,
+                    "Retaining rejected path generation {GenerationId} " +
+                    "for {SongId} because reference verification failed.",
+                    promotion.ArtifactGenerationId,
+                    promotion.SongId);
+                await AppendErrorBestEffortAsync(
+                    CreateError(
+                        promotion.AttemptId,
+                        request,
+                        promotion.DatFileHash,
+                        promotion.Runtime,
+                        "orphan_cleanup",
+                        detail));
+                return;
+            }
+        }
+
         try
         {
             if (Directory.Exists(generationDirectory))
@@ -1340,6 +1472,98 @@ public sealed partial class PathGenerationCoordinator
                     promotion.Runtime,
                     "orphan_cleanup",
                     detail));
+        }
+    }
+
+    private async Task ScheduleAutomaticRetriesAsync(
+        IReadOnlyList<SongPathRequest> requests,
+        IReadOnlyDictionary<string, PathGenerationState> initialStates,
+        IReadOnlyList<PathGenerationAttemptResult> outcomes,
+        CancellationToken ct)
+    {
+        for (var index = 0;
+             index < requests.Count && index < outcomes.Count;
+             index++)
+        {
+            var outcome = outcomes[index];
+            if (outcome.Outcome is not PathGenerationAttemptOutcome.Failed
+                and not PathGenerationAttemptOutcome.Conflicted)
+            {
+                continue;
+            }
+
+            var request = requests[index];
+            initialStates.TryGetValue(request.SongId, out var state);
+            var detail =
+                outcome.Detail
+                ?? outcome.FailureStage
+                ?? "Automatic path generation failed.";
+            try
+            {
+                await _store.SchedulePathGenerationRetryAsync(
+                    request.SongId,
+                    detail,
+                    state?.CatalogLastModified ?? request.LastModified,
+                    ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(
+                    ex,
+                    "Could not schedule automatic path generation retry " +
+                    "for {SongId}.",
+                    request.SongId);
+            }
+        }
+    }
+
+    private void CleanupStalePathWorkDirectoriesBestEffort()
+    {
+        try
+        {
+            var dataDirectory =
+                Path.GetFullPath(_options.Value.DataDirectory);
+            var workRoot = Path.Combine(dataDirectory, ".path-work");
+            if (!Directory.Exists(workRoot))
+                return;
+
+            var cutoff = DateTime.UtcNow - TimeSpan.FromHours(1);
+            foreach (var directoryPath in Directory.EnumerateDirectories(
+                         workRoot))
+            {
+                try
+                {
+                    var directory = new DirectoryInfo(directoryPath);
+                    if ((directory.Attributes & FileAttributes.ReparsePoint) != 0
+                        || directory.LastWriteTimeUtc >= cutoff)
+                    {
+                        continue;
+                    }
+
+                    directory.Delete(recursive: true);
+                    _log.LogInformation(
+                        "Removed stale path staging directory {Directory}.",
+                        directoryPath);
+                }
+                catch (Exception ex)
+                {
+                    _log.LogDebug(
+                        ex,
+                        "Could not remove stale path staging directory " +
+                        "{Directory}.",
+                        directoryPath);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(
+                ex,
+                "Could not inspect stale path staging directories.");
         }
     }
 

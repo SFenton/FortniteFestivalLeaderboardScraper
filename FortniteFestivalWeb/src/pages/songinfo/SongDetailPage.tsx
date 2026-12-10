@@ -45,6 +45,7 @@ import IntensityCard from './components/IntensityCard';
 import { songInfoSlides } from './firstRun';
 import { SONG_BAND_TYPES } from '../../utils/songBandLeaderboards';
 import { bandTypeLabel } from '../../utils/bandTypes';
+import { useIncomingSongsRefresh } from '../../hooks/data/useIncomingSongsRefresh';
 
 import { songDetailCache } from '../../api/pageCache';
 import { queryKeys } from '../../api/queryKeys';
@@ -110,6 +111,7 @@ function resolveSelectedBandMembers(profile: SelectedProfile | null): SelectedBa
 
 export default function SongDetailPage() {
   const { t } = useTranslation();
+  useIncomingSongsRefresh();
   const { songId } = useParams<{ songId: string }>();
   const [searchParams] = useSearchParams();
   const defaultInstrument = (searchParams.get('instrument') as InstrumentKey) || undefined;
@@ -164,7 +166,8 @@ export default function SongDetailPage() {
   const firstRunGateCtx = useMemo(() => ({ hasPlayer: !!player }), [player]);
 
   const activePathInstruments = visiblePathInstruments(settings);
-  const canViewPaths = activePathInstruments.length > 0 && !awaitingPublication;
+  const canViewPaths = activePathInstruments.length > 0
+    && (!awaitingPublication || Boolean(song?.pathArtifactGenerationId));
   const fabSearch = useFabSearch();
   const { filterPlayerScores, filterHistory: filterScoreHistory, leewayParam } = useScoreFilter();
   const [pathsOpen, setPathsOpen] = useState(false);
@@ -182,12 +185,12 @@ export default function SongDetailPage() {
   const cached = songId ? songDetailCache.get(songId) : undefined;
   const scoreHistoryQuery = useQuery({
     ...playerHistoryQueryOptions(selectedAccountId ?? '', songId ?? ''),
-    enabled: !!selectedAccountId && !!songId && !awaitingPublication,
+    enabled: !!song && !!selectedAccountId && !!songId && !awaitingPublication,
   });
   const leaderboardsQuery = useQuery<Awaited<ReturnType<typeof api.getAllLeaderboards>>>({
     queryKey: queryKeys.allLeaderboards(songId ?? '', 10, leewayParam),
     queryFn: ({ signal }) => api.getAllLeaderboards(songId!, 10, leewayParam, { signal }),
-    enabled: !!songId && !awaitingPublication,
+    enabled: !!song && !!songId && !awaitingPublication,
     placeholderData: keepPreviousSongLeaderboards(songId ?? ''),
     ...remoteDataQueryPolicy,
   });
@@ -205,7 +208,7 @@ export default function SongDetailPage() {
       leewayParam,
       { signal },
     ),
-    enabled: !!songId && !awaitingPublication && selectedBandMemberAccountIds.length > 0 && activeInstruments.length > 0,
+    enabled: !!song && !!songId && !awaitingPublication && selectedBandMemberAccountIds.length > 0 && activeInstruments.length > 0,
     ...remoteDataQueryPolicy,
   });
   const bandLeaderboardsQuery = useQuery({
@@ -226,7 +229,7 @@ export default function SongDetailPage() {
       activeBandComboId,
       { signal },
     ),
-    enabled: !!songId && !awaitingPublication,
+    enabled: !!song && !!songId && !awaitingPublication,
     ...remoteDataQueryPolicy,
   });
 

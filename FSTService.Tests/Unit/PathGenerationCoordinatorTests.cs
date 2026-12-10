@@ -565,7 +565,13 @@ public sealed class PathGenerationCoordinatorTests : IDisposable
         var handler = new StaticDatHandler(_encryptedDat);
         var cache = new SongsCacheService();
         cache.Set("""{"stale":true}"""u8.ToArray());
-        var coordinator = CreateCoordinator(chopt, store, handler, cache: cache);
+        var coordinator = CreateCoordinator(
+            chopt,
+            store,
+            handler,
+            cache: cache,
+            refreshSongsCache: () =>
+                cache.Set("""{"fresh":true}"""u8.ToArray()));
 
         var result = await coordinator.GeneratePathsAsync(
             [
@@ -591,7 +597,10 @@ public sealed class PathGenerationCoordinatorTests : IDisposable
         Assert.Equal(123_456, state.MaxScores.MaxLeadScore);
         Assert.True(PathArtifactResolver.IsGenerationComplete(_dataDirectory, state));
         Assert.Equal(oldBytes, File.ReadAllBytes(oldImage));
-        Assert.Null(cache.Get());
+        Assert.Equal(
+            """{"fresh":true}""",
+            Encoding.UTF8.GetString(cache.Get()!.Value.Json));
+        Assert.Equal(1, store.CacheInvalidations);
     }
 
     [Fact]
@@ -1350,6 +1359,176 @@ public sealed class PathGenerationCoordinatorTests : IDisposable
     }
 
     [Fact]
+    public async Task Automatic_generation_respects_backoff_candidate_selection()
+    {
+        var store = new FakePathDataStore
+        {
+            AutomaticCandidates = [],
+        };
+        store.EnsureSong("deferred");
+        var handler = new StaticDatHandler(_encryptedDat);
+        var coordinator = CreateCoordinator(
+            CreateChoptScript(),
+            store,
+            handler);
+
+        var result = await coordinator.GenerateAutomaticPathsAsync(
+            [CreateSong("deferred", new In { gr = 0 })],
+            CancellationToken.None);
+
+        Assert.Equal(0, result.Requested);
+        Assert.Equal(1, store.AutomaticCandidateReads);
+        Assert.Equal(0, handler.RequestCount);
+        Assert.Empty(store.ScheduledRetries);
+    }
+
+    [Fact]
+    public async Task Automatic_generation_orders_candidates_by_song_id()
+    {
+        var store = new FakePathDataStore
+        {
+            AutomaticCandidates =
+            [
+                new PathGenerationCandidate("z-song", 0),
+                new PathGenerationCandidate("a-song", 0),
+            ],
+        };
+        store.EnsureSong("a-song");
+        store.EnsureSong("z-song");
+        var handler = new StaticDatHandler(_encryptedDat);
+        var coordinator = CreateCoordinator(
+            CreateChoptScript(),
+            store,
+            handler);
+
+        var result = await coordinator.GenerateAutomaticPathsAsync(
+            [
+                CreateSong("z-song", new In { gr = 0 }),
+                CreateSong("a-song", new In { gr = 0 }),
+            ],
+            CancellationToken.None);
+
+        Assert.Equal(2, result.Promoted);
+        Assert.Equal(
+            ["/a-song.dat", "/z-song.dat"],
+            handler.RequestPaths);
+    }
+
+    [Fact]
+    public async Task Automatic_generation_schedules_retry_after_per_song_failure()
+    {
+        var store = new FakePathDataStore();
+        store.EnsureSong("automatic-failure");
+        var coordinator = CreateCoordinator(
+            CreateChoptScript(new ChoptBehavior(Mode: "malformed-json")),
+            store,
+            new StaticDatHandler(_encryptedDat));
+        var song = CreateSong(
+            "automatic-failure",
+            new In { gr = 0 },
+            UtcDate(1));
+
+        var result = await coordinator.GenerateAutomaticPathsAsync(
+            [song],
+            CancellationToken.None);
+
+        Assert.Equal(1, result.Failed);
+        var retry = Assert.Single(store.ScheduledRetries);
+        Assert.Equal("automatic-failure", retry.SongId);
+        Assert.Contains("CHOpt JSON", retry.Reason);
+        Assert.Equal(
+            SongPathRequest.FromSong(song)!.LastModified,
+            retry.CatalogIdentity);
+    }
+
+    [Fact]
+    public async Task Automatic_generation_schedules_retry_after_cas_conflict()
+    {
+        var store = new FakePathDataStore
+        {
+            FailPromotionCall = 1,
+            FailedPromotionOutcome =
+                PathGenerationPromotionOutcome.Conflict,
+        };
+        store.EnsureSong("automatic-conflict");
+        var coordinator = CreateCoordinator(
+            CreateChoptScript(),
+            store,
+            new StaticDatHandler(_encryptedDat));
+
+        var result = await coordinator.GenerateAutomaticPathsAsync(
+            [CreateSong("automatic-conflict", new In { gr = 0 })],
+            CancellationToken.None);
+
+        Assert.Equal(1, result.Conflicted);
+        var retry = Assert.Single(store.ScheduledRetries);
+        Assert.Equal("automatic-conflict", retry.SongId);
+        Assert.Contains("newer path generation revision", retry.Reason);
+    }
+
+    [Fact]
+    public async Task Admission_removes_path_work_directories_older_than_one_hour()
+    {
+        var staleDirectory = Path.Combine(
+            _dataDirectory,
+            ".path-work",
+            "abandoned");
+        Directory.CreateDirectory(staleDirectory);
+        File.WriteAllText(
+            Path.Combine(staleDirectory, "partial.txt"),
+            "partial");
+        Directory.SetLastWriteTimeUtc(
+            staleDirectory,
+            DateTime.UtcNow.AddHours(-2));
+        var store = new FakePathDataStore();
+        store.EnsureSong("stale-cleanup");
+        var coordinator = CreateCoordinator(
+            CreateChoptScript(),
+            store,
+            new StaticDatHandler(_encryptedDat));
+
+        await coordinator.GeneratePathsAsync(
+            [CreateSong("stale-cleanup", new In { gr = 0 })],
+            true,
+            CancellationToken.None);
+
+        Assert.False(Directory.Exists(staleDirectory));
+    }
+
+    [Fact]
+    public async Task Rejected_generation_retained_when_reference_check_succeeds()
+    {
+        var store = new FakePathDataStore
+        {
+            FailPromotionCall = 1,
+            FailedPromotionOutcome =
+                PathGenerationPromotionOutcome.Conflict,
+        };
+        store.EnsureSong("referenced-rejection");
+        var coordinator = CreateCoordinator(
+            CreateChoptScript(),
+            store,
+            new StaticDatHandler(_encryptedDat),
+            isGenerationReferenced: static (_, _) => true);
+
+        var result = await coordinator.GeneratePathsAsync(
+            [CreateSong(
+                "referenced-rejection",
+                new In { gr = 0 })],
+            true,
+            CancellationToken.None);
+
+        Assert.Equal(1, result.Conflicted);
+        var generationId = Assert.Single(
+            store.Promotions).ArtifactGenerationId;
+        Assert.True(Directory.Exists(
+            PathArtifactResolver.GetGenerationDirectory(
+                _dataDirectory,
+                "referenced-rejection",
+                generationId)));
+    }
+
+    [Fact]
     public async Task Maintenance_stage_writes_full_inferred_generation_without_promoting()
     {
         var midi = BuildMidiWithInstrumentTracks(
@@ -1422,7 +1601,9 @@ public sealed class PathGenerationCoordinatorTests : IDisposable
         SongsCacheService? cache = null,
         IOptions<ScraperOptions>? configuredOptions = null,
         IPathGenerationAdmissionLeaseProvider? admissionLeaseProvider = null,
-        ScrapeProgressTracker? progress = null)
+        ScrapeProgressTracker? progress = null,
+        Func<string, string, bool>? isGenerationReferenced = null,
+        Action? refreshSongsCache = null)
     {
         var options = configuredOptions ?? CreateOptions(choptPath, profile);
         return new PathGenerationCoordinator(
@@ -1433,7 +1614,9 @@ public sealed class PathGenerationCoordinatorTests : IDisposable
             progress ?? new ScrapeProgressTracker(),
             NullLogger<PathGenerationCoordinator>.Instance,
             admissionLeaseProvider
-                ?? UncontendedPathGenerationAdmissionLeaseProvider.Instance);
+                ?? UncontendedPathGenerationAdmissionLeaseProvider.Instance,
+            isGenerationReferenced,
+            refreshSongsCache);
     }
 
     private static string CreateAdmissionConnectionString(
@@ -1931,11 +2114,19 @@ public sealed class PathGenerationCoordinatorTests : IDisposable
         public int PromotionBarrierCount { get; set; }
         public int ErrorWriteAttempts =>
             Volatile.Read(ref _errorWriteAttempts);
+        public int CacheInvalidations { get; private set; }
         public Task ErrorWriteStarted => _errorWriteStarted.Task;
         public int? FailPromotionCall { get; set; }
         public PathGenerationPromotionOutcome FailedPromotionOutcome { get; set; } =
             PathGenerationPromotionOutcome.Conflict;
         public Action<PathGenerationPromotion>? OnPromotion { get; set; }
+        public IReadOnlyList<PathGenerationCandidate>?
+            AutomaticCandidates { get; set; }
+        public int AutomaticCandidateReads { get; private set; }
+        public List<(
+            string SongId,
+            string Reason,
+            string? CatalogIdentity)> ScheduledRetries { get; } = [];
 
         public void EnsureSong(string songId)
         {
@@ -1994,6 +2185,31 @@ public sealed class PathGenerationCoordinatorTests : IDisposable
 
         public HashSet<string> GetPendingPathGenerationSongIds()
             => new(_pending, StringComparer.Ordinal);
+
+        public void InvalidateCachedState() =>
+            CacheInvalidations++;
+
+        public IReadOnlyList<PathGenerationCandidate>
+            GetAutomaticPathGenerationCandidates(DateTime nowUtc)
+        {
+            AutomaticCandidateReads++;
+            return AutomaticCandidates?.ToArray()
+                ?? _pending
+                    .Select(songId =>
+                        new PathGenerationCandidate(songId, 0))
+                    .ToArray();
+        }
+
+        public Task SchedulePathGenerationRetryAsync(
+            string songId,
+            string reason,
+            string? catalogIdentity,
+            CancellationToken ct)
+        {
+            ScheduledRetries.Add(
+                (songId, reason, catalogIdentity));
+            return Task.CompletedTask;
+        }
 
         public Dictionary<string, SongMaxScores> GetAllMaxScores()
             => _states

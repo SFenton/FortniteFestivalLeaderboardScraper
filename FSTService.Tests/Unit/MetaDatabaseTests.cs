@@ -532,7 +532,7 @@ public sealed class MetaDatabaseTests : IDisposable
     }
 
     [Fact]
-    public async Task Publication_cache_inheritance_rejects_catalog_drift()
+    public async Task Publication_cache_inheritance_allows_catalog_drift()
     {
         var persistence = new FestivalPersistence(DataSource);
         var firstToken = await persistence.SaveSongsVersionedAsync(
@@ -562,14 +562,16 @@ public sealed class MetaDatabaseTests : IDisposable
             2,
             200);
 
-        var failure = Assert.Throws<InvalidOperationException>(
-            () => Db.PublishScrapeRun(
-                candidateScrapeId,
-                promoteCachedResponses: false));
-        Assert.Contains(
-            "canonical songs cache must be rebuilt",
-            failure.Message,
-            StringComparison.Ordinal);
+        Db.PublishScrapeRun(
+            candidateScrapeId,
+            promoteCachedResponses: false);
+
+        Assert.Equal(
+            Db.GetPublicationGenerationForScrape(
+                    candidateScrapeId)!
+                .PublicationId,
+            Db.GetPublicationPointerState()
+                .CurrentPublicationId);
     }
 
     [Fact]

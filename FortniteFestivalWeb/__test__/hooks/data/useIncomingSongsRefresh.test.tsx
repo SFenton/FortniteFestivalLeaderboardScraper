@@ -41,7 +41,7 @@ describe('useIncomingSongsRefresh', () => {
     mocks.unsubscribe.mockClear();
   });
 
-  it('refreshes only incoming songs after catalog changes', async () => {
+  it('refreshes live and incoming songs after catalog changes', async () => {
     const queryClient = new QueryClient({
       defaultOptions: {
         queries: { retry: false },
@@ -74,8 +74,11 @@ describe('useIncomingSongsRefresh', () => {
       });
       await Promise.resolve();
     });
-    expect(invalidate).toHaveBeenCalledOnce();
-    expect(invalidate).toHaveBeenCalledWith({
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(invalidate).toHaveBeenNthCalledWith(1, {
+      queryKey: queryKeys.songs(),
+    });
+    expect(invalidate).toHaveBeenNthCalledWith(2, {
       queryKey: queryKeys.incomingSongs(),
     });
 

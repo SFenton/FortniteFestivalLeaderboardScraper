@@ -46,9 +46,6 @@ public sealed class PublicReadGateMiddleware
             && (RequiresPublishedData(context.Request)
                 || state.MaxScoreMaintenance
                 && RequiresMaxScoreMaintenanceData(context.Request))
-            && !(state.MaxScoreMaintenance
-                 && EndpointHandlesMaxScoreMaintenanceRead(
-                     context.Request))
             && !FailedCandidateReadRoutingPolicy.EndpointHandlesRead(
                 context,
                 gate))
@@ -107,13 +104,7 @@ public sealed class PublicReadGateMiddleware
     {
         var path = request.Path.Value;
         return !string.IsNullOrEmpty(path)
-            && (path.Equals(
-                    "/api/songs",
-                    StringComparison.OrdinalIgnoreCase)
-                || path.StartsWith(
-                    "/api/paths/",
-                    StringComparison.OrdinalIgnoreCase)
-                || IsPublishedSoloLeaderboardPath(path));
+            && IsPublishedSoloLeaderboardPath(path);
     }
 
     internal static bool ChangesRegistrationState(
@@ -164,20 +155,6 @@ public sealed class PublicReadGateMiddleware
                     segments[1],
                     "backfill",
                     StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static bool EndpointHandlesMaxScoreMaintenanceRead(
-        HttpRequest request)
-    {
-        var path = request.Path.Value;
-        return string.Equals(
-                   path,
-                   "/api/songs",
-                   StringComparison.OrdinalIgnoreCase)
-               || !string.IsNullOrEmpty(path)
-               && path.StartsWith(
-                   "/api/paths/",
-                   StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsPublishedSoloLeaderboardPath(string path)
