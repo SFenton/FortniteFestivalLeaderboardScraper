@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Net.Http.Headers;
 using System.Runtime.ExceptionServices;
 using System.Text;
+using System.Text.Json;
 
 namespace FSTService.Scraping;
 
@@ -807,6 +808,8 @@ public sealed class ResilientHttpExecutor
     private readonly TimeSpan _probeSendTimeout;
     private readonly TimeSpan _sendWallClockTimeout;
     private readonly CancellationToken _executorLifetime;
+    private static readonly TimeSpan RateLimitDiagnosticInterval = TimeSpan.FromSeconds(60);
+    private long _lastRateLimitDiagnosticTicks;
 
     public ResilientHttpExecutor(HttpClient http, ILogger log)
         : this(http, log, probeSendTimeout: null, sendWallClockTimeout: null, executorLifetime: default) { }
@@ -893,7 +896,8 @@ public sealed class ResilientHttpExecutor
         AdaptiveConcurrencyLimiter? limiter = null,
         string? label = null,
         int maxRetries = DefaultMaxRetries,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int? maxRateLimitRetries = null)
     {
         int statusAttempt = 0; // counts only HTTP status-code retries (429, 5xx)
         int edgeRateLimitAttempt = 0; // per-exit edge 429 retries (separate budget)
@@ -1251,10 +1255,21 @@ public sealed class ResilientHttpExecutor
 
                 if (statusCode == 429)
                 {
+                    var responseMediaType = res.Content.Headers.ContentType?.MediaType;
+                    await TryLogSampledRateLimitDiagnosticAsync(
+                        res, label, responseMediaType, retryAfter, perExitEdgeRateLimit, ct);
+                    // On a refresh-enabled pool, pass an explicit empty media type
+                    // when Content-Type is absent so ProxyPool distinguishes a real
+                    // non-HTML HTTP 429 from direct unit-test calls omitting mediaType.
+                    var reportedMediaType =
+                        !perExitEdgeRateLimit
+                        && _proxyHealth is ProxyPool { RefreshesRateLimitedExits: true }
+                            ? responseMediaType ?? string.Empty
+                            : responseMediaType;
                     ReportRateLimited(
                         sentRequest,
                         retryAfter,
-                        res.Content.Headers.ContentType?.MediaType);
+                        reportedMediaType);
                 }
 
                 if (perExitEdgeRateLimit && edgeRateLimitAttempt < MaxEdgeRateLimitRetries)
@@ -1268,7 +1283,11 @@ public sealed class ResilientHttpExecutor
                     continue;
                 }
 
-                if (retryable && statusAttempt < maxRetries)
+                int effectiveMaxRetries = statusCode == 429 && maxRateLimitRetries.HasValue
+                    ? Math.Max(maxRetries, maxRateLimitRetries.Value)
+                    : maxRetries;
+
+                if (retryable && statusAttempt < effectiveMaxRetries)
                 {
                     RecordStatusRetry();
                     statusAttempt++;
@@ -1289,7 +1308,7 @@ public sealed class ResilientHttpExecutor
 
                     _log.LogWarning(
                         "{StatusCode} for {Operation} (attempt {Attempt}/{MaxAttempts}, DOP {Dop})",
-                        statusCode, label ?? "request", statusAttempt, maxRetries + 1, limiter?.CurrentDop ?? -1);
+                        statusCode, label ?? "request", statusAttempt, effectiveMaxRetries + 1, limiter?.CurrentDop ?? -1);
                     if (countsAsLimiterFailure) limiter?.ReportFailure();
                     if (statusCode != 429)
                     {
@@ -1322,6 +1341,72 @@ public sealed class ResilientHttpExecutor
             && request.Options.TryGetValue(ProxyRequestState.EndpointIndex, out _)
             && response.Content.Headers.ContentType?.MediaType is { } mediaType
             && mediaType.Contains("html", StringComparison.OrdinalIgnoreCase);
+
+    private async Task TryLogSampledRateLimitDiagnosticAsync(
+        HttpResponseMessage response,
+        string? label,
+        string? mediaType,
+        TimeSpan? retryAfter,
+        bool perExitEdgeRateLimit,
+        CancellationToken ct)
+    {
+        var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+        var prevTicks = Volatile.Read(ref _lastRateLimitDiagnosticTicks);
+        if (prevTicks != 0 && nowTicks - prevTicks < RateLimitDiagnosticInterval.Ticks)
+            return;
+        if (Interlocked.CompareExchange(ref _lastRateLimitDiagnosticTicks, nowTicks, prevTicks) != prevTicks)
+            return;
+
+        string? errorCode = null;
+        string? originatingService = null;
+        int? numericErrorCode = null;
+        int bodyBytes = 0;
+        try
+        {
+            var rawBytes = await response.Content.ReadAsByteArrayAsync(ct);
+            bodyBytes = rawBytes.Length;
+            // Re-wrap content preserving Content-Type so terminal callers can still read the body.
+            var origContentType = response.Content.Headers.ContentType;
+            var replacement = new ByteArrayContent(rawBytes);
+            if (origContentType is not null)
+                replacement.Headers.ContentType = origContentType;
+            response.Content.Dispose();
+            response.Content = replacement;
+
+            if (rawBytes.Length > 0 && rawBytes.Length <= 8192)
+            {
+                using var doc = JsonDocument.Parse(rawBytes);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    if (doc.RootElement.TryGetProperty("errorCode", out var ec) && ec.ValueKind == JsonValueKind.String)
+                        errorCode = ec.GetString();
+                    if (doc.RootElement.TryGetProperty("originatingService", out var os) && os.ValueKind == JsonValueKind.String)
+                        originatingService = os.GetString();
+                    if (doc.RootElement.TryGetProperty("numericErrorCode", out var nec) && nec.ValueKind == JsonValueKind.Number && nec.TryGetInt32(out var code))
+                        numericErrorCode = code;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Non-JSON body (e.g., HTML or plain text); log metadata without body contents.
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // Diagnostic logging must never break retry handling.
+        }
+
+        _log.LogInformation(
+            "Sampled HTTP 429 diagnostic for {Operation}: contentType={ContentType} retryAfterSec={RetryAfter} perExitEdge={PerExitEdge} bodyBytes={BodyBytes} errorCode={ErrorCode} numericCode={NumericCode} service={OriginatingService}.",
+            label ?? "request",
+            string.IsNullOrEmpty(mediaType) ? "(none)" : mediaType,
+            retryAfter?.TotalSeconds.ToString("F1") ?? "(none)",
+            perExitEdgeRateLimit,
+            bodyBytes,
+            errorCode ?? "(none)",
+            numericErrorCode?.ToString() ?? "(none)",
+            originatingService ?? "(none)");
+    }
 
     private void ReportRateLimited(
         HttpRequestMessage request,

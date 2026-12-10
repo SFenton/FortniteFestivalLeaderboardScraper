@@ -1275,8 +1275,11 @@ public class GlobalLeaderboardScraper
 
     // ─── Single page fetch (with retry) ─────────────
 
-    /// <summary>Max retries for transient HTTP failures (429, 5xx, timeouts).</summary>
+    /// <summary>Max retries for transient HTTP failures (5xx, 409).</summary>
     private const int MaxRetries = 3;
+
+    /// <summary>Max retries for non-edge HTTP 429 responses so transient rate-limit bursts do not drop pages.</summary>
+    private const int MaxRateLimitRetries = 10;
 
     /// <summary>Consecutive 403 Forbidden responses before cancelling remaining pages.</summary>
     private const int ForbiddenThreshold = 3;
@@ -1388,7 +1391,8 @@ public class GlobalLeaderboardScraper
                     await (limiter?.AcquireRateTokenAsync(ct) ??
                         Task.CompletedTask);
                 }
-                res = await _executor.SendAsync(CreateRequest, limiter, label, MaxRetries, ct);
+                res = await _executor.SendAsync(
+                    CreateRequest, limiter, label, MaxRetries, ct, maxRateLimitRetries: MaxRateLimitRetries);
             }
             catch (HttpRequestException ex)
             {
@@ -3028,7 +3032,8 @@ public class GlobalLeaderboardScraper
                     await (limiter?.AcquireRateTokenAsync(ct) ??
                         Task.CompletedTask);
                 }
-                res = await _executor.SendAsync(CreateRequest, limiter, label, MaxRetries, ct);
+                res = await _executor.SendAsync(
+                    CreateRequest, limiter, label, MaxRetries, ct, maxRateLimitRetries: MaxRateLimitRetries);
             }
             catch (HttpRequestException ex)
             {

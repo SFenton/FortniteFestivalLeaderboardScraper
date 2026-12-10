@@ -384,6 +384,45 @@ public sealed class ProxyPoolTests
         await WaitUntilAsync(() => SelectableIndexesAsync(pool, 2), [0, 1]);
     }
 
+    [Theory]
+    [InlineData("application/json")]
+    [InlineData("")]
+    public async Task RegionRotation_ExplicitNonHtmlRateLimit_DoesNotCoolDownOrRotate(string mediaType)
+    {
+        var options = CreatePiaRotationOptions();
+        options.ProxyRegionRotationRateLimitThreshold = 1;
+        options.ProxyCooldownSeconds = 30;
+        var rotator = new RecordingRegionRotator();
+        using var pool = new ProxyPool(options, _log, new RecordingRecycler(), rotator);
+        using var request = RequestFor(0, "gluetun-1");
+
+        pool.ReportRateLimited(request, null, mediaType);
+        await Task.Delay(80);
+
+        Assert.False(rotator.Started.IsCompleted);
+        Assert.Equal(0, rotator.InvocationCount);
+        Assert.Equal([0, 1], await SelectableIndexesAsync(pool, 2));
+    }
+
+    [Fact]
+    public async Task RegionRotation_ExplicitNonHtmlRateLimitWithRetryAfter_HonorsRetryAfterWithoutRotating()
+    {
+        var options = CreatePiaRotationOptions();
+        options.ProxyRegionRotationRateLimitThreshold = 1;
+        options.ProxyCooldownSeconds = 30;
+        var rotator = new RecordingRegionRotator();
+        using var pool = new ProxyPool(options, _log, new RecordingRecycler(), rotator);
+        using var request = RequestFor(0, "gluetun-1");
+
+        pool.ReportRateLimited(request, TimeSpan.FromSeconds(5), "application/json");
+        await Task.Delay(80);
+
+        Assert.False(rotator.Started.IsCompleted);
+        Assert.Equal(0, rotator.InvocationCount);
+        using var lease = await pool.AcquireAsync(CancellationToken.None);
+        Assert.Equal(1, lease!.Index);
+    }
+
     [Fact]
     public async Task RegionRotation_RotatesUpToConfiguredConcurrency()
     {
