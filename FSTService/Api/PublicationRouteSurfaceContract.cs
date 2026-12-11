@@ -27,19 +27,10 @@ public static class PublicationRouteSurfaceContractCatalog
         Route(HttpMethods.Get, "/api/account/search", "account-identity"),
 
         Route(HttpMethods.Get, "/api/shop", "shop"),
-        Route(HttpMethods.Get, "/api/songs", "songs"),
         Route(
             HttpMethods.Get,
             "/api/songs/member-score-filter",
             "member-score-filter"),
-        Route(
-            HttpMethods.Get,
-            "/api/paths/{songId}/{instrument}/{difficulty}",
-            "paths"),
-        Route(
-            HttpMethods.Get,
-            "/api/paths/{songId}/{instrument}/{difficulty}/data",
-            "paths"),
 
         Route(
             HttpMethods.Get,
@@ -234,18 +225,8 @@ public static class PublicationRouteSurfaceContractCatalog
             PublicationSurfaceNames.SongCatalog,
             PublicationSurfaceNames.ItemShop),
         Family(
-            "songs",
-            PublicationSurfaceNames.SongCatalog,
-            PublicationSurfaceNames.PathArtifacts,
-            PublicationSurfaceNames.SoloScopeSources,
-            PublicationSurfaceNames.History),
-        Family(
             "member-score-filter",
             PublicationSurfaceNames.SoloScopeSources),
-        Family(
-            "paths",
-            PublicationSurfaceNames.SongCatalog,
-            PublicationSurfaceNames.PathArtifacts),
         Family(
             "band-leaderboards",
             PublicationSurfaceNames.SongCatalog,
@@ -254,11 +235,13 @@ public static class PublicationRouteSurfaceContractCatalog
         Family(
             "solo-leaderboards",
             PublicationSurfaceNames.SongCatalog,
+            PublicationSurfaceNames.PathArtifacts,
             PublicationSurfaceNames.SoloScopeSources,
             PublicationSurfaceNames.AccountNames),
         Family(
             "player-profile",
             PublicationSurfaceNames.SongCatalog,
+            PublicationSurfaceNames.PathArtifacts,
             PublicationSurfaceNames.SoloScopeSources,
             PublicationSurfaceNames.BandRankings,
             PublicationSurfaceNames.History,
@@ -289,6 +272,7 @@ public static class PublicationRouteSurfaceContractCatalog
             PublicationSurfaceNames.AccountNames),
         Family(
             "solo-rankings",
+            PublicationSurfaceNames.PathArtifacts,
             PublicationSurfaceNames.SoloScopeSources,
             PublicationSurfaceNames.History,
             PublicationSurfaceNames.AccountNames,
@@ -489,20 +473,8 @@ public static class PublicationRouteSurfaceContractCatalog
                     PublicationSurfaceNames.SongCatalog,
                     PublicationSurfaceNames.ItemShop,
                 ],
-            "songs" =>
-                [
-                    PublicationSurfaceNames.SongCatalog,
-                    PublicationSurfaceNames.PathArtifacts,
-                    PublicationSurfaceNames.SoloScopeSources,
-                    PublicationSurfaceNames.History,
-                ],
             "member-score-filter" =>
                 [PublicationSurfaceNames.SoloScopeSources],
-            "paths" =>
-                [
-                    PublicationSurfaceNames.SongCatalog,
-                    PublicationSurfaceNames.PathArtifacts,
-                ],
             "band-leaderboards" =>
                 [
                     PublicationSurfaceNames.SongCatalog,
@@ -512,12 +484,14 @@ public static class PublicationRouteSurfaceContractCatalog
             "solo-leaderboards" =>
                 [
                     PublicationSurfaceNames.SongCatalog,
+                    PublicationSurfaceNames.PathArtifacts,
                     PublicationSurfaceNames.SoloScopeSources,
                     PublicationSurfaceNames.AccountNames,
                 ],
             "player-profile" =>
                 [
                     PublicationSurfaceNames.SongCatalog,
+                    PublicationSurfaceNames.PathArtifacts,
                     PublicationSurfaceNames.SoloScopeSources,
                     PublicationSurfaceNames.BandRankings,
                     PublicationSurfaceNames.History,
@@ -553,6 +527,7 @@ public static class PublicationRouteSurfaceContractCatalog
                 ],
             "solo-rankings" =>
                 [
+                    PublicationSurfaceNames.PathArtifacts,
                     PublicationSurfaceNames.SoloScopeSources,
                     PublicationSurfaceNames.History,
                     PublicationSurfaceNames.AccountNames,

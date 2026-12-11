@@ -1245,16 +1245,15 @@ internal sealed class ScraperOptionsValidator
                 + " seconds.");
         }
 
-        if (options.EnableAutomaticPathGeneration)
+        if (options.EnableAutomaticPathGeneration
+            && options.EnableScrapePassPathGeneration)
         {
             return ValidateOptionsResult.Fail(
                 $"{ScraperOptions.Section}:"
                 + nameof(ScraperOptions.EnableAutomaticPathGeneration)
-                + " is not supported because it promotes mutable live song "
-                + "rows outside the publication pipeline. Use publication-safe "
-                + "scrape-pass staging ("
+                + " and "
                 + nameof(ScraperOptions.EnableScrapePassPathGeneration)
-                + ") instead.");
+                + " are mutually exclusive.");
         }
 
         if (!ScraperOptions.IsValidScrapePassPathGenerationMaxSongs(
@@ -1370,6 +1369,17 @@ internal sealed class ScraperOptionsValidator
                 + ".");
         }
 
+        if (options.EnableAutomaticPathGeneration
+            && !options.EnablePathGeneration)
+        {
+            return ValidateOptionsResult.Fail(
+                $"{ScraperOptions.Section}:"
+                + nameof(ScraperOptions.EnableAutomaticPathGeneration)
+                + " requires "
+                + nameof(ScraperOptions.EnablePathGeneration)
+                + " to be enabled.");
+        }
+
         if (options.EnableScrapePassPathGeneration
             && !options.EnablePathGeneration)
         {
@@ -1393,7 +1403,8 @@ internal sealed class ScraperOptionsValidator
                 + "through the publication-bound snapshot.");
         }
 
-        if (options.EnableScrapePassPathGeneration)
+        if (options.EnableAutomaticPathGeneration
+            || options.EnableScrapePassPathGeneration)
         {
             var midiKey = options.MidiEncryptionKey;
             if (string.IsNullOrWhiteSpace(midiKey))
@@ -1408,9 +1419,13 @@ internal sealed class ScraperOptionsValidator
                     $"{ScraperOptions.Section}:"
                     + nameof(ScraperOptions.MidiEncryptionKey)
                     + " is required when "
-                    + nameof(
-                        ScraperOptions
-                            .EnableScrapePassPathGeneration)
+                    + (options.EnableAutomaticPathGeneration
+                        ? nameof(
+                            ScraperOptions
+                                .EnableAutomaticPathGeneration)
+                        : nameof(
+                            ScraperOptions
+                                .EnableScrapePassPathGeneration))
                     + " is enabled.");
             }
 
@@ -1426,9 +1441,13 @@ internal sealed class ScraperOptionsValidator
                     $"{ScraperOptions.Section}:"
                     + nameof(ScraperOptions.MidiEncryptionKey)
                     + " must be a valid 32- or 64-character hexadecimal AES key when "
-                    + nameof(
-                        ScraperOptions
-                            .EnableScrapePassPathGeneration)
+                    + (options.EnableAutomaticPathGeneration
+                        ? nameof(
+                            ScraperOptions
+                                .EnableAutomaticPathGeneration)
+                        : nameof(
+                            ScraperOptions
+                                .EnableScrapePassPathGeneration))
                     + " is enabled.");
             }
         }

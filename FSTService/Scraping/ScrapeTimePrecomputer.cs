@@ -44,6 +44,10 @@ public sealed class ScrapeTimePrecomputer
     /// consumed by SongEndpoints to enrich the /api/songs response.
     /// </summary>
     private volatile IReadOnlyDictionary<(string SongId, string Instrument), PopulationTierData>? _populationTiers;
+    private readonly object _publishedPopulationTiersLock = new();
+    private (long? PublicationId,
+        IReadOnlyDictionary<(string SongId, string Instrument), PopulationTierData> Tiers)?
+        _publishedPopulationTiers;
 
     public ScrapeTimePrecomputer(
         GlobalLeaderboardPersistence persistence,
@@ -95,9 +99,55 @@ public sealed class ScrapeTimePrecomputer
         return _metaDb.GetCachedResponse(cacheKey);
     }
 
-    /// <summary>Gets the precomputed population tier data for the songs endpoint.</summary>
+    /// <summary>
+    /// Gets process-local tiers when available, otherwise the atomically
+    /// published population-tier cache with a legacy songs-cache fallback.
+    /// </summary>
     public IReadOnlyDictionary<(string SongId, string Instrument), PopulationTierData>? GetPopulationTiers()
-        => _populationTiers;
+    {
+        if (_populationTiers is { } processLocalTiers)
+            return processLocalTiers;
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var publicationId =
+                _metaDb.GetPublicationPointerState()
+                    .CurrentPublicationId;
+            if (!publicationId.HasValue)
+                return null;
+
+            lock (_publishedPopulationTiersLock)
+            {
+                if (_publishedPopulationTiers is { } cached
+                    && cached.PublicationId == publicationId)
+                {
+                    return cached.Tiers;
+                }
+
+                var tiers =
+                    LoadPublishedPopulationTiers();
+                if (_metaDb.GetPublicationPointerState()
+                        .CurrentPublicationId != publicationId)
+                {
+                    continue;
+                }
+
+                _publishedPopulationTiers =
+                    (publicationId, tiers);
+                return tiers;
+            }
+        }
+
+        return null;
+    }
+
+    public void InvalidatePublishedPopulationTiersCache()
+    {
+        lock (_publishedPopulationTiersLock)
+        {
+            _publishedPopulationTiers = null;
+        }
+    }
 
     /// <summary>
     /// Clears process-local precompute state. Called at scrape start.
@@ -106,6 +156,7 @@ public sealed class ScrapeTimePrecomputer
     public void InvalidateAll()
     {
         _populationTiers = null;
+        InvalidatePublishedPopulationTiersCache();
     }
 
     /// <summary>Number of records staged (during active precomputation) or 0.</summary>
@@ -356,10 +407,23 @@ public sealed class ScrapeTimePrecomputer
         var tiers = leewayMetadata.PopulationTiers;
         _populationTiers = tiers;
         StoreLeaderboardRankOffsets(leewayMetadata.RankOffsets);
-        PrecomputeSongs(
-            maintenanceCatalogSongs,
-            allMaxScores,
-            tiers);
+        Store(
+            PublicationApiCacheKeys.PopulationTiers,
+            JsonSerializer.SerializeToUtf8Bytes(
+                tiers
+                    .Select(static entry =>
+                        new PublishedPopulationTierEntry(
+                            entry.Key.Item1,
+                            entry.Key.Item2,
+                            entry.Value))
+                    .OrderBy(
+                        static entry => entry.SongId,
+                        StringComparer.Ordinal)
+                    .ThenBy(
+                        static entry => entry.Instrument,
+                        StringComparer.Ordinal)
+                    .ToArray(),
+                _jsonOpts));
         _log.LogInformation("Precomputed population tiers for {Count} (song, instrument) pairs and rank offsets for {OffsetCount} pairs in {Elapsed}ms.",
             tiers.Count, leewayMetadata.RankOffsets.Count, sw.ElapsedMilliseconds);
 
@@ -645,31 +709,90 @@ public sealed class ScrapeTimePrecomputer
         }
     }
 
-    private void PrecomputeSongs(
-        IReadOnlyCollection<Song>? maintenanceCatalogSongs,
-        IReadOnlyDictionary<string, SongMaxScores>
-            allMaxScores,
-        IReadOnlyDictionary<
-            (string SongId, string Instrument),
-            PopulationTierData> populationTiers)
+    private IReadOnlyDictionary<
+        (string SongId, string Instrument),
+        PopulationTierData> LoadPublishedPopulationTiers()
     {
-        IReadOnlyCollection<Song>? songs =
-            maintenanceCatalogSongs
-            ?? _festivalService?.Songs;
-        if (songs is null)
-            return;
+        var published =
+            _metaDb.GetCurrentCacheLookup(
+                    PublicationApiCacheKeys.PopulationTiers)
+                ?.CachedResponse;
+        if (published is not null)
+        {
+            var entries =
+                JsonSerializer.Deserialize<
+                    PublishedPopulationTierEntry[]>(
+                    published.Json,
+                    _jsonOpts)
+                ?? throw new JsonException(
+                    "The published population-tiers cache is null.");
+            return entries.ToDictionary(
+                static entry =>
+                    (entry.SongId, entry.Instrument),
+                static entry => entry.Data);
+        }
 
-        var currentSeason = Math.Max(
-            _metaDb.GetCurrentSeason(),
-            _persistence.GetMaxSeasonAcrossInstruments()
-            ?? 0);
-        var json = SongsCacheService.BuildSongsJson(
-            songs,
-            allMaxScores,
-            currentSeason,
-            populationTiers,
-            _jsonOpts);
-        Store(PublicationApiCacheKeys.Songs, json);
+        var legacy =
+            _metaDb.GetCurrentCacheLookup(
+                    PublicationApiCacheKeys.Songs)
+                ?.CachedResponse;
+        if (legacy is null)
+            return new Dictionary<
+                (string SongId, string Instrument),
+                PopulationTierData>();
+
+        return ExtractLegacyPopulationTiers(legacy.Json);
+    }
+
+    private Dictionary<
+        (string SongId, string Instrument),
+        PopulationTierData> ExtractLegacyPopulationTiers(
+        byte[] json)
+    {
+        var result = new Dictionary<
+            (string SongId, string Instrument),
+            PopulationTierData>();
+        using var document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty(
+                "songs",
+                out var songs)
+            || songs.ValueKind != JsonValueKind.Array)
+        {
+            _log.LogWarning(
+                "The legacy songs cache is unavailable for population-tier rollout fallback because it has no songs array.");
+            return result;
+        }
+
+        foreach (var song in songs.EnumerateArray())
+        {
+            if (!song.TryGetProperty("songId", out var songIdElement)
+                || songIdElement.ValueKind != JsonValueKind.String
+                || !song.TryGetProperty(
+                    "populationTiers",
+                    out var populationTiers)
+                || populationTiers.ValueKind
+                    != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var songId = songIdElement.GetString();
+            if (string.IsNullOrWhiteSpace(songId))
+                continue;
+
+            foreach (var instrument in
+                     populationTiers.EnumerateObject())
+            {
+                var data =
+                    instrument.Value.Deserialize<PopulationTierData>(
+                        _jsonOpts)
+                    ?? throw new JsonException(
+                        "A legacy population tier is null.");
+                result[(songId, instrument.Name)] = data;
+            }
+        }
+
+        return result;
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -2452,6 +2575,11 @@ public sealed class PopulationTierData
     [JsonPropertyName("bc")] public int BaseCount { get; init; }
     [JsonPropertyName("t")] public List<PopulationTier> Tiers { get; init; } = new();
 }
+
+internal sealed record PublishedPopulationTierEntry(
+    [property: JsonPropertyName("songId")] string SongId,
+    [property: JsonPropertyName("instrument")] string Instrument,
+    [property: JsonPropertyName("data")] PopulationTierData Data);
 
 /// <summary>A single changepoint in the population tier curve. Leeway is a percentage (e.g. -5.0 = 5% below max).</summary>
 public sealed record PopulationTier

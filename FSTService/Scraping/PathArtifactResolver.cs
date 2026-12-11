@@ -83,7 +83,7 @@ public sealed class PathArtifactResolver
             return null;
         }
 
-        var state = _store.GetPathGenerationState(songId);
+        var state = _store.GetLivePathGenerationState(songId);
         var currentGenerationId = state?.ArtifactGenerationId;
         if (requestedGenerationId is not null &&
             !string.Equals(
@@ -91,10 +91,23 @@ public sealed class PathArtifactResolver
                 currentGenerationId,
                 StringComparison.Ordinal))
         {
-            failure =
-                PathArtifactResolutionFailure
-                    .RequestedGenerationUnavailable;
-            return null;
+            state =
+                _store
+                    .GetPublicationPathGenerationStateByGenerationId(
+                        songId,
+                        requestedGenerationId);
+            if (state is null ||
+                !string.Equals(
+                    state.ArtifactGenerationId,
+                    requestedGenerationId,
+                    StringComparison.Ordinal))
+            {
+                failure =
+                    PathArtifactResolutionFailure
+                        .RequestedGenerationUnavailable;
+                return null;
+            }
+            currentGenerationId = state.ArtifactGenerationId;
         }
 
         var generationId =

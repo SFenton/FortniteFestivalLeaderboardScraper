@@ -27,7 +27,7 @@ public sealed class PublicationRouteSurfaceContractTests
                 (Method: method, route.RoutePattern)))
             .ToArray();
 
-        Assert.Equal(55, routes.Length);
+        Assert.Equal(52, routes.Length);
         Assert.Equal(
             routes.Length,
             routes.Distinct().Count());
@@ -38,6 +38,33 @@ public sealed class PublicationRouteSurfaceContractTests
                 route.Method,
                 route.RoutePattern);
             Assert.NotEmpty(contract.RequiredSurfaces);
+        }
+    }
+
+    [Fact]
+    public void Path_artifacts_remain_a_required_publication_surface()
+    {
+        Assert.Contains(
+            FSTService.Persistence.PublicationSurfaceNames
+                .PathArtifacts,
+            PublicationRouteSurfaceContractCatalog
+                .RequiredSurfaceNames);
+        foreach (var route in new[]
+                 {
+                     (HttpMethods.Get,
+                         "/api/leaderboard/{songId}/{instrument}"),
+                     (HttpMethods.Get,
+                         "/api/player/{accountId}"),
+                     (HttpMethods.Get,
+                         "/api/rankings/{instrument}"),
+                 })
+        {
+            Assert.Contains(
+                FSTService.Persistence.PublicationSurfaceNames
+                    .PathArtifacts,
+                PublicationRouteSurfaceContractCatalog
+                    .Resolve(route.Item1, route.Item2)
+                    .RequiredSurfaces);
         }
     }
 
@@ -75,6 +102,47 @@ public sealed class PublicationRouteSurfaceContractTests
             static failure => failure.Contains(
                 "has no surface contract",
                 StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ContractValidationRejectsInvalidFamiliesAndSurfaces()
+    {
+        var invalid = PublicationRouteSurfaceContractCatalog.Routes
+            .Skip(4)
+            .Append(new PublicationRouteSurfaceContract(
+                HttpMethods.Get,
+                "/api/unknown-family",
+                "does-not-exist",
+                [FSTService.Persistence.PublicationSurfaceNames.SongCatalog]))
+            .Append(new PublicationRouteSurfaceContract(
+                HttpMethods.Get,
+                "/api/empty-surfaces",
+                "shop",
+                []))
+            .Append(new PublicationRouteSurfaceContract(
+                HttpMethods.Get,
+                "/api/duplicate-surface",
+                "shop",
+                [
+                    FSTService.Persistence.PublicationSurfaceNames.SongCatalog,
+                    FSTService.Persistence.PublicationSurfaceNames.SongCatalog,
+                ]))
+            .Append(new PublicationRouteSurfaceContract(
+                HttpMethods.Get,
+                "/api/unknown-surface",
+                "shop",
+                ["not_a_real_surface"]));
+
+        var failures =
+            PublicationRouteSurfaceContractCatalog.GetValidationFailures(
+                ApiPublicationRouteCatalog.Routes,
+                invalid);
+
+        Assert.Contains(failures, static f => f.Contains("unknown family", StringComparison.Ordinal));
+        Assert.Contains(failures, static f => f.Contains("has no required surfaces", StringComparison.Ordinal));
+        Assert.Contains(failures, static f => f.Contains("repeats surface", StringComparison.Ordinal));
+        Assert.Contains(failures, static f => f.Contains("unknown surface", StringComparison.Ordinal));
+        Assert.Contains(failures, static f => f.Contains("does not match family", StringComparison.Ordinal));
     }
 
     [Fact]

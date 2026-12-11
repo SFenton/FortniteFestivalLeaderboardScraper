@@ -1,9 +1,10 @@
 ---
 status: canonical
 owner: service
-last_verified: 2026-12-07
-last_verified_commit: be77222
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
+  - FSTService/AutomaticPathGenerationWorker.cs
   - FSTService/Program.cs
   - FSTService/StartupPublicationReadOnlyState.cs
   - FSTService/StartupInitializer.cs
@@ -108,8 +109,10 @@ gate clear the other's refusal; see [ADR 0009](../decisions/0009-offline-retenti
 
 Production `fstservice` normally runs with scraper mutation disabled. It still
 performs startup loading, serves HTTP/WebSocket traffic, monitors publication
-changes, and refreshes the song catalog/path state assigned to the frontend
-role.
+changes, refreshes the live Epic catalog, and owns automatic CHOpt path
+generation/live `songs` promotion. `AutomaticPathGenerationWorker` is gated by
+startup publication readiness in `ApiOnly` and `FrontendOnly` hosting; the full
+worker does not register it.
 
 The application can serve static `wwwroot` assets when an embedded web bundle
 exists. The normal split deployment uses the standalone Nginx web container.
@@ -202,14 +205,13 @@ socket is registered and can receive the transition notification. A
 missing/stale identity or later publication change sends `publication_changed`
 and closes the socket instead of treating a null identity as current forever.
 
-The digest-owned max-score freeze has one narrow short circuit within that
-order. After the outer public-response cache gets the first chance to serve,
-max-score-dependent song/path/exact-solo requests defer publication
-read-context and boundary-lease acquisition to the public-read/endpoint gate.
-This permits a stable cache or immutable path hit and makes every cold result
-an explicit `503` with `Retry-After`, even while maintenance holds the
-publication advisory lock. Other freeze reasons and ordinary publication
-commit/read-lease behavior keep the listed order unchanged.
+The digest-owned max-score freeze has a narrow exact-solo short circuit within
+that order. Live `/api/songs` and `/api/paths` are `OperationalLive`, so they
+neither acquire publication context nor become unavailable because a
+publication or maintenance freeze is active. Affected publication-bound
+exact-solo requests still defer read-context and boundary-lease acquisition
+to the public-read/endpoint gate and return an explicit `503`/`Retry-After`
+on a cold cache miss.
 
 ## Endpoint organization
 
@@ -221,16 +223,20 @@ leaderboards, players, exports, band sync, rivals, leaderboard rivals,
 rankings/bands, improvement notifications, admin, diagnostics, in-app
 feedback ([In-app feedback](in-app-feedback.md)), and WebSocket.
 
-Path PNG and JSON routes are publication-bound and resolve one current
-immutable artifact generation. The protected single-song regeneration route
-uses the same atomic promotion path; it is not a full-catalogue bulk endpoint.
-See [Path generation](path-generation.md).
+Song catalog and path PNG/JSON routes are operational-live. They resolve the
+mutable live catalog/path state and remain available during publication
+freezes; an explicit path `generationId` can retain access to an older
+immutable generation through the publication snapshot fallback. The protected
+single-song regeneration route uses the same atomic live-promotion path; it
+is not a full-catalogue bulk endpoint. See
+[Path generation](path-generation.md).
 
 The path route validates the eight generated solo instruments, including the
 two plastic-drums scoring modes backed by Epic's shared `pd` chart.
 
 The current source contains 84 HTTP mappings across 15 route-bearing endpoint
-files, plus `/api/ws`. Integration tests classify each intentional route as:
+files, plus `/api/ws`. There are 52 `PublicationBound` routes; integration
+tests classify each intentional route as:
 
 - `PublicationBound`
 - `OperationalLive`
@@ -251,13 +257,24 @@ Do not copy older minute-based limits from deleted historical guidance.
 
 ## Caching and publication
 
-The songs serializer exposes nullable `doubleBassSupported` chart metadata
-from `PathDataStore`. The store reads it from the selected immutable generation
-manifest or a hash-bound metadata supplement during max-score cache refresh,
-preserving publication binding and returning unknown for unclassified or
-unreadable generations. Existing durable publication payloads remain unchanged.
-See the
+The `/api/songs` serializer exposes exact live catalog metadata and album art,
+live `maxScores`, current path metadata, `currentSeason`, and published
+`populationTiers` for every song. This means a temporary
+`Max Score %` mismatch against published rankings is expected until the next
+scrape commits; it is not a publication-pinning failure. Nullable
+`doubleBassSupported` comes from `PathDataStore`'s selected live immutable
+generation manifest or hash-bound metadata supplement. See the
 [API contract](../reference/api-contract.md#song-chart-support).
+
+The route owns a 30-second process cache and emits
+`Cache-Control: public, max-age=60, stale-while-revalidate=300` plus a content
+ETag/304 response. It also emits `X-FST-Publication-Id` and
+`Vary: X-FST-Publication-Id` for released-client compatibility. A
+`?publicationId=` query is ignored. It does not emit `awaitingPublication`.
+
+`GET /api/paths/...` has no publication header or publication pin. An explicit
+`generationId` receives one-year immutable caching; unpinned requests receive
+`max-age=300`.
 
 Response caches expose ETag/Cache-Control behavior and are coordinated with the
 scrape lifecycle. Publication-bound routes declare the generation surfaces they
@@ -283,12 +300,13 @@ L2 rows retain deterministic JSON bytes, ETag, and `cached_at`; the service
 derives the full SHA-256 and fixed JSON content type on lookup. A service
 restart recovers directly from L2. Same-publication maintenance swaps the
 complete L2 generation before unfreeze. Guarded path/max-score mutation
-explicitly invalidates L1 and durably rewrites the canonical songs row.
-Periodic catalog refresh instead updates the exact live provider catalog and
-invalidates process-local live state without replacing the publication-owned
-canonical row. It compares the exact provider snapshot hash, not only song
-count, so additions, removals, and same-count metadata changes all produce
-truthful lag telemetry while public songs remain stable.
+invalidates live path/song state and the separately published population-tier
+lookup; it does not precompute or rewrite a publication-owned songs payload.
+Periodic catalog refresh updates the exact live provider catalog and
+invalidates/primes the process-local songs cache. It compares the exact provider
+snapshot hash, so additions, removals, and same-count metadata changes produce
+truthful lag telemetry and live `/api/songs` bytes. Additions/changes also
+non-blockingly wake the service-owned automatic path generator.
 HTTP JSON serialization, precompute serialization, and alias projection share
 an explicit relaxed Unicode encoder. This keeps non-ASCII display-name bytes
 and therefore ETags identical between a direct endpoint and its cached alias.
@@ -300,7 +318,7 @@ Any future boundary that embeds these bytes inside HTML or an inline
 `<script>` must apply context-appropriate HTML/script escaping rather than
 concatenating cached JSON directly.
 
-Freeze-critical coverage is intentionally bounded: `/api/songs`, page-1
+Freeze-critical publication-cache coverage is intentionally bounded: page-1
 per-instrument/composite/generic-band rankings, overview bootstrap sizes,
 registered-player default profiles, top-10 song/instrument leaderboards, and
 existing leaderboard-all/song-band bootstrap rows. Request aliases resolve
@@ -337,9 +355,9 @@ cannot reuse an old entry, while a warm hit avoids redundant publication
 pointer and L2 lookups. Selected-profile activity performs its additional gate
 probe only when selection headers are actually present.
 
-Path PNG/JSON remains immutable-file owned. Missing artifacts, syntactically
-valid stale generation IDs retained by a pre-promotion songs cache, and
-uncovered cold routes remain fail-closed during max-score maintenance.
+Path PNG/JSON remains immutable-file owned and operational-live, so publication
+freezes do not hide it. Publication cache freeze behavior applies to uncovered
+publication-bound consumers only.
 
 `X-FST-Public-Cache` reports `hit`, `miss`, or `build`;
 `X-FST-Public-Cache-Tier` distinguishes L1 and L2 hits. Admin telemetry exposes
@@ -407,11 +425,11 @@ live/published/working catalog identities, nullable live-versus-published
 change counts, and path-generation pending/review totals. The count comparison
 is memoized by catalog version/hash and is unknown when either exact baseline
 is absent. `songs_changed` broadcasts additions, removals, and metadata
-changes; clients refresh service-info and `/api/songs/incoming`. The
-operational-live `/api/songs/incoming` route lists only songs added after the
-current publication, metadata only (no maxima, paths, or ranking data), cached
-by live catalog version/hash and publication; publication-bound `/api/songs`
-is unchanged.
+changes; clients refresh `/api/songs`, `/api/songs/incoming`, and service-info.
+The operational-live `/api/songs/incoming` route remains a released-client
+compatibility endpoint for songs not yet present in a client's live catalog;
+it carries only metadata. Path promotions also broadcast `songs_changed` so
+live maxima and path metadata refresh immediately.
 
 The phase plan also identifies subphase catalog version
 `fst.subphase-plan.v1`. `currentUpdate.subphaseProgress` is optional and

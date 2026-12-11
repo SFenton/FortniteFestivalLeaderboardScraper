@@ -110,9 +110,6 @@ public sealed class ApiPublicationClassificationTests
 
     [Theory]
     [InlineData(
-        "/api/songs",
-        "/api/songs")]
-    [InlineData(
         "/api/rankings/overview?pageSize=25",
         "/api/rankings/overview")]
     [InlineData(
@@ -343,10 +340,7 @@ public sealed class ApiPublicationClassificationTests
         new(HttpMethods.Post, "/api/account/name-refresh"),
         new(HttpMethods.Get, "/api/account/search"),
         new(HttpMethods.Get, "/api/shop"),
-        new(HttpMethods.Get, "/api/songs"),
         new(HttpMethods.Get, "/api/songs/member-score-filter"),
-        new(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}"),
-        new(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}/data"),
         new(HttpMethods.Get, "/api/leaderboard/{songId}/bands/all"),
         new(HttpMethods.Get, "/api/leaderboard/{songId}/bands/{bandType}"),
         new(HttpMethods.Get, "/api/leaderboard/{songId}/members/scores"),
@@ -404,6 +398,9 @@ public sealed class ApiPublicationClassificationTests
         new(HttpMethods.Get, "/api/service-info"),
         new(HttpMethods.Get, "/api/status"),
         new(HttpMethods.Get, "/api/version"),
+        new(HttpMethods.Get, "/api/songs"),
+        new(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}"),
+        new(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}/data"),
         new(HttpMethods.Get, "/api/songs/incoming"),
         new(HttpMethods.Post, "/api/player/{accountId}/track"),
         new(HttpMethods.Get, "/api/player/{accountId}/sync-status"),

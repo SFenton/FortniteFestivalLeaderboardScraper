@@ -488,6 +488,45 @@ describe('PathsModal', () => {
       expect(spinner).toBeDefined();
     });
 
+    it('keeps generation selection without publication pinning', () => {
+      render(
+        <PathsModal
+          visible={true}
+          songId="song-1"
+          generationId="generation live"
+          onClose={vi.fn()}
+        />,
+      );
+
+      expect(mockImageInstances[0]?.src).toBe(
+        '/api/paths/song-1/Solo_Guitar/expert?generationId=generation%20live',
+      );
+    });
+
+    it('keeps generation selection for live path data without publication pinning', () => {
+      mockSettings.current.pathDefaultView = 'text';
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(() => new Promise<Response>(() => {}));
+
+      try {
+        render(
+          <PathsModal
+            visible={true}
+            songId="song-1"
+            generationId="generation live"
+            onClose={vi.fn()}
+          />,
+        );
+
+        expect(globalThis.fetch).toHaveBeenCalledWith(
+          '/api/paths/song-1/Solo_Guitar/expert/data?generationId=generation%20live',
+          { signal: expect.any(AbortSignal) },
+        );
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
     it('shows image after successful load', async () => {
       const { container } = render(
         <PathsModal visible={true} songId="song-1" onClose={vi.fn()} />,

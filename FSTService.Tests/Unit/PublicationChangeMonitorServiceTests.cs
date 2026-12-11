@@ -1,5 +1,6 @@
 using System.Net.WebSockets;
 using System.Reflection;
+using System.Text.Json;
 using FSTService.Api;
 using FSTService.Persistence;
 using FSTService.Scraping;
@@ -115,6 +116,26 @@ public sealed class PublicationChangeMonitorServiceTests
         var pathStore = Substitute.For<IPathDataStore>();
         var instrumentSupportCache =
             Substitute.For<ISongInstrumentSupportCache>();
+        metaDb.GetCurrentCacheLookup(
+                PublicationApiCacheKeys.PopulationTiers)
+            .Returns(
+                PopulationTierLookup(51, 1),
+                PopulationTierLookup(51, 2));
+        var precomputer = new ScrapeTimePrecomputer(
+            null!,
+            metaDb,
+            Substitute.For<IPathDataStore>(),
+            new ScrapeProgressTracker(),
+            NullLogger<ScrapeTimePrecomputer>.Instance,
+            NullLoggerFactory.Instance,
+            new JsonSerializerOptions(
+                JsonSerializerDefaults.Web),
+            new FeatureOptions());
+        Assert.Equal(
+            1,
+            precomputer.GetPopulationTiers()![
+                    ("song-a", "Solo_Guitar")]
+                .BaseCount);
         var notifications = new NotificationService(
             NullLogger<NotificationService>.Instance);
         var socket = Substitute.For<WebSocket>();
@@ -143,7 +164,8 @@ public sealed class PublicationChangeMonitorServiceTests
             caches,
             NullLogger<PublicationChangeMonitorService>.Instance,
             pathStore,
-            instrumentSupportCache);
+            instrumentSupportCache,
+            precomputer);
 
         try
         {
@@ -168,6 +190,11 @@ public sealed class PublicationChangeMonitorServiceTests
             pathStore.Received().InvalidateCachedState();
             instrumentSupportCache.Received()
                 .InvalidateSongInstrumentSupport();
+            Assert.Equal(
+                2,
+                precomputer.GetPopulationTiers()![
+                        ("song-a", "Solo_Guitar")]
+                    .BaseCount);
         }
         finally
         {
@@ -220,7 +247,8 @@ public sealed class PublicationChangeMonitorServiceTests
         ResponseCacheService[] caches,
         ILogger<PublicationChangeMonitorService> logger,
         IPathDataStore? pathStore = null,
-        ISongInstrumentSupportCache? instrumentSupportCache = null)
+        ISongInstrumentSupportCache? instrumentSupportCache = null,
+        ScrapeTimePrecomputer? precomputer = null)
     {
         var startup = new StartupInitializer(
             null!,
@@ -263,7 +291,9 @@ public sealed class PublicationChangeMonitorServiceTests
             songsCache,
             logger,
             pathStore,
-            instrumentSupportCache);
+            instrumentSupportCache,
+            publicationApiCache: null,
+            precomputer: precomputer);
     }
 
     private static ResponseCacheService[] CreateCaches() =>
@@ -282,6 +312,26 @@ public sealed class PublicationChangeMonitorServiceTests
             WorkingPublicationId: null,
             PublishedScrapeId: 1277,
             PublishedAtUtc: DateTime.UtcNow);
+
+    private static PublicationCacheLookup PopulationTierLookup(
+        long publicationId,
+        int baseCount)
+    {
+        var json = System.Text.Encoding.UTF8.GetBytes(
+            "[{\"songId\":\"song-a\","
+            + "\"instrument\":\"Solo_Guitar\","
+            + "\"data\":{\"bc\":"
+            + baseCount
+            + ",\"t\":[]}}]");
+        return new PublicationCacheLookup(
+            true,
+            new PublicationCachedResponse(
+                publicationId,
+                1277,
+                DateTime.UtcNow,
+                json,
+                ResponseCacheService.ComputeETag(json)));
+    }
 
     private static bool SegmentContains(
         ArraySegment<byte> segment,

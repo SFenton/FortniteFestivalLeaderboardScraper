@@ -2,10 +2,6 @@ import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMe
 import { createPortal } from 'react-dom';
 import { IoClose, IoChevronDown, IoImage, IoReaderOutline } from 'react-icons/io5';
 import { useTranslation } from 'react-i18next';
-import {
-  fetchWithPublication,
-  withCurrentPublicationId,
-} from '../../../../api/publication';
 import { useIsMobile } from '../../../../hooks/ui/useIsMobile';
 import { useVisualViewportHeight, useVisualViewportOffsetTop } from '../../../../hooks/ui/useVisualViewport';
 import {
@@ -557,9 +553,7 @@ function PathImage({ songId, generationId, instrument, difficulty, displayMode, 
   const [phase, setPhase] = useState<Phase>('spinner');
   const [displaySrc, setDisplaySrc] = useState('');
   const [error, setError] = useState(false);
-  const targetSrc = withCurrentPublicationId(
-    `/api/paths/${songId}/${instrument}/${difficulty}${generationQuery}`,
-  );
+  const targetSrc = `/api/paths/${songId}/${instrument}/${difficulty}${generationQuery}`;
   const pendingRef = useRef(targetSrc);
   const imgRef = useRef<HTMLImageElement>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -647,7 +641,7 @@ function PathImage({ songId, generationId, instrument, difficulty, displayMode, 
     textReadyData.current = null;
     textDataRef.current = null;
     const controller = new AbortController();
-    fetchWithPublication(
+    fetch(
       `/api/paths/${songId}/${instrument}/${difficulty}/data${generationQuery}`,
       { signal: controller.signal },
     )

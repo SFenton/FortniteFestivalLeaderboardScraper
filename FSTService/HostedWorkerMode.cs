@@ -59,6 +59,9 @@ internal static class HostedWorkerModeResolver
             RegisterStalenessMonitor: true,
             RegisterPublicationChangeMonitor: mode != HostedWorkerMode.FullWorker,
             RegisterSongCatalogRefresh: mode != HostedWorkerMode.FullWorker,
+            RegisterAutomaticPathGeneration:
+                mode is HostedWorkerMode.ApiOnly
+                    or HostedWorkerMode.FrontendOnly,
             RegisterRegistrationBackfill: ShouldRunRegistrationBackfillWorker(
                 mode,
                 runOnceRequested,
@@ -71,6 +74,7 @@ internal sealed record HostedServiceRegistrationPlan(
     bool RegisterStalenessMonitor,
     bool RegisterPublicationChangeMonitor,
     bool RegisterSongCatalogRefresh,
+    bool RegisterAutomaticPathGeneration,
     bool RegisterRegistrationBackfill,
     bool RegisterFullWorkerServices)
 {
@@ -78,6 +82,7 @@ internal sealed record HostedServiceRegistrationPlan(
         RegisterStalenessMonitor: false,
         RegisterPublicationChangeMonitor: false,
         RegisterSongCatalogRefresh: false,
+        RegisterAutomaticPathGeneration: false,
         RegisterRegistrationBackfill: false,
         RegisterFullWorkerServices: false);
 }

@@ -119,9 +119,11 @@ export type ServerSong = {
   pathChoptBinarySha256?: string;
   pathGenerationProfile?: string;
   /**
-   * True for a song ingested into the live catalog after the current
-   * publication (from /api/songs/incoming). Metadata only: it has no
-   * published scores, paths, or ranking data yet.
+   * Optional compatibility marker for songs whose live catalog metadata is
+   * ahead of the published leaderboard state. `/api/songs` already serves
+   * live metadata, album art, max scores, and generated path metadata
+   * immediately; a song awaiting leaderboard publication may therefore still
+   * carry `maxScores` and `pathArtifactGenerationId`.
    */
   awaitingPublication?: boolean;
   /** Population tiers per instrument for client-side filtered-total computation. */
@@ -167,7 +169,12 @@ export type ShopResponse = {
 /** Minimal song shape for display purposes (album art required). */
 export type SongDisplay = Pick<ServerSong, 'title' | 'artist' | 'year'> & { albumArt: string };
 
-/** Songs ingested after the current publication (GET /api/songs/incoming). */
+/**
+ * Compatibility response for songs ahead of the current publication (GET
+ * /api/songs/incoming). The live `/api/songs` catalog already serves album art,
+ * max scores, and generated path metadata immediately; `awaitingPublication`
+ * remains optional because released clients still consume this response.
+ */
 export type IncomingSongsResponse = {
   count: number;
   publishedPublicationId?: number | null;

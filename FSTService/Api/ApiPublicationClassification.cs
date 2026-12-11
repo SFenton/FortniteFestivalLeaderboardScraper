@@ -82,12 +82,9 @@ public static class ApiPublicationRouteCatalog
         Publication(HttpMethods.Post, "/api/account/name-refresh"),
         Publication(HttpMethods.Get, "/api/account/search"),
 
-        // Publication-bound songs, shop content, and generated path artifacts.
+        // Publication-bound shop content.
         Publication(HttpMethods.Get, "/api/shop"),
-        Publication(HttpMethods.Get, "/api/songs"),
         PublicationWithEndpointFallback(HttpMethods.Get, "/api/songs/member-score-filter"),
-        Publication(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}"),
-        Publication(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}/data"),
 
         // Publication-bound song leaderboard data.
         PublicationWithEndpointFallback(HttpMethods.Get, "/api/leaderboard/{songId}/bands/all"),
@@ -153,6 +150,9 @@ public static class ApiPublicationRouteCatalog
         Operational(HttpMethods.Get, "/api/service-info", "Reports live worker, scrape, and publication health."),
         Operational(HttpMethods.Get, "/api/status", "Reports protected live scrape and storage status."),
         Operational(HttpMethods.Get, "/api/version", "Reports immutable service build metadata."),
+        Operational(HttpMethods.Get, "/api/songs", "Serves the live song catalog, metadata, scores, and generated path state."),
+        Operational(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}", "Serves live generated path images with generation-specific immutable fallback."),
+        Operational(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}/data", "Serves live generated path data with generation-specific immutable fallback."),
         Operational(HttpMethods.Get, "/api/songs/incoming", "Lists exact live-catalog songs ingested after the current publication; metadata only, no leaderboard data."),
         Operational(HttpMethods.Post, "/api/player/{accountId}/track", "Starts or refreshes live account synchronization work."),
         Operational(HttpMethods.Get, "/api/player/{accountId}/sync-status", "Reports live account synchronization progress."),

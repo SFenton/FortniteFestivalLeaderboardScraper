@@ -47,7 +47,6 @@ public sealed class PublicationApiResponseCachePolicyTests
     }
 
     [Theory]
-    [InlineData("/api/songs", "public-api:songs:v1")]
     [InlineData(
         "/api/rankings/overview",
         "rankings:overview:adjusted:10")]
@@ -84,9 +83,6 @@ public sealed class PublicationApiResponseCachePolicyTests
 
     [Theory]
     [InlineData(
-        "/api/songs",
-        "public, max-age=1800, stale-while-revalidate=3600")]
-    [InlineData(
         "/api/rankings/overview?pageSize=25",
         "public, max-age=1800, stale-while-revalidate=3600")]
     [InlineData(
@@ -117,26 +113,23 @@ public sealed class PublicationApiResponseCachePolicyTests
     }
 
     [Fact]
-    public void Songs_key_ignores_nonsemantic_query_and_publication_pin()
+    public void Songs_route_is_excluded_from_publication_response_cache()
     {
         var plain = Context("/api/songs");
         var query = Context(
             "/api/songs?limit=10&publicationId=42");
 
-        PublicApiResponseCachePolicy.TryCreateRequestPlan(
-            plain,
-            out var plainPlan);
-        PublicApiResponseCachePolicy.TryCreateRequestPlan(
-            query,
-            out var queryPlan);
-
+        Assert.False(
+            PublicApiResponseCachePolicy.TryCreateRequestPlan(
+                plain,
+                out _));
+        Assert.False(
+            PublicApiResponseCachePolicy.TryCreateRequestPlan(
+                query,
+                out _));
         Assert.Equal(
-            plainPlan.RequestCacheKey,
-            queryPlan.RequestCacheKey);
-        Assert.Equal(
-            "public-route:/api/songs|profileType=|profileId="
-            + "|legacyPlayer=|bandId=|bandType=|teamKey=",
-            plainPlan.RequestCacheKey);
+            "internal:population-tiers:v1",
+            PublicationApiCacheKeys.PopulationTiers);
     }
 
     [Theory]

@@ -10,10 +10,9 @@ namespace FSTService;
 
 /// <summary>
 /// API-service-owned song catalog refresher. Keeps /api/songs fresh and
-/// broadcasts catalog changes to connected clients.
-/// It never generates paths: path generation is owned by the worker
-/// publication-safe scrape pass and by explicit admin requests, so a catalog
-/// refresh can never promote mutable live song rows out of band.
+/// broadcasts catalog changes to connected clients. Additions and exact
+/// metadata changes wake the service-owned automatic path worker without
+/// waiting for CHOpt generation inside the catalog poll.
 /// </summary>
 public sealed class SongCatalogRefreshWorker : BackgroundService
 {
@@ -27,6 +26,8 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
     private readonly IOptions<ScraperOptions> _options;
     private readonly System.Text.Json.JsonSerializerOptions _jsonOpts;
     private readonly ILogger<SongCatalogRefreshWorker> _log;
+    private readonly IAutomaticPathGenerationTrigger?
+        _automaticPathGeneration;
 
     public SongCatalogRefreshWorker(
         FestivalService festivalService,
@@ -38,7 +39,8 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
         NotificationService notifications,
         IOptions<ScraperOptions> options,
         IOptions<Microsoft.AspNetCore.Http.Json.JsonOptions> jsonOptions,
-        ILogger<SongCatalogRefreshWorker> log)
+        ILogger<SongCatalogRefreshWorker> log,
+        IAutomaticPathGenerationTrigger? automaticPathGeneration = null)
     {
         _festivalService = festivalService;
         _startup = startup;
@@ -50,6 +52,7 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
         _options = options;
         _jsonOpts = jsonOptions.Value.SerializerOptions;
         _log = log;
+        _automaticPathGeneration = automaticPathGeneration;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -58,7 +61,7 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
         {
             await _startup.WaitForReadyAsync(stoppingToken);
             _log.LogInformation(
-                "SongCatalogRefreshWorker starting. Interval={Interval}, PathGeneration={PathGenerationEnabled}. Catalog refresh never generates paths.",
+                "SongCatalogRefreshWorker starting. Interval={Interval}, PathGeneration={PathGenerationEnabled}. Catalog refresh only wakes the automatic path worker.",
                 _options.Value.SongSyncInterval,
                 _options.Value.EnablePathGeneration);
 
@@ -118,6 +121,21 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
                 }
                 _songsCache.InvalidateForContentChange();
                 PrimeSongsCache();
+                if (changeSet.Added > 0 || changeSet.Changed > 0)
+                {
+                    try
+                    {
+                        _automaticPathGeneration?.TriggerSweep();
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.LogWarning(
+                            ex,
+                            "Song catalog changed, but automatic path "
+                            + "generation could not be woken. The periodic "
+                            + "fallback sweep will retry.");
+                    }
+                }
                 CatalogPublicationLagState? lag = null;
                 try
                 {
@@ -179,8 +197,7 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
                 _persistence.Meta,
                 _persistence,
                 _precomputer,
-                _jsonOpts,
-                persistPublicationCache: true);
+                _jsonOpts);
         }
         catch (Exception ex)
         {

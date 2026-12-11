@@ -28,6 +28,11 @@ public interface IPathDataStore
     PathGenerationState? GetLivePathGenerationState(string songId)
         => GetPathGenerationState(songId);
 
+    PathGenerationState?
+        GetPublicationPathGenerationStateByGenerationId(
+            string songId,
+            string generationId) => null;
+
     /// <summary>Live <c>songs</c> max scores for all songs.</summary>
     Dictionary<string, SongMaxScores> GetLiveAllMaxScores()
         => GetAllMaxScores();

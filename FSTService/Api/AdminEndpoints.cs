@@ -203,7 +203,8 @@ public static partial class ApiEndpoints
             var regenerationConflict =
                 AdminPathRegenerationGate.GetConflictReason(
                     scraperOptions.Value,
-                    metaDb.GetPublicationPointerState);
+                    metaDb.GetPublicationPointerState,
+                    metaDb.HasPendingStagedPathPromotions);
             if (regenerationConflict is not null)
                 return Results.Conflict(new { error = regenerationConflict });
 
@@ -263,7 +264,8 @@ public static partial class ApiEndpoints
         // ── Path staging deferral reset (admin) ─────────────────
         app.MapPost("/api/admin/path-generation/rearm", (
             string? songId,
-            IPathDataStore pathDataStore) =>
+            IPathDataStore pathDataStore,
+            IServiceProvider services) =>
         {
             if (string.IsNullOrWhiteSpace(songId))
                 return Results.BadRequest(new { error = "songId is required." });
@@ -271,6 +273,9 @@ public static partial class ApiEndpoints
             if (!pathDataStore.RearmPathGeneration(songId))
                 return Results.NotFound(new { error = "No matching song found." });
 
+            services
+                .GetService<IAutomaticPathGenerationTrigger>()
+                ?.TriggerSweep();
             var state = pathDataStore.GetPathGenerationDeferralState(songId);
             return Results.Ok(new
             {

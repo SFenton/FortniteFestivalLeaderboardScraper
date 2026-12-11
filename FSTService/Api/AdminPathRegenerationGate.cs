@@ -9,16 +9,9 @@ namespace FSTService.Api;
 /// compare-and-swap at publication commit.
 /// </summary>
 /// <remarks>
-/// Publication-bound mode is the primary rejection: while
-/// <c>Scraper:UsePublicationPathArtifacts</c> is enabled, the supported ways to
-/// change path state are worker scrape-pass staging, guarded max-score
-/// maintenance, and the deferral rearm endpoint. The API role cannot see
-/// whether a worker is staging right now, and its own
-/// <c>Scraper:EnableScrapePassPathGeneration</c> value is not authoritative
-/// for the worker, so the gate does not depend on either signal.
-///
-/// The staging-flag and working-publication rejections remain as defense in
-/// depth for a misconfigured or disabled source flag.
+/// Publication snapshot reads and live <c>songs</c> compare-and-swap promotion
+/// do not share mutable state. The gate only rejects worker-side scrape-pass
+/// staging or a working publication that still has pending staged promotions.
 /// </remarks>
 public static class AdminPathRegenerationGate
 {
@@ -46,17 +39,28 @@ public static class AdminPathRegenerationGate
     public static string? GetConflictReason(
         ScraperOptions options,
         Func<PublicationPointerState> pointerStateProvider)
+        => GetConflictReason(
+            options,
+            pointerStateProvider,
+            static _ => true);
+
+    public static string? GetConflictReason(
+        ScraperOptions options,
+        Func<PublicationPointerState> pointerStateProvider,
+        Func<long, bool>? hasPendingStagedPromotions)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(pointerStateProvider);
-        if (options.UsePublicationPathArtifacts)
-            return PublicationBoundReason;
-
         if (options.EnableScrapePassPathGeneration)
             return StagingEnabledReason;
 
-        return pointerStateProvider().WorkingPublicationId is null
-            ? null
-            : WorkingPublicationReason;
+        var workingPublicationId =
+            pointerStateProvider().WorkingPublicationId;
+        if (workingPublicationId is not long publicationId)
+            return null;
+
+        return hasPendingStagedPromotions?.Invoke(publicationId) != false
+            ? WorkingPublicationReason
+            : null;
     }
 }

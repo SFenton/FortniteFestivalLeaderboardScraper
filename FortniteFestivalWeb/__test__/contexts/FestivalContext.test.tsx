@@ -55,6 +55,43 @@ describe('mergeIncomingSongs', () => {
     expect(merged[1]?.awaitingPublication).toBe(true);
     expect(merged[0]?.awaitingPublication).toBeUndefined();
   });
+
+  it('preserves live metadata and generated paths while deduplicating incoming songs', () => {
+    const live = {
+      songId: 'a',
+      title: 'Live title',
+      artist: 'X',
+      awaitingPublication: true,
+      maxScores: { Solo_Guitar: 209100 },
+      pathArtifactGenerationId: 'generation-live',
+    };
+
+    expect(mergeIncomingSongs([live], [
+      {
+        songId: 'a',
+        title: 'Incoming fallback',
+        artist: 'X',
+        awaitingPublication: true,
+      },
+      {
+        songId: 'b',
+        title: 'New incoming',
+        artist: 'Y',
+        maxScores: { Solo_Bass: 120000 },
+        pathArtifactGenerationId: 'generation-new',
+      },
+    ])).toEqual([
+      live,
+      {
+        songId: 'b',
+        title: 'New incoming',
+        artist: 'Y',
+        maxScores: { Solo_Bass: 120000 },
+        pathArtifactGenerationId: 'generation-new',
+        awaitingPublication: true,
+      },
+    ]);
+  });
 });
 
 describe('FestivalContext', () => {

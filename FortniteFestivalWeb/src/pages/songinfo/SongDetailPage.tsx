@@ -45,6 +45,7 @@ import IntensityCard from './components/IntensityCard';
 import { songInfoSlides } from './firstRun';
 import { SONG_BAND_TYPES } from '../../utils/songBandLeaderboards';
 import { bandTypeLabel } from '../../utils/bandTypes';
+import { useIncomingSongsRefresh } from '../../hooks/data/useIncomingSongsRefresh';
 
 import { songDetailCache } from '../../api/pageCache';
 import { queryKeys } from '../../api/queryKeys';
@@ -110,6 +111,7 @@ function resolveSelectedBandMembers(profile: SelectedProfile | null): SelectedBa
 
 export default function SongDetailPage() {
   const { t } = useTranslation();
+  useIncomingSongsRefresh();
   const { songId } = useParams<{ songId: string }>();
   const [searchParams] = useSearchParams();
   const defaultInstrument = (searchParams.get('instrument') as InstrumentKey) || undefined;
@@ -126,7 +128,7 @@ export default function SongDetailPage() {
   }, []);
   /* v8 ignore stop */
   const {
-    state: { songs },
+    state: { songs, isLoading: songsLoading },
   } = useFestival();
   const { player } = useTrackedPlayer();
   const { profile } = useSelectedProfile();
@@ -142,6 +144,7 @@ export default function SongDetailPage() {
   // Ingested after the current publication: no published leaderboard data
   // exists yet, so publication-bound reads are skipped and render empty.
   const awaitingPublication = song?.awaitingPublication === true;
+  const skipPublishedReads = awaitingPublication || (!song && !songsLoading);
   const configuredInstruments = visibleInstruments(settings);
   const activeInstruments = useMemo(
     () => song ? configuredInstruments.filter((instrument) => serverSongSupportsInstrument(song, instrument)) : configuredInstruments,
@@ -164,7 +167,8 @@ export default function SongDetailPage() {
   const firstRunGateCtx = useMemo(() => ({ hasPlayer: !!player }), [player]);
 
   const activePathInstruments = visiblePathInstruments(settings);
-  const canViewPaths = activePathInstruments.length > 0 && !awaitingPublication;
+  const canViewPaths = activePathInstruments.length > 0
+    && (!awaitingPublication || Boolean(song?.pathArtifactGenerationId));
   const fabSearch = useFabSearch();
   const { filterPlayerScores, filterHistory: filterScoreHistory, leewayParam } = useScoreFilter();
   const [pathsOpen, setPathsOpen] = useState(false);
@@ -182,12 +186,12 @@ export default function SongDetailPage() {
   const cached = songId ? songDetailCache.get(songId) : undefined;
   const scoreHistoryQuery = useQuery({
     ...playerHistoryQueryOptions(selectedAccountId ?? '', songId ?? ''),
-    enabled: !!selectedAccountId && !!songId && !awaitingPublication,
+    enabled: !!song && !!selectedAccountId && !!songId && !awaitingPublication,
   });
   const leaderboardsQuery = useQuery<Awaited<ReturnType<typeof api.getAllLeaderboards>>>({
     queryKey: queryKeys.allLeaderboards(songId ?? '', 10, leewayParam),
     queryFn: ({ signal }) => api.getAllLeaderboards(songId!, 10, leewayParam, { signal }),
-    enabled: !!songId && !awaitingPublication,
+    enabled: !!song && !!songId && !awaitingPublication,
     placeholderData: keepPreviousSongLeaderboards(songId ?? ''),
     ...remoteDataQueryPolicy,
   });
@@ -205,7 +209,7 @@ export default function SongDetailPage() {
       leewayParam,
       { signal },
     ),
-    enabled: !!songId && !awaitingPublication && selectedBandMemberAccountIds.length > 0 && activeInstruments.length > 0,
+    enabled: !!song && !!songId && !awaitingPublication && selectedBandMemberAccountIds.length > 0 && activeInstruments.length > 0,
     ...remoteDataQueryPolicy,
   });
   const bandLeaderboardsQuery = useQuery({
@@ -226,19 +230,19 @@ export default function SongDetailPage() {
       activeBandComboId,
       { signal },
     ),
-    enabled: !!songId && !awaitingPublication,
+    enabled: !!song && !!songId && !awaitingPublication,
     ...remoteDataQueryPolicy,
   });
 
   const scoreHistory = scoreHistoryQuery.data ?? [];
-  const scoreHistoryReady = !selectedAccountId || awaitingPublication || !scoreHistoryQuery.isPending;
+  const scoreHistoryReady = !selectedAccountId || skipPublishedReads || !scoreHistoryQuery.isPending;
   const instrumentData = useMemo<Record<InstrumentKey, InstrumentData>>(() => {
     const error = queryErrorMessage(leaderboardsQuery.error);
     const nextData = Object.fromEntries(
       INSTRUMENT_KEYS.map((key) => [key, {
         entries: [],
-        loading: leaderboardsQuery.isPending && !awaitingPublication,
-        error: awaitingPublication ? null : error,
+        loading: leaderboardsQuery.isPending && !skipPublishedReads,
+        error: skipPublishedReads ? null : error,
       }]),
     ) as unknown as Record<InstrumentKey, InstrumentData>;
 
@@ -255,12 +259,12 @@ export default function SongDetailPage() {
       }
     }
     return nextData;
-  }, [leaderboardsQuery.data, leaderboardsQuery.error, leaderboardsQuery.isPending, awaitingPublication]);
+  }, [leaderboardsQuery.data, leaderboardsQuery.error, leaderboardsQuery.isPending, skipPublishedReads]);
   const bandData = useMemo<Record<PlayerBandType, SongBandData>>(() => {
     const error = queryErrorMessage(bandLeaderboardsQuery.error);
     const nextData = createSongBandData(
-      bandLeaderboardsQuery.isPending && !awaitingPublication,
-      awaitingPublication ? null : error,
+      bandLeaderboardsQuery.isPending && !skipPublishedReads,
+      skipPublishedReads ? null : error,
     );
     for (const band of bandLeaderboardsQuery.data?.bands ?? []) {
       const bandType = band.bandType as PlayerBandType;
@@ -277,13 +281,13 @@ export default function SongDetailPage() {
       }
     }
     return nextData;
-  }, [bandLeaderboardsQuery.data, bandLeaderboardsQuery.error, bandLeaderboardsQuery.isPending, awaitingPublication]);
+  }, [bandLeaderboardsQuery.data, bandLeaderboardsQuery.error, bandLeaderboardsQuery.isPending, skipPublishedReads]);
   const showLeaderboardEntryTotals = leaderboardsQuery.data?.showLeaderboardEntryTotals === true
     || bandLeaderboardsQuery.data?.showLeaderboardEntryTotals === true;
   const selectedMemberScores: SelectedMemberSongScore[] = selectedMemberScoresQuery.data?.scores ?? [];
   const selectedMemberScoresReady = selectedBandMemberAccountIds.length === 0
     || activeInstruments.length === 0
-    || awaitingPublication
+    || skipPublishedReads
     || !selectedMemberScoresQuery.isPending;
   const mountedWithRemoteDataRef = useRef(
     !!leaderboardsQuery.data

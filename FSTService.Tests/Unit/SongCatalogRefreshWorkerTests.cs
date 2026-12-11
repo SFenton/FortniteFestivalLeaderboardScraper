@@ -14,6 +14,48 @@ namespace FSTService.Tests.Unit;
 public sealed class SongCatalogRefreshWorkerTests
 {
     [Fact]
+    public async Task Exact_catalog_change_triggers_automatic_sweep_without_waiting()
+    {
+        var persistence = new SuccessfulCatalogPersistence(
+            new Song
+            {
+                _title = "Original",
+                track = new Track
+                {
+                    su = "song-a",
+                    tt = "Original",
+                    an = "Artist",
+                },
+            });
+        var service = new FestivalService(
+            persistence,
+            CreateProviderClient());
+        await service.InitializePersistedStateOnlyAsync();
+        var trigger = new TestAutomaticPathGenerationTrigger();
+        var worker = new SongCatalogRefreshWorker(
+            service,
+            null!,
+            null!,
+            null!,
+            new FSTService.Api.SongsCacheService(),
+            null!,
+            null!,
+            Options.Create(new ScraperOptions
+            {
+                EnableAutomaticPathGeneration = true,
+                EnablePathGeneration = true,
+            }),
+            Options.Create(new JsonOptions()),
+            new TestLogger<SongCatalogRefreshWorker>(),
+            trigger);
+
+        await worker.RefreshCatalogAsync(CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, trigger.TriggerCount);
+    }
+
+    [Fact]
     public async Task RefreshCatalogAsync_logs_busy_and_allows_next_interval_retry()
     {
         var persistence = new BusyCatalogPersistence();
@@ -229,5 +271,44 @@ public sealed class SongCatalogRefreshWorkerTests
                 new SongCatalogPersistenceBusyException(
                     "Injected retryable publication contention."));
         }
+    }
+
+    private sealed class SuccessfulCatalogPersistence(
+        params Song[] songs)
+        : IFestivalPersistence, IVersionedSongCatalogPersistence
+    {
+        public Task<IList<LeaderboardData>> LoadScoresAsync() =>
+            Task.FromResult<IList<LeaderboardData>>([]);
+
+        public Task SaveScoresAsync(IEnumerable<LeaderboardData> scores) =>
+            Task.CompletedTask;
+
+        public Task<IList<Song>> LoadSongsAsync() =>
+            Task.FromResult<IList<Song>>(songs);
+
+        public Task SaveSongsAsync(IEnumerable<Song> songs) =>
+            Task.CompletedTask;
+
+        public Task<SongCatalogPersistenceToken>
+            SaveSongsVersionedAsync(IEnumerable<Song> songs)
+        {
+            var persisted = songs.ToArray();
+            var snapshot =
+                SongCatalogSnapshotBuilder.Create(persisted);
+            return Task.FromResult(
+                new SongCatalogPersistenceToken(
+                    1,
+                    SongCatalogSnapshotBuilder.SchemaVersion,
+                    snapshot.ContentHash,
+                    persisted.Length));
+        }
+    }
+
+    private sealed class TestAutomaticPathGenerationTrigger
+        : IAutomaticPathGenerationTrigger
+    {
+        public int TriggerCount { get; private set; }
+
+        public void TriggerSweep() => TriggerCount++;
     }
 }

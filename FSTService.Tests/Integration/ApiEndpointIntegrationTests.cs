@@ -278,25 +278,29 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
         var pinnedResponse = await client.GetAsync(
             $"/api/songs?publicationId={publicationId}");
         Assert.Equal(
-            HttpStatusCode.ServiceUnavailable,
+            HttpStatusCode.OK,
             pinnedResponse.StatusCode);
-        var unavailable =
-            await pinnedResponse.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(
-            "Published data unavailable",
-            unavailable.GetProperty("title").GetString());
+            publicationId.ToString(),
+            pinnedResponse.Headers.GetValues(
+                    PublicationReadContextMiddleware
+                        .PublicationHeader)
+                .Single());
 
         var implicitPinnedResponse = await client.GetAsync("/api/songs");
         Assert.Equal(
-            HttpStatusCode.ServiceUnavailable,
+            HttpStatusCode.OK,
             implicitPinnedResponse.StatusCode);
 
         var changedResponse = await client.GetAsync(
             $"/api/songs?publicationId={publicationId + 1}");
-        Assert.Equal(HttpStatusCode.Conflict, changedResponse.StatusCode);
-        var changed = await changedResponse.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal("publication_changed", changed.GetProperty("status").GetString());
-        Assert.Equal(publicationId, changed.GetProperty("currentPublicationId").GetInt64());
+        Assert.Equal(HttpStatusCode.OK, changedResponse.StatusCode);
+        Assert.Equal(
+            publicationId.ToString(),
+            changedResponse.Headers.GetValues(
+                    PublicationReadContextMiddleware
+                        .PublicationHeader)
+                .Single());
 
         var operationalResponse = await client.GetAsync(
             $"/api/service-info?publicationId={publicationId + 1}");
@@ -404,14 +408,15 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
             Assert.Equal(
                 HttpStatusCode.OK,
                 songs.StatusCode);
-            Assert.Equal(
-                "l2",
-                songs.Headers.GetValues(
-                    "X-FST-Public-Cache-Tier")
-                    .Single());
-            Assert.Equal(
+            Assert.False(
+                songs.Headers.Contains(
+                    "X-FST-Public-Cache-Tier"));
+            Assert.NotEqual(
                 Encoding.UTF8.GetString(songsJson),
                 await songs.Content.ReadAsStringAsync());
+            Assert.Equal(
+                "public, max-age=60, stale-while-revalidate=300",
+                songs.Headers.CacheControl?.ToString());
 
             var composite = await _client.GetAsync(
                 "/api/rankings/composite?page=1&pageSize=5");
@@ -564,7 +569,7 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
                 baseline.Content.Headers.ContentType
                     ?.MediaType);
             Assert.Equal(
-                "public, max-age=1800, stale-while-revalidate=3600",
+                "public, max-age=60, stale-while-revalidate=300",
                 baseline.Headers.CacheControl?.ToString());
             Assert.Equal(
                 publicationId.ToString(),
@@ -572,16 +577,40 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
                     PublicationReadContextMiddleware
                         .PublicationHeader)
                     .Single());
+            Assert.Contains(
+                baseline.Headers.Vary,
+                value => value ==
+                    PublicationReadContextMiddleware
+                        .PublicationHeader);
 
             var durableA =
                 metaDb.GetCachedResponseEntry(
                     publicationId,
                     PublicationApiCacheKeys.Songs);
-            Assert.NotNull(durableA);
-            Assert.Equal(expectedA, durableA.Json);
+            Assert.Null(durableA);
+
+            using var conditionalRequest =
+                new HttpRequestMessage(
+                    HttpMethod.Get,
+                    "/api/songs");
+            conditionalRequest.Headers.IfNoneMatch.ParseAdd(
+                baseline.Headers.ETag!.ToString());
+            using var notModified =
+                await client.SendAsync(conditionalRequest);
             Assert.Equal(
-                Sha256Hex(expectedA),
-                durableA.ContentSha256);
+                HttpStatusCode.NotModified,
+                notModified.StatusCode);
+            Assert.Equal(
+                publicationId.ToString(),
+                notModified.Headers.GetValues(
+                        PublicationReadContextMiddleware
+                            .PublicationHeader)
+                    .Single());
+            Assert.Contains(
+                notModified.Headers.Vary,
+                value => value ==
+                    PublicationReadContextMiddleware
+                        .PublicationHeader);
 
             using var queryVariant =
                 await client.GetAsync(
@@ -669,11 +698,7 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
                 metaDb.GetCachedResponseEntry(
                     publicationId,
                     PublicationApiCacheKeys.Songs);
-            Assert.NotNull(durableB);
-            Assert.Equal(expectedB, durableB.Json);
-            Assert.Equal(
-                Sha256Hex(expectedB),
-                durableB.ContentSha256);
+            Assert.Null(durableB);
 
             metaDb.SetPublicReadFreeze(
                 true,
@@ -690,11 +715,9 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
             Assert.Equal(
                 HttpStatusCode.OK,
                 frozen.StatusCode);
-            Assert.Equal(
-                "l2",
-                frozen.Headers.GetValues(
-                    "X-FST-Public-Cache-Tier")
-                    .Single());
+            Assert.False(
+                frozen.Headers.Contains(
+                    "X-FST-Public-Cache-Tier"));
             Assert.Equal(
                 expectedB,
                 await frozen.Content
@@ -704,7 +727,7 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
                     expectedB),
                 frozen.Headers.ETag?.ToString());
             Assert.Equal(
-                "public, max-age=1800, stale-while-revalidate=3600",
+                "public, max-age=60, stale-while-revalidate=300",
                 frozen.Headers.CacheControl
                     ?.ToString());
         }
@@ -1319,6 +1342,7 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
             unavailableGenerationId,
             90_000,
             "unavailable-generation-hash");
+        songsCache.InvalidateForContentChange();
         await WritePathArtifactsAsync(
             dataDirectory,
             songId,
@@ -1366,9 +1390,20 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
                 .GetAsync("/api/songs")
                 .WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(HttpStatusCode.OK, songs.StatusCode);
+            var liveSongsJson =
+                await songs.Content.ReadAsByteArrayAsync();
+            using var liveSongsDocument =
+                JsonDocument.Parse(liveSongsJson);
             Assert.Equal(
-                warmSongsJson,
-                await songs.Content.ReadAsByteArrayAsync());
+                currentGenerationId,
+                liveSongsDocument.RootElement
+                    .GetProperty("songs")
+                    .EnumerateArray()
+                    .Single(entry =>
+                        entry.GetProperty("songId")
+                            .GetString() == songId)
+                    .GetProperty("pathArtifactGenerationId")
+                    .GetString());
 
             var leaderboard =
                 await client.GetAsync(cachedLeaderboard)
@@ -1404,9 +1439,7 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
                 client,
                 songId,
                 GenerationQuery(cachedGenerationId),
-                HttpStatusCode.ServiceUnavailable,
-                TimeSpan.FromSeconds(30),
-                "Published path unavailable");
+                HttpStatusCode.BadRequest);
             await AssertPathContentsAsync(
                 client,
                 songId,
@@ -1423,14 +1456,12 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
                 client,
                 unavailableSongId,
                 string.Empty,
-                HttpStatusCode.ServiceUnavailable,
-                TimeSpan.FromSeconds(30));
+                HttpStatusCode.NotFound);
             await AssertPathStatusAsync(
                 client,
                 unavailableSongId,
                 GenerationQuery(unavailableGenerationId),
-                HttpStatusCode.ServiceUnavailable,
-                TimeSpan.FromSeconds(30));
+                HttpStatusCode.NotFound);
 
             songsCache.Invalidate();
             var coldSongs = await client
@@ -1439,13 +1470,11 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
             Assert.Equal(
                 HttpStatusCode.OK,
                 coldSongs.StatusCode);
+            Assert.False(
+                coldSongs.Headers.Contains(
+                    "X-FST-Public-Cache-Tier"));
             Assert.Equal(
-                "l2",
-                coldSongs.Headers.GetValues(
-                    "X-FST-Public-Cache-Tier")
-                    .Single());
-            Assert.Equal(
-                warmSongsJson,
+                liveSongsJson,
                 await coldSongs.Content.ReadAsByteArrayAsync());
 
             var serviceInfo = await client
@@ -3027,12 +3056,11 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
 
         var frozenSongsResponse = await client.GetAsync("/api/songs");
         Assert.Equal(HttpStatusCode.OK, frozenSongsResponse.StatusCode);
+        Assert.False(
+            frozenSongsResponse.Headers.Contains(
+                "X-FST-Songs-Source"));
         Assert.Equal(
-            "published-catalog-fallback",
-            frozenSongsResponse.Headers.GetValues(
-                "X-FST-Songs-Source").Single());
-        Assert.Equal(
-            "no-store",
+            "public, max-age=60, stale-while-revalidate=300",
             frozenSongsResponse.Headers.CacheControl?.ToString());
 
         var board = await (await client.GetAsync("/api/leaderboard/service_published_song/Solo_Guitar")).Content.ReadFromJsonAsync<JsonElement>();
@@ -3077,7 +3105,7 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
 
         var isolatedSongsResponse = await client.GetAsync("/api/songs");
         Assert.Equal(
-            HttpStatusCode.ServiceUnavailable,
+            HttpStatusCode.OK,
             isolatedSongsResponse.StatusCode);
 
         var isolatedPlayerResponse = await client.GetAsync(
@@ -6620,6 +6648,11 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
         Assert.Equal(
             expectedPng,
             await png.Content.ReadAsByteArrayAsync());
+        Assert.Equal(
+            string.IsNullOrEmpty(query)
+                ? "public, max-age=300"
+                : "public, max-age=31536000, immutable",
+            png.Headers.CacheControl?.ToString());
 
         using var json = await client
             .GetAsync(
@@ -6630,6 +6663,11 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
         Assert.Equal(
             expectedJson,
             await json.Content.ReadAsStringAsync());
+        Assert.Equal(
+            string.IsNullOrEmpty(query)
+                ? "public, max-age=300"
+                : "public, max-age=31536000, immutable",
+            json.Headers.CacheControl?.ToString());
     }
 
     /// <summary>

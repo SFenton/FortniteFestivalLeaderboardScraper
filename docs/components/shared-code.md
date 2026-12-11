@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: repository
-last_verified: 2026-10-02
-last_verified_commit: afaaa6be
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
   - FortniteFestival.Core/FortniteFestival.Core.csproj
   - FortniteFestival.Core/Config/InstrumentType.cs
@@ -104,6 +104,14 @@ counts are nullable when no exact comparison baseline exists. The additive
 `SongsChangedMessage` fields `removed`, `changed`, `publishedTotal`, and
 `awaitingPublication` remain optional for older service and external-client
 compatibility.
+
+`ServerSong.awaitingPublication` is a leaderboard-publication marker, not a
+path-availability marker. Released clients may receive live metadata, album
+art, maxima, and `pathArtifactGenerationId` from `/api/songs` before a future
+scrape publishes leaderboard/ranking data for that song. `IncomingSongsResponse`
+remains the compatibility shape for clients that still merge
+`/api/songs/incoming`; `ServerSong` permits generated path metadata on an
+incoming or otherwise awaiting-publication song.
 
 The mirrored response also includes optional
 `ServiceInfoSubphaseProgress` and `phasePlan.subphaseCatalogVersion`.

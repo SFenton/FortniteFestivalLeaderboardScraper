@@ -343,7 +343,7 @@ public class DatabaseInitializerTests : IDisposable
     [Fact]
     public async Task CheckHealthAsync_BeforeInit_ReturnsUnhealthy()
     {
-        var festivalService = new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var handler = new HttpClient(new NoOpHandler());
         var shopService = new ItemShopService(handler, festivalService, _metaFixture.Db,
             Substitute.For<ILogger<ItemShopService>>());
@@ -363,7 +363,7 @@ public class DatabaseInitializerTests : IDisposable
     [Fact]
     public async Task CheckHealthAsync_ReadOnlyViolation_ReturnsUnhealthy()
     {
-        var festivalService = new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var shopService = new ItemShopService(
             new HttpClient(new NoOpHandler()),
             festivalService,
@@ -396,7 +396,7 @@ public class DatabaseInitializerTests : IDisposable
     [Fact]
     public async Task StartAsync_NormalMode_QueriesWritablePostgresAndSignalsReady()
     {
-        var festivalService = new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var handler = new HttpClient(new NoOpHandler());
         var shopService = new ItemShopService(handler, festivalService, _metaFixture.Db,
             Substitute.For<ILogger<ItemShopService>>());
@@ -423,8 +423,7 @@ public class DatabaseInitializerTests : IDisposable
     [Fact]
     public async Task StartAsync_ItemShopRefreshDisabled_LoadsPersistedStateWithoutHttpOrTimers()
     {
-        var festivalService =
-            new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var shopHandler = new CountingFailureHandler();
         using var shopService = new ItemShopService(
             new HttpClient(shopHandler),
@@ -486,8 +485,7 @@ public class DatabaseInitializerTests : IDisposable
                 {
                     UsePublishedScopeSources = true,
                 }));
-        var festivalService =
-            new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var shopService = new ItemShopService(
             new HttpClient(new NoOpHandler()),
             festivalService,
@@ -535,8 +533,7 @@ public class DatabaseInitializerTests : IDisposable
                 {
                     UsePublishedScopeSources = true,
                 }));
-        var festivalService =
-            new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var shopService = new ItemShopService(
             new HttpClient(new NoOpHandler()),
             festivalService,
@@ -645,8 +642,7 @@ public class DatabaseInitializerTests : IDisposable
             orphan.ExecuteNonQuery();
         }
 
-        var festivalService =
-            new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var shopService = new ItemShopService(
             new HttpClient(new NoOpHandler()),
             festivalService,
@@ -725,8 +721,7 @@ public class DatabaseInitializerTests : IDisposable
                 abandonedScrapeId,
                 promoteCachedResponses: false);
 
-        var festivalService =
-            new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var shopService = new ItemShopService(
             new HttpClient(new NoOpHandler()),
             festivalService,
@@ -788,8 +783,7 @@ public class DatabaseInitializerTests : IDisposable
                 PublicReadFreezeState
                     .PublicationFailureIsolationPendingReason);
 
-        var festivalService =
-                new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var shopService = new ItemShopService(
                 new HttpClient(new NoOpHandler()),
                 festivalService,
@@ -1090,7 +1084,7 @@ public class DatabaseInitializerTests : IDisposable
     [Fact]
     public async Task StartAsync_RolloutReadOnlyStartup_RejectsServerWritablePostgresSession()
     {
-        var festivalService = new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var shopService = new ItemShopService(
             new HttpClient(new NoOpHandler()),
             festivalService,
@@ -1153,7 +1147,7 @@ public class DatabaseInitializerTests : IDisposable
                 MaxPoolSize = 2,
             };
             roleDataSource = NpgsqlDataSource.Create(builder.ConnectionString);
-            var festivalService = new FestivalService((IFestivalPersistence?)null);
+            var festivalService = CreateOfflineFestivalService();
             var shopService = new ItemShopService(
                 new HttpClient(new NoOpHandler()),
                 festivalService,
@@ -1201,7 +1195,7 @@ public class DatabaseInitializerTests : IDisposable
     [Fact]
     public async Task StopAsync_ReturnsCompletedTask()
     {
-        var festivalService = new FestivalService((IFestivalPersistence?)null);
+        var festivalService = CreateOfflineFestivalService();
         var handler = new HttpClient(new NoOpHandler());
         var shopService = new ItemShopService(handler, festivalService, _metaFixture.Db,
             Substitute.For<ILogger<ItemShopService>>());
@@ -3883,6 +3877,14 @@ public class DatabaseInitializerTests : IDisposable
         Assert.True(removedReader.GetBoolean(1));
         Assert.True(removedReader.GetBoolean(2));
     }
+
+    private static FestivalService CreateOfflineFestivalService() =>
+        new(
+            (IFestivalPersistence?)null,
+            new HttpClient(new NoOpHandler())
+            {
+                BaseAddress = new Uri("https://example.invalid"),
+            });
 
     private sealed class NoOpHandler : HttpMessageHandler
     {

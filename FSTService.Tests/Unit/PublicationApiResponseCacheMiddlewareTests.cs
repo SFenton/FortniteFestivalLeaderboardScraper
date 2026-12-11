@@ -157,7 +157,7 @@ public sealed class PublicationApiResponseCacheMiddlewareTests
     }
 
     [Fact]
-    public async Task Frozen_songs_hit_serves_L2_without_build()
+    public async Task Frozen_songs_bypasses_publication_cache_and_reaches_live_endpoint()
     {
         var json = Encoding.UTF8.GetBytes("{\"songs\":[1]}");
         var fixture = Fixture(
@@ -194,30 +194,94 @@ public sealed class PublicationApiResponseCacheMiddlewareTests
             fixture.Telemetry,
             cacheService: fixture.Cache);
 
-        Assert.False(nextCalled);
+        Assert.True(nextCalled);
         Assert.Equal(
             StatusCodes.Status200OK,
             context.Response.StatusCode);
-        Assert.Equal(
-            "hit",
+        Assert.Empty(
             context.Response.Headers[
-                "X-FST-Public-Cache"]);
-        Assert.Equal(
-            "l2",
-            context.Response.Headers[
-                "X-FST-Public-Cache-Tier"]);
-        Assert.Equal(
-            "public, max-age=1800, stale-while-revalidate=3600",
-            context.Response.Headers.CacheControl);
-        Assert.Equal(
-            "{\"songs\":[1]}",
-            await Body(context));
+                "X-FST-Public-Cache"].ToString());
+        fixture.MetaDb.DidNotReceive()
+            .GetCurrentCacheLookup(
+                Arg.Any<string>());
         fixture.MetaDb.DidNotReceive()
             .TrySetCurrentCachedResponse(
                 Arg.Any<long>(),
                 Arg.Any<string>(),
                 Arg.Any<byte[]>(),
                 Arg.Any<string>());
+    }
+
+    [Fact]
+    public async Task Write_through_handles_build_exception_and_rejected_or_duplicate_canonical_store()
+    {
+        var json = Encoding.UTF8.GetBytes("{\"rankBy\":\"adjusted\",\"pageSize\":25}");
+        var etag = ResponseCacheService.ComputeETag(json);
+
+        // 1. Build exception restores body stream and propagates.
+        var errorFixture = Fixture(PublicReadFreezeState.NotFrozen);
+        var errorMiddleware = new PublicApiResponseCacheMiddleware(
+            _ => throw new InvalidOperationException("handler boom"),
+            NullLogger<PublicApiResponseCacheMiddleware>.Instance);
+        var errorContext = Context("/api/rankings/overview?pageSize=25", "/api/rankings/overview");
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            errorMiddleware.InvokeAsync(
+                errorContext,
+                errorFixture.MetaDb,
+                errorFixture.Gate,
+                errorFixture.Telemetry,
+                cacheService: errorFixture.Cache));
+
+        // 2. Rejected L2 store still flushes the built response.
+        var rejectedFixture = Fixture(PublicReadFreezeState.NotFrozen);
+        rejectedFixture.MetaDb.TrySetCurrentCachedResponse(
+                Arg.Any<long>(),
+                Arg.Any<string>(),
+                Arg.Any<byte[]>(),
+                Arg.Any<string>())
+            .Returns((PublicationCachedResponse?)null);
+        var rejectedMiddleware = new PublicApiResponseCacheMiddleware(
+            async ctx =>
+            {
+                ctx.Response.StatusCode = StatusCodes.Status200OK;
+                ctx.Response.ContentType = "application/json; charset=utf-8";
+                ctx.Response.Headers.ETag = etag;
+                await ctx.Response.Body.WriteAsync(json);
+            },
+            NullLogger<PublicApiResponseCacheMiddleware>.Instance);
+        var rejectedContext = Context("/api/rankings/overview?pageSize=25", "/api/rankings/overview");
+        await rejectedMiddleware.InvokeAsync(
+            rejectedContext,
+            rejectedFixture.MetaDb,
+            rejectedFixture.Gate,
+            rejectedFixture.Telemetry,
+            cacheService: rejectedFixture.Cache);
+        Assert.Equal(StatusCodes.Status200OK, rejectedContext.Response.StatusCode);
+
+        // 3. Matching canonical row already present skips duplicate L2 write.
+        var dupFixture = Fixture(PublicReadFreezeState.NotFrozen);
+        var lookupCount = 0;
+        dupFixture.MetaDb.GetCurrentCacheLookup("rankings:overview:adjusted:25")
+            .Returns(_ =>
+            {
+                lookupCount++;
+                return lookupCount <= 2
+                    ? new PublicationCacheLookup(true, null)
+                    : new PublicationCacheLookup(true, Cached(json));
+            });
+        var dupContext = Context("/api/rankings/overview?pageSize=25", "/api/rankings/overview");
+        await rejectedMiddleware.InvokeAsync(
+            dupContext,
+            dupFixture.MetaDb,
+            dupFixture.Gate,
+            dupFixture.Telemetry,
+            cacheService: dupFixture.Cache);
+        Assert.Equal("build", dupContext.Response.Headers["X-FST-Public-Cache"].ToString());
+        dupFixture.MetaDb.DidNotReceive().TrySetCurrentCachedResponse(
+            Arg.Any<long>(),
+            Arg.Any<string>(),
+            Arg.Any<byte[]>(),
+            Arg.Any<string>());
     }
 
     [Fact]
@@ -278,7 +342,7 @@ public sealed class PublicationApiResponseCacheMiddlewareTests
     }
 
     [Fact]
-    public async Task Frozen_miss_fails_closed_without_write_or_next()
+    public async Task Frozen_songs_miss_reaches_live_endpoint_without_write()
     {
         var fixture = Fixture(
             new PublicReadFreezeState(
@@ -308,9 +372,9 @@ public sealed class PublicationApiResponseCacheMiddlewareTests
             fixture.Telemetry,
             cacheService: fixture.Cache);
 
-        Assert.False(nextCalled);
+        Assert.True(nextCalled);
         Assert.Equal(
-            StatusCodes.Status503ServiceUnavailable,
+            StatusCodes.Status200OK,
             context.Response.StatusCode);
         fixture.MetaDb.DidNotReceive()
             .TrySetCurrentCachedResponse(

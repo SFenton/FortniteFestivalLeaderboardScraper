@@ -719,7 +719,7 @@ public sealed class PublicationPathArtifactTests : IDisposable
     }
 
     [Fact]
-    public async Task Bound_publication_songs_json_ignores_live_catalog_drift()
+    public async Task Live_songs_json_uses_live_catalog_and_path_drift()
     {
         await SeedCatalogAsync("song-a");
         SetGeneratedPaths("song-a");
@@ -741,8 +741,12 @@ public sealed class PublicationPathArtifactTests : IDisposable
             static _ => { });
 
         var store = CreateStore(usePublicationArtifacts: true);
-        var json = SongsCacheService.BuildBoundPublicationSongsJson(
-            publicationId,
+        var json = SongsCacheService.BuildSongsJson(
+            FestivalService.CreateFromSongCatalogSnapshot(
+                [
+                    CreateCatalogSong("song-a"),
+                    CreateCatalogSong("song-z"),
+                ]),
             store,
             Db,
             CreateLeaderboardPersistence(),
@@ -754,18 +758,18 @@ public sealed class PublicationPathArtifactTests : IDisposable
             .EnumerateArray()
             .ToArray();
         Assert.Equal(
-            new[] { "song-a" },
+            new[] { "song-a", "song-z" },
             songs.Select(song => song.GetProperty("songId").GetString())
                 .ToArray());
         Assert.Equal(
-            1_000,
+            7_777,
             songs[0].GetProperty("maxScores")
                 .GetProperty("Solo_Guitar")
                 .GetInt32());
     }
 
     [Fact]
-    public async Task Path_artifact_resolution_uses_the_bound_publication_generation()
+    public async Task Path_artifact_resolution_uses_live_generation_and_historical_fallback()
     {
         await SeedCatalogAsync("song-a");
         SetGeneratedPaths("song-a");
@@ -794,26 +798,78 @@ public sealed class PublicationPathArtifactTests : IDisposable
                 UsePublicationPathArtifacts = true,
             }));
 
-        using var scope = store.BeginPublicationRead(publicationId);
-        var bound = resolver.Resolve(
+        var live = resolver.Resolve(
+            "song-a",
+            "Solo_Guitar",
+            "expert",
+            "png");
+        Assert.NotNull(live);
+        Assert.Equal("gen-song-a-v2", live!.GenerationId);
+
+        var superseded = resolver.Resolve(
             "song-a",
             "Solo_Guitar",
             "expert",
             "png",
             "gen-song-a");
-        Assert.NotNull(bound);
-        Assert.Equal("gen-song-a", bound!.GenerationId);
-
-        Assert.Null(resolver.Resolve(
-            "song-a",
-            "Solo_Guitar",
-            "expert",
-            "png",
-            "gen-song-a-v2"));
+        Assert.NotNull(superseded);
+        Assert.Equal("gen-song-a", superseded!.GenerationId);
     }
 
     [Fact]
-    public async Task Candidate_precompute_uses_the_working_publication_snapshot()
+    public async Task Publication_cache_prunes_oldest_generations_and_tolerates_corrupt_double_bass_manifest()
+    {
+        await SeedCatalogAsync("song-a");
+        SetGeneratedPaths("song-a");
+
+        var tempDir = Path.Combine(
+            Path.GetTempPath(),
+            $"fst-path-store-cov-{Guid.NewGuid():N}");
+        try
+        {
+            var manifestDir = Path.Combine(
+                tempDir,
+                "paths",
+                "song-a",
+                "generations",
+                "gen-song-a");
+            Directory.CreateDirectory(manifestDir);
+            await File.WriteAllTextAsync(
+                Path.Combine(manifestDir, PathArtifactResolver.ManifestFileName),
+                "{invalid-json");
+
+            var store = new PathDataStore(
+                DataSource,
+                options: Options.Create(new ScraperOptions
+                {
+                    DataDirectory = tempDir,
+                    UsePublicationPathArtifacts = true,
+                }));
+
+            for (var i = 0; i < 4; i++)
+            {
+                var scrapeId = Db.StartScrapeRun();
+                var pubId = Db.GetPublicationGenerationForScrape(scrapeId)!
+                    .PublicationId;
+                using (store.BeginPublicationRead(pubId))
+                {
+                    var scores = store.GetAllMaxScores();
+                    Assert.True(scores.ContainsKey("song-a"));
+                    Assert.Null(scores["song-a"].DoubleBassSupported);
+                }
+                Db.CompleteScrapeRun(scrapeId, 1, 1, 1, 1);
+                Db.PublishScrapeRun(scrapeId, promoteCachedResponses: false);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Candidate_precompute_stages_population_tiers_without_song_payload()
     {
         await SeedCatalogAsync("song-a");
         SetGeneratedPaths("song-a");
@@ -846,33 +902,33 @@ public sealed class PublicationPathArtifactTests : IDisposable
         using var connection = DataSource.OpenConnection();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT json_data
-            FROM publication_api_response_cache_staging
-            WHERE publication_id = @publicationId
-              AND cache_key = @cacheKey
+            SELECT
+                EXISTS (
+                    SELECT 1
+                    FROM publication_api_response_cache_staging
+                    WHERE publication_id = @publicationId
+                      AND cache_key = @populationTiersKey
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM publication_api_response_cache_staging
+                    WHERE publication_id = @publicationId
+                      AND cache_key = @songsKey
+                )
             """;
         command.Parameters.AddWithValue(
             "publicationId",
             publicationId);
         command.Parameters.AddWithValue(
-            "cacheKey",
+            "populationTiersKey",
+            PublicationApiCacheKeys.PopulationTiers);
+        command.Parameters.AddWithValue(
+            "songsKey",
             PublicationApiCacheKeys.Songs);
-        var payload = Assert.IsType<byte[]>(command.ExecuteScalar());
-        using var document = JsonDocument.Parse(payload);
-        var song = Assert.Single(
-            document.RootElement
-                .GetProperty("songs")
-                .EnumerateArray());
-
-        Assert.Equal(
-            1_000,
-            song.GetProperty("maxScores")
-                .GetProperty("Solo_Guitar")
-                .GetInt32());
-        Assert.Equal(
-            "gen-song-a",
-            song.GetProperty("pathArtifactGenerationId")
-                .GetString());
+        using var reader = command.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.True(reader.GetBoolean(0));
+        Assert.False(reader.GetBoolean(1));
     }
 
     private PathDataStore CreateStore(bool usePublicationArtifacts) =>        new(

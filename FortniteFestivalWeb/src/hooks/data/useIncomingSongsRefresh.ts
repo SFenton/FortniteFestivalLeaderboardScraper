@@ -4,8 +4,8 @@ import { queryKeys } from '../../api/queryKeys';
 import { useAppWebSocket } from './useAppWebSocket';
 
 /**
- * Refreshes the incoming-song list as soon as the service reports a catalog
- * change, so newly ingested songs appear without waiting for the poll.
+ * Refreshes live song catalog data as soon as the service reports a change,
+ * including publication-ahead metadata and generated path artifacts.
  */
 export function useIncomingSongsRefresh() {
   const queryClient = useQueryClient();
@@ -13,6 +13,9 @@ export function useIncomingSongsRefresh() {
 
   useEffect(() => subscribe(message => {
     if (message.type !== 'songs_changed') return;
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.songs(),
+    });
     void queryClient.invalidateQueries({
       queryKey: queryKeys.incomingSongs(),
     });

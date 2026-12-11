@@ -1,9 +1,11 @@
 ---
 status: canonical
 owner: service
-last_verified: 2026-09-30
-last_verified_commit: b801fdf3
+last_verified: 2026-12-10
+last_verified_commit: 3fa637f5
 sources:
+  - FSTService/AutomaticPathGenerationWorker.cs
+  - FSTService/SongCatalogRefreshWorker.cs
   - FSTService/Scraping/PathMetadataBackfillCommand.cs
   - FSTService/Scraping/PathDoubleBassMetadataStore.cs
   - FSTService/Scraping/MidiTrackInspector.cs
@@ -188,22 +190,26 @@ from an unrelated earlier note.
 
 ## HTTP and browser behavior
 
-The publication-bound routes are:
+The operational-live routes are:
 
 - `GET /api/paths/{songId}/{instrument}/{difficulty}` for the PNG;
 - `GET /api/paths/{songId}/{instrument}/{difficulty}/data` for JSON.
 
-An optional `generationId` query must equal the song's current generation.
-Ordinarily, a different valid generation returns `400` and an absent current
-artifact returns `404`. During a digest-owned max-score maintenance freeze,
-the stable `/api/songs` process cache can still advertise the pre-promotion
-generation after the current pointer advances. PNG and JSON requests carrying
-that stale ID return `503` with `Retry-After: 30`; they never read the old
-immutable directory. Requests with no generation ID or the current ID may
-serve the current immutable artifact if present, while a missing current
-artifact also returns `503`. Freeze release invalidates the songs/path caches,
-after which the refreshed songs response advertises the current generation and
-the ordinary `400`/`404` contract resumes.
+`PathArtifactResolver` first resolves the mutable live `songs` path state.
+When an explicit older `generationId` is requested during transition, it may
+fall back to `publication_path_artifacts`; this preserves immutable links
+without publication-pinning the route or selecting a stale publication for
+ordinary requests. Requests without `generationId` always use live state.
+Invalid identifiers/instruments/difficulties return `400`, and a missing
+artifact for a selected generation returns `404`. The routes never return
+`503` merely because scrape or maintenance has frozen publication-bound
+reads.
+
+An explicitly generation-addressed response uses
+`Cache-Control: public, max-age=31536000, immutable`; otherwise the route uses
+`public, max-age=300`. PNG and JSON are selected from the same immutable
+generation directory, and the browser retains only `?generationId=...`, not a
+publication ID query.
 
 The browser's Text view renders exactly one row per activation. It shows the
 structured fret cue, beat, time, Overdrive, and score fields without exposing
@@ -219,17 +225,18 @@ song sequentially with `force=false`. Do not update nullable maximum columns
 directly: the normal path promotes the complete immutable generation and keeps
 the manifest, maxima, expected instruments, and revision coherent.
 
-## Publication-bound path reads
+## Phase A publication snapshots
 
 `Scraper:UsePublicationPathArtifacts` (default `false`) selects where effective
-published path state and CHOpt maxima come from:
+published path state and CHOpt maxima come from for publication-bound worker
+and data consumers:
 
 - **Off** — live `songs` rows, byte-compatible with previous behavior.
 - **On** — the publication-bound `publication_path_artifacts` snapshot for the
-  request's publication. `/api/songs` is then built strictly from the bound
-  publication catalog plus that snapshot, and `/api/paths` compares the
-  requested `generationId` against the bound publication row rather than the
-  mutable live row.
+  request's publication. Scrape thresholds, rankings, publication-bound
+  leaderboards, player profile/history data, and solo rankings resolve the
+  exact captured path/max-score state. The live `/api/songs` and `/api/paths`
+  endpoints deliberately bypass this read scope and use live `songs` state.
 
 `PathGenerationCoordinator` and max-score maintenance keep reading live rows
 through the explicit `*Live*` store members, so generation and mutation
@@ -237,32 +244,35 @@ semantics are unchanged. A scrape opens the working publication scope after
 allocation; threshold reads, ranking/statistics work, and API precompute then
 consume that immutable candidate snapshot through publication commit.
 
-## Publication-safe scrape-pass staging
+## Optional Phase B scrape-pass staging
 
 `Scraper:EnableScrapePassPathGeneration` (worker-only, default `false`) is the
-only automatic generation path. A full resolved scrape pipeline stages
+optional publication-safe automatic path. Production `fstworker` disables it.
+When enabled, a full resolved scrape pipeline stages
 generations for pending catalog songs into the working publication snapshot
 after scrape allocation and before the publication read scope opens, so the
 same pass immediately uses the staged maxima and instrument support.
 Phase-selective passes skip staging because they do not rebuild every
-maximum-dependent ranking/statistics surface and canonical songs cache. Live
+maximum-dependent ranking/statistics and population-tier surface. Live
 `songs` rows are updated only inside the publication commit transaction, by a
 compare-and-swap on the live revision and current generation ID, in the same
 transaction that advances the publication pointer.
 
-The cache is part of the same identity boundary. Preparation compares its
-canonical song count and exact ID set with the captured
-`publication_song_catalog`; deferred/restarted commit repeats that comparison
-against the prepared generation. A candidate with a different catalog cannot
-inherit the prior publication's songs cache. These gates prevent staged path
-maxima from being paired with a live-catalog response captured after scrape
-allocation.
+The cache is part of the same identity boundary. A candidate with staged
+promotions cannot inherit maximum-dependent cache state from a prior
+publication; published population tiers and related caches must be rebuilt
+against the captured `publication_song_catalog`. Deferred/restarted commit
+repeats the path/catalog identity checks. This prevents staged maxima from
+being paired with ranking or population data from a different captured
+catalog.
 
-Enabling scrape-pass staging requires a valid 32- or 64-character hexadecimal
-MIDI AES key at startup (`Scraper:MidiEncryptionKey`, with
-`FESTIVAL_MIDI_KEY` retained as the direct-process fallback). A missing or
-invalid key fails readiness instead of starting a worker that would abort every
-staging batch.
+Enabling either automatic mode requires `EnablePathGeneration=true` and a
+valid 32- or 64-character hexadecimal MIDI AES key at startup
+(`Scraper:MidiEncryptionKey`, with `FESTIVAL_MIDI_KEY` retained as the
+direct-process fallback). `EnableAutomaticPathGeneration` and
+`EnableScrapePassPathGeneration` are mutually exclusive. Scrape-pass staging
+also requires `UsePublicationPathArtifacts=true`; service-owned live promotion
+does not.
 
 Bootstraps, identical-maxima refreshes, and changed-maxima refreshes are applied
 automatically to the candidate publication. MIDI updates need no maximum-score
@@ -284,20 +294,48 @@ unreachable directory. A failed reference check or delete retains the
 generation and records `orphan_cleanup` evidence instead of risking a
 referenced artifact.
 
-The legacy API-owned automatic generator promotes mutable live rows outside the
-publication pipeline, so startup still rejects
-`Scraper:EnableAutomaticPathGeneration=true`, and the song catalog refresher no
-longer generates paths at all. `POST /api/admin/regenerate-paths` returns
-`409 Conflict` whenever publication path artifacts are the read source, and
-also when scrape-pass staging is enabled or a working publication exists. In
-publication-bound mode path state changes through worker scrape-pass staging,
-guarded max-score maintenance, or
-`POST /api/admin/path-generation/rearm`. See
+## Service-owned automatic live generation
+
+Production `fstservice` owns
+`Scraper:EnableAutomaticPathGeneration=true` in `ApiOnly` or `FrontendOnly`
+hosting. `AutomaticPathGenerationWorker` is registered through
+`AddPublicationStartupGatedHostedService`. It sweeps after startup, when
+`TriggerSweep()` is signaled, and on a five-minute fallback interval.
+`SongCatalogRefreshWorker` polls the exact Epic catalog every
+`SongSyncInterval`; additions and metadata changes prime `SongsCacheService`,
+broadcast `songs_changed`, and non-blockingly wake that worker.
+`POST /api/admin/path-generation/rearm` also triggers a sweep.
+
+Each sweep asks `GetAutomaticPathGenerationCandidates` for eligible pending
+live rows, so exponential retry backoff and review-required deferral remain
+authoritative. `PathGenerationCoordinator` acquires the
+`PathGenerationAdmissionLease`, generates and validates an immutable
+generation with `PathArtifactResolver.ValidateImmutableGeneration`, then
+compare-and-swaps the live `songs` row. A per-song failure or conflict receives
+bounded retry state without blocking the rest of the batch. Rejected
+generations are deleted only when
+`IsPathArtifactGenerationReferenced` proves no live or retained-publication
+reference owns them; stale `.path-work` directories older than one hour are
+removed best-effort. Successful promotion invalidates path state, refreshes
+`SongsCacheService`, and broadcasts `songs_changed`.
+
+`deploy/config/fstservice-role.env` enables this mode with
+`Scraper__PathGenerationParallelism=1`. `fstworker` explicitly disables both
+automatic live generation and scrape-pass staging. Its `StartScrapeRun` Phase A
+snapshot still captures the live state atomically for worker scrapes,
+rankings, and leaderboards.
+
+`POST /api/admin/regenerate-paths` remains allowed while
+`UsePublicationPathArtifacts=true`. It returns `409 Conflict` only when
+`EnableScrapePassPathGeneration=true` or a working publication has pending
+staged path promotions (`HasPendingStagedPathPromotions`). See
 [Publication path artifact snapshots](../database/PublicationPathArtifactSnapshots.md).
 
 ## Max-score correction maintenance
 
-Routine MIDI-driven maximum changes use automatic scrape-pass staging above.
+Routine MIDI-driven maximum changes use the service-owned automatic generator
+above. They immediately affect live `/api/songs` maxima and path metadata; the
+next worker allocation snapshots that state for publication-bound consumers.
 An explicit repair of an already-published generation outside the normal scrape
 pipeline uses the CLI-only
 [max-score correction runbook](../database/MaxScoreCorrectionMaintenanceRunbook.md),

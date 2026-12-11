@@ -418,8 +418,8 @@ public class PublicReadGateTests
     }
 
     [Theory]
-    [InlineData("/api/songs", true)]
-    [InlineData("/api/paths/song/Solo_Guitar/expert", true)]
+    [InlineData("/api/songs", false)]
+    [InlineData("/api/paths/song/Solo_Guitar/expert", false)]
     [InlineData("/api/leaderboard/song/Solo_Guitar", true)]
     [InlineData("/api/rankings/Solo_Guitar", false)]
     public void RequiresMaxScoreMaintenanceData_ClassifiesDependentRoutes(
@@ -497,9 +497,16 @@ public class PublicReadGateTests
         var context = new DefaultHttpContext();
         context.Request.Method = HttpMethods.Get;
         context.Request.Path = path;
-        SetPublicationEndpoint(
-            context,
-            path);
+        if (path == "/api/leaderboard/song/Solo_Guitar")
+        {
+            SetPublicationEndpoint(
+                context,
+                "/api/leaderboard/{songId}/{instrument}");
+        }
+        else
+        {
+            SetOperationalEndpoint(context, path);
+        }
         context.RequestServices =
             new ServiceCollection()
                 .AddLogging()
@@ -691,7 +698,7 @@ public class PublicReadGateTests
     }
 
     [Fact]
-    public async Task PublicReadGateMiddleware_AllowsSongsEndpointToServeCachedMaintenanceRead()
+    public async Task PublicReadGateMiddleware_AllowsSongsEndpointToServeLiveMaintenanceRead()
     {
         var reason =
             PublicReadFreezeState.MaxScoreMaintenanceReasonPrefix
@@ -716,7 +723,7 @@ public class PublicReadGateTests
         var context = new DefaultHttpContext();
         context.Request.Method = HttpMethods.Get;
         context.Request.Path = "/api/songs";
-        SetPublicationEndpoint(context, "/api/songs");
+        SetOperationalEndpoint(context, "/api/songs");
         context.RequestServices = new ServiceCollection()
             .AddLogging()
             .BuildServiceProvider();
@@ -943,7 +950,7 @@ public class PublicReadGateTests
     [InlineData("/api/player/account/notifications", false)]
     [InlineData("/api/leaderboard-population", true)]
     [InlineData("/api/songs/member-score-filter", true)]
-    [InlineData("/api/songs", true)]
+    [InlineData("/api/songs", false)]
     [InlineData("/api/shop", false)]
     [InlineData("/api/paths/song/Solo_Guitar/Expert", false)]
     [InlineData("/api/status", false)]
@@ -1898,7 +1905,7 @@ public class PublicReadGateTests
     }
 
     [Fact]
-    public async Task BoundaryReadLeaseReturns503ForIncompletePathSnapshot()
+    public async Task OperationalSongsBypassPublicationBoundaryForIncompletePathSnapshot()
     {
         using var fixture = new InMemoryMetaDatabase();
         var metaDb = fixture.Db;
@@ -1948,7 +1955,7 @@ public class PublicReadGateTests
                 _context =>
                 {
                     nextCalled = true;
-                    pathStore.GetAllMaxScores();
+                    pathStore.GetLiveAllMaxScores();
                     return Task.CompletedTask;
                 });
         var context = new DefaultHttpContext();
@@ -1958,7 +1965,7 @@ public class PublicReadGateTests
             .AddLogging()
             .BuildServiceProvider();
         context.Response.Body = new MemoryStream();
-        SetPublicationEndpoint(context, "/api/songs");
+        SetOperationalEndpoint(context, "/api/songs");
 
         await middleware.InvokeAsync(
             context,
@@ -1968,11 +1975,11 @@ public class PublicReadGateTests
 
         Assert.True(nextCalled);
         Assert.Equal(
-            StatusCodes.Status503ServiceUnavailable,
+            StatusCodes.Status200OK,
             context.Response.StatusCode);
-        Assert.Equal(
-            "no-store",
-            context.Response.Headers.CacheControl);
+        Assert.False(
+            context.Response.Headers.ContainsKey(
+                "Retry-After"));
     }
 
     [Fact]
@@ -2357,7 +2364,7 @@ public class PublicReadGateTests
     }
 
     [Fact]
-    public async Task PublicApiResponseCacheMiddleware_RecordsPublicationBoundBypassDuringFreeze()
+    public async Task PublicApiResponseCacheMiddleware_BypassesOperationalPathWithoutPublicationTelemetry()
     {
         var metaDb = Substitute.For<IMetaDatabase>();
         metaDb.GetPublicReadFreezeState().Returns(
@@ -2378,7 +2385,7 @@ public class PublicReadGateTests
             order: 0,
             new EndpointMetadataCollection(
                 new HttpMethodMetadata([HttpMethods.Get]),
-                PublicationBound.Instance),
+                new OperationalLive("live path")),
             displayName: "path"));
         var telemetry = new PublicApiCacheTelemetry();
 
@@ -2386,10 +2393,8 @@ public class PublicReadGateTests
 
         Assert.True(nextCalled);
         var snapshot = telemetry.Snapshot();
-        Assert.Equal(1, snapshot.Bypassed);
-        var route = Assert.Single(snapshot.Routes);
-        Assert.Equal("/api/paths/{songId}/{instrument}/{difficulty}", route.RoutePattern);
-        Assert.Equal(nameof(PublicationBound), route.Classification);
+        Assert.Equal(0, snapshot.Bypassed);
+        Assert.Empty(snapshot.Routes);
     }
 
     [Fact]
@@ -2463,6 +2468,20 @@ public class PublicReadGateTests
 
         throw new TimeoutException(
             "Condition was not satisfied before timeout.");
+    }
+
+    private static void SetOperationalEndpoint(
+        HttpContext context,
+        string routePattern)
+    {
+        context.SetEndpoint(new RouteEndpoint(
+            _ => Task.CompletedTask,
+            RoutePatternFactory.Parse(routePattern),
+            order: 0,
+            new EndpointMetadataCollection(
+                new HttpMethodMetadata([HttpMethods.Get]),
+                new OperationalLive("test")),
+            displayName: routePattern));
     }
 
     private static void SetPublicationEndpoint(

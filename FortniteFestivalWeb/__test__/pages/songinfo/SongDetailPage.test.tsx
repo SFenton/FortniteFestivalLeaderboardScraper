@@ -410,6 +410,31 @@ describe('SongDetailPage', () => {
     expect(screen.queryByText('View Paths')).toBeNull();
   });
 
+  it('shows generated paths for a live song awaiting publication while skipping leaderboards', async () => {
+    mockApi.getSongs.mockResolvedValue({
+      count: 1,
+      currentSeason: 5,
+      songs: [{
+        songId: 'song-new',
+        title: 'Brand New Song',
+        artist: 'New Artist',
+        awaitingPublication: true,
+        maxScores: { Solo_Guitar: 150000 },
+        pathArtifactGenerationId: 'generation-live',
+      }],
+    });
+
+    renderSongDetail('/songs/song-new');
+
+    await waitFor(() => {
+      expect(screen.getByText('View Paths')).toBeDefined();
+    });
+    expect(mockApi.getAllLeaderboards).not.toHaveBeenCalled();
+    expect(mockApi.getAllSongBandLeaderboards).not.toHaveBeenCalled();
+    expect(mockApi.getPlayerHistory).not.toHaveBeenCalled();
+    expect(mockApi.getSelectedMemberSongScores).not.toHaveBeenCalled();
+  });
+
   it('fetches all leaderboards for the song', async () => {
     renderSongDetail();
     await waitFor(() => {

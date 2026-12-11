@@ -356,7 +356,7 @@ public class ScraperOptionsAndModelsTests
     }
 
     [Fact]
-    public void ScraperOptionsValidator_RejectsLegacyAutomaticGeneration()
+    public void ScraperOptionsValidator_AllowsAutomaticGenerationWithKey()
     {
         var result = new ScraperOptionsValidator().Validate(
             null,
@@ -364,17 +364,15 @@ public class ScraperOptionsAndModelsTests
             {
                 EnableAutomaticPathGeneration = true,
                 UsePublicationPathArtifacts = false,
+                MidiEncryptionKey =
+                    "0123456789abcdef0123456789abcdef",
             });
 
-        Assert.True(result.Failed);
-        Assert.Contains(
-            "not supported",
-            result.FailureMessage,
-            StringComparison.Ordinal);
+        Assert.False(result.Failed);
     }
 
     [Fact]
-    public void ScraperOptionsValidator_RejectsLegacyAutomaticGenerationWithPublicationArtifacts()
+    public void ScraperOptionsValidator_RejectsAutomaticGenerationWithoutKey()
     {
         var result = new ScraperOptionsValidator().Validate(
             null,
@@ -382,11 +380,52 @@ public class ScraperOptionsAndModelsTests
             {
                 EnableAutomaticPathGeneration = true,
                 UsePublicationPathArtifacts = true,
+                MidiEncryptionKey = null,
             });
 
         Assert.True(result.Failed);
         Assert.Contains(
-            "scrape-pass staging",
+            "MidiEncryptionKey",
+            result.FailureMessage,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ScraperOptionsValidator_RejectsAutomaticAndScrapePassTogether()
+    {
+        var result = new ScraperOptionsValidator().Validate(
+            null,
+            new ScraperOptions
+            {
+                EnableAutomaticPathGeneration = true,
+                EnableScrapePassPathGeneration = true,
+                MidiEncryptionKey =
+                    "0123456789abcdef0123456789abcdef",
+            });
+
+        Assert.True(result.Failed);
+        Assert.Contains(
+            "mutually exclusive",
+            result.FailureMessage,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ScraperOptionsValidator_AutomaticGenerationRequiresPathGeneration()
+    {
+        var result = new ScraperOptionsValidator().Validate(
+            null,
+            new ScraperOptions
+            {
+                EnablePathGeneration = false,
+                EnableAutomaticPathGeneration = true,
+                MidiEncryptionKey =
+                    "0123456789abcdef0123456789abcdef",
+            });
+
+        Assert.True(result.Failed);
+        Assert.Contains(
+            "EnablePathGeneration",
             result.FailureMessage,
             StringComparison.Ordinal);
     }

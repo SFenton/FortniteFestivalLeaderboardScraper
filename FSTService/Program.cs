@@ -666,19 +666,10 @@ builder.Services.AddSingleton<FSTService.Api.NotificationService>();
 builder.Services.AddSingleton<FSTService.Scraping.UserSyncProgressTracker>();
 builder.Services.AddSingleton(sp =>
     new FSTService.Api.SongsCacheService(
-        sp.GetRequiredService<FSTService.Api.PublicReadGateService>(),
         () => sp
             .GetRequiredService<FSTService.Api.PublicationReadContextService>()
             .GetPointers()
-            .CurrentPublicationId,
-        sp.GetRequiredService<
-            FSTService.Api.PublicationApiResponseCacheService>(),
-        // Publication-bound mode: the publication pipeline owns the durable
-        // songs cache row. This process hydrates from it instead of ever
-        // rewriting it from process-local state.
-        publicationBoundReads: sp
-            .GetRequiredService<IOptions<ScraperOptions>>()
-            .Value.UsePublicationPathArtifacts));
+            .CurrentPublicationId));
 builder.Services.AddSingleton<FSTService.Api.ShopCacheService>();
 builder.Services.AddSingleton<
     FSTService.Api.PublicationRecoveryCoordinator>();
@@ -901,7 +892,26 @@ builder.Services.AddSingleton<PathGenerationCoordinator>(sp =>
         sp.GetRequiredService<IOptions<ScraperOptions>>(),
         sp.GetRequiredService<ScrapeProgressTracker>(),
         sp.GetRequiredService<ILogger<PathGenerationCoordinator>>(),
-        sp.GetRequiredService<IPathGenerationAdmissionLeaseProvider>()));
+        sp.GetRequiredService<IPathGenerationAdmissionLeaseProvider>(),
+        sp.GetRequiredService<IMetaDatabase>()
+            .IsPathArtifactGenerationReferenced,
+        () => sp.GetRequiredService<SongsCacheService>().Prime(
+            sp.GetRequiredService<FestivalService>(),
+            sp.GetRequiredService<IPathDataStore>(),
+            sp.GetRequiredService<IMetaDatabase>(),
+            sp.GetRequiredService<GlobalLeaderboardPersistence>(),
+            sp.GetRequiredService<ScrapeTimePrecomputer>(),
+            sp.GetRequiredService<
+                IOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>>()
+                .Value.SerializerOptions)));
+builder.Services.AddSingleton<IAutomaticPathGenerationRunner>(
+    sp => sp.GetRequiredService<PathGenerationCoordinator>());
+if (hostedServicePlan.RegisterAutomaticPathGeneration)
+{
+    builder.Services.AddSingleton<AutomaticPathGenerationWorker>();
+    builder.Services.AddSingleton<IAutomaticPathGenerationTrigger>(
+        sp => sp.GetRequiredService<AutomaticPathGenerationWorker>());
+}
 builder.Services.AddSingleton<PathArtifactResolver>();
 builder.Services.AddSingleton<ScrapePassPathIngestion>();
 
@@ -1026,6 +1036,11 @@ else
     }
     else
     {
+        if (hostedServicePlan.RegisterAutomaticPathGeneration)
+        {
+            builder.Services.AddPublicationStartupGatedHostedService<
+                AutomaticPathGenerationWorker>();
+        }
         if (hostedServicePlan.RegisterSongCatalogRefresh)
         {
             builder.Services.AddPublicationStartupGatedHostedService<SongCatalogRefreshWorker>();
@@ -1520,22 +1535,19 @@ if (hostedWorkerMode is HostedWorkerMode.ApiOnly
     {
         try
         {
-            // In publication-bound mode Prime hydrates from the durable
-            // current-publication row and never persists a local build.
             songsCacheService.Prime(
                 festivalService,
                 pathDataStore,
                 persistence.Meta,
                 persistence,
                 precomputer,
-                jsonOpts,
-                persistPublicationCache: true);
+                jsonOpts);
         }
         catch (Exception ex)
         {
             app.Logger.LogWarning(
                 ex,
-                "Failed to refresh the durable publication songs cache after a same-publication content mutation.");
+                "Failed to refresh the in-process live songs cache after a content mutation.");
         }
     });
 }

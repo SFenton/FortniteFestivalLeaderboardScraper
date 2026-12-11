@@ -411,7 +411,7 @@ public sealed partial class MetaDatabase
 
         VerifyPublicationCatalog(conn, tx, publicationId);
         if (promoteCachedResponses)
-            VerifyPublicationCacheStaging(conn, tx, scrapeId, publicationId);
+            VerifyPublicationCacheStaging(conn, tx, scrapeId);
         if (expectedPublishedScopeCount.HasValue)
         {
             ValidatePublishedScopeSources(
@@ -3302,8 +3302,7 @@ public sealed partial class MetaDatabase
     private static void VerifyPublicationCacheStaging(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
-        long scrapeId,
-        long publicationId)
+        long scrapeId)
     {
         using (var staging = conn.CreateCommand())
         {
@@ -3319,72 +3318,6 @@ public sealed partial class MetaDatabase
                 throw new InvalidOperationException(
                     $"Scrape run {scrapeId} cannot be published because the cache staging table is empty.");
             }
-        }
-
-        using var command = conn.CreateCommand();
-        command.Transaction = tx;
-        command.CommandText = """
-            WITH catalog AS (
-                SELECT song_count,
-                       catalog_json
-                FROM publication_song_catalog
-                WHERE publication_id = @publicationId
-                  AND is_exact
-            ),
-            staged AS (
-                SELECT convert_from(
-                            json_data,
-                            'UTF8')::jsonb AS payload
-                FROM publication_api_response_cache_staging
-                WHERE publication_id = @publicationId
-                  AND cache_key = @songsCacheKey
-            ),
-            catalog_ids AS (
-                SELECT song #>> '{track,su}' AS song_id
-                FROM catalog
-                CROSS JOIN LATERAL
-                    jsonb_array_elements(
-                        catalog.catalog_json -> 'songs') song
-            ),
-            staged_ids AS (
-                SELECT song ->> 'songId' AS song_id
-                FROM staged
-                CROSS JOIN LATERAL
-                    jsonb_array_elements(
-                        staged.payload -> 'songs') song
-            )
-            SELECT COALESCE((
-                    SELECT
-                        (staged.payload ->> 'count')::INTEGER =
-                            catalog.song_count
-                        AND jsonb_array_length(
-                                staged.payload -> 'songs') =
-                            catalog.song_count
-                        AND NOT EXISTS (
-                            SELECT song_id
-                            FROM catalog_ids
-                            EXCEPT
-                            SELECT song_id
-                            FROM staged_ids)
-                        AND NOT EXISTS (
-                            SELECT song_id
-                            FROM staged_ids
-                            EXCEPT
-                            SELECT song_id
-                            FROM catalog_ids)
-                    FROM catalog
-                    CROSS JOIN staged
-                ), FALSE)
-            """;
-        command.Parameters.AddWithValue("publicationId", publicationId);
-        command.Parameters.AddWithValue(
-            "songsCacheKey",
-            PublicationApiCacheKeys.Songs);
-        if (command.ExecuteScalar() is not bool hasMatchingSongs
-            || !hasMatchingSongs)
-        {
-            throw new InvalidOperationException(
-                $"Scrape run {scrapeId} cannot be published because its canonical songs payload does not match publication {publicationId}.");
         }
     }
 
@@ -3613,45 +3546,7 @@ public sealed partial class MetaDatabase
             if (validatePathPromotions.ExecuteScalar() is true)
             {
                 throw new InvalidOperationException(
-                    $"Publication {publicationId} contains staged path promotions, so its canonical songs cache must be rebuilt instead of inherited.");
-            }
-
-            if (currentPublicationId.HasValue)
-            {
-                using var validateCatalogIdentity =
-                    conn.CreateCommand();
-                validateCatalogIdentity.Transaction = tx;
-                validateCatalogIdentity.CommandText = """
-                    SELECT COALESCE((
-                        SELECT
-                            candidate.content_hash =
-                                published_catalog.content_hash
-                        FROM publication_song_catalog candidate
-                        JOIN publication_song_catalog published_catalog
-                          ON published_catalog.publication_id =
-                                @currentPublicationId
-                         AND published_catalog.is_exact
-                         AND published_catalog.source_kind =
-                                'provider_exact'
-                        WHERE candidate.publication_id =
-                                @publicationId
-                          AND candidate.is_exact
-                          AND candidate.source_kind =
-                                'provider_exact'
-                    ), FALSE)
-                    """;
-                validateCatalogIdentity.Parameters.AddWithValue(
-                    "publicationId",
-                    publicationId);
-                validateCatalogIdentity.Parameters.AddWithValue(
-                    "currentPublicationId",
-                    currentPublicationId.Value);
-                if (validateCatalogIdentity.ExecuteScalar()
-                    is not true)
-                {
-                    throw new InvalidOperationException(
-                        $"Publication {publicationId} has a different exact song catalog than current publication {currentPublicationId.Value}, so its canonical songs cache must be rebuilt instead of inherited.");
-                }
+                    $"Publication {publicationId} contains staged path promotions, so its response cache must be rebuilt instead of inherited.");
             }
         }
 
@@ -3999,13 +3894,6 @@ public sealed partial class MetaDatabase
             preparation.PublicationId);
         VerifyPreparedGeneration(conn, tx, preparation);
         VerifyPreparedPathArtifacts(conn, tx, preparation);
-        if (preparation.PromoteCachedResponses)
-        {
-            VerifyPreparedPublicationSongsCache(
-                conn,
-                tx,
-                preparation);
-        }
         if (preparation.ExpectedPublishedScopeCount.HasValue)
         {
             ValidatePublishedScopeSources(
@@ -4392,81 +4280,7 @@ public sealed partial class MetaDatabase
         if (command.ExecuteScalar() is not bool isReady || !isReady)
         {
             throw new InvalidOperationException(
-                $"Publication generation {preparation.PublicationId} does not have a current, hash-valid path artifact manifest and promotion-compatible canonical songs cache.");
-        }
-    }
-
-    private static void VerifyPreparedPublicationSongsCache(
-        NpgsqlConnection conn,
-        NpgsqlTransaction tx,
-        PublicationPreparationResult preparation)
-    {
-        using var command = conn.CreateCommand();
-        command.Transaction = tx;
-        command.CommandText = """
-            WITH catalog AS (
-                SELECT song_count,
-                       catalog_json
-                FROM publication_song_catalog
-                WHERE publication_id = @publicationId
-                  AND is_exact
-            ),
-            cached AS (
-                SELECT convert_from(
-                            json_data,
-                            'UTF8')::jsonb AS payload
-                FROM publication_api_response_cache
-                WHERE publication_id = @publicationId
-                  AND cache_key = @songsCacheKey
-            ),
-            catalog_ids AS (
-                SELECT song #>> '{track,su}' AS song_id
-                FROM catalog
-                CROSS JOIN LATERAL
-                    jsonb_array_elements(
-                        catalog.catalog_json -> 'songs') song
-            ),
-            cached_ids AS (
-                SELECT song ->> 'songId' AS song_id
-                FROM cached
-                CROSS JOIN LATERAL
-                    jsonb_array_elements(
-                        cached.payload -> 'songs') song
-            )
-            SELECT COALESCE((
-                SELECT
-                    (cached.payload ->> 'count')::INTEGER =
-                        catalog.song_count
-                    AND jsonb_array_length(
-                            cached.payload -> 'songs') =
-                        catalog.song_count
-                    AND NOT EXISTS (
-                        SELECT song_id
-                        FROM catalog_ids
-                        EXCEPT
-                        SELECT song_id
-                        FROM cached_ids)
-                    AND NOT EXISTS (
-                        SELECT song_id
-                        FROM cached_ids
-                        EXCEPT
-                        SELECT song_id
-                        FROM catalog_ids)
-                FROM catalog
-                CROSS JOIN cached
-            ), FALSE)
-            """;
-        command.Parameters.AddWithValue(
-            "publicationId",
-            preparation.PublicationId);
-        command.Parameters.AddWithValue(
-            "songsCacheKey",
-            PublicationApiCacheKeys.Songs);
-        if (command.ExecuteScalar() is not bool matches
-            || !matches)
-        {
-            throw new InvalidOperationException(
-                $"Publication generation {preparation.PublicationId} canonical songs cache does not match its exact publication catalog.");
+                $"Publication generation {preparation.PublicationId} does not have a current, hash-valid path artifact manifest with promotion-compatible cache inheritance.");
         }
     }
 
