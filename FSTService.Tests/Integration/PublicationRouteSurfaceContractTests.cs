@@ -105,6 +105,47 @@ public sealed class PublicationRouteSurfaceContractTests
     }
 
     [Fact]
+    public void ContractValidationRejectsInvalidFamiliesAndSurfaces()
+    {
+        var invalid = PublicationRouteSurfaceContractCatalog.Routes
+            .Skip(4)
+            .Append(new PublicationRouteSurfaceContract(
+                HttpMethods.Get,
+                "/api/unknown-family",
+                "does-not-exist",
+                [FSTService.Persistence.PublicationSurfaceNames.SongCatalog]))
+            .Append(new PublicationRouteSurfaceContract(
+                HttpMethods.Get,
+                "/api/empty-surfaces",
+                "shop",
+                []))
+            .Append(new PublicationRouteSurfaceContract(
+                HttpMethods.Get,
+                "/api/duplicate-surface",
+                "shop",
+                [
+                    FSTService.Persistence.PublicationSurfaceNames.SongCatalog,
+                    FSTService.Persistence.PublicationSurfaceNames.SongCatalog,
+                ]))
+            .Append(new PublicationRouteSurfaceContract(
+                HttpMethods.Get,
+                "/api/unknown-surface",
+                "shop",
+                ["not_a_real_surface"]));
+
+        var failures =
+            PublicationRouteSurfaceContractCatalog.GetValidationFailures(
+                ApiPublicationRouteCatalog.Routes,
+                invalid);
+
+        Assert.Contains(failures, static f => f.Contains("unknown family", StringComparison.Ordinal));
+        Assert.Contains(failures, static f => f.Contains("has no required surfaces", StringComparison.Ordinal));
+        Assert.Contains(failures, static f => f.Contains("repeats surface", StringComparison.Ordinal));
+        Assert.Contains(failures, static f => f.Contains("unknown surface", StringComparison.Ordinal));
+        Assert.Contains(failures, static f => f.Contains("does not match family", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void ContractValidationRejectsStaleDefinition()
     {
         var contracts = PublicationRouteSurfaceContractCatalog.Routes

@@ -264,6 +264,125 @@ public sealed class SongsCacheServiceTests
         Assert.Equal(forward, reverse);
     }
 
+    [Fact]
+    public void GetOrBuildIncoming_caches_by_publication_and_catalog_identity_and_projects_metadata()
+    {
+        var cache = new SongsCacheService();
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        };
+        var incomingSong = new Song
+        {
+            track = new Track
+            {
+                su = "song-new",
+                tt = "Brand New",
+                an = "Artist",
+                ab = "Album",
+                ry = 2026,
+                mt = 140,
+                sig = "Guitar",
+                dn = 210,
+                au = $"{ApiEndpoints.AlbumArtPrefix}art-1.jpg",
+                ge = ["Rock"],
+                @in = new In
+                {
+                    gr = 5,
+                    ba = 4,
+                    vl = 3,
+                    ds = 6,
+                    pg = 5,
+                    pb = 4,
+                    pd = 6,
+                    bd = 2,
+                },
+            },
+        };
+        var minimalSong = new Song
+        {
+            track = new Track
+            {
+                su = "song-min",
+                tt = "Minimal",
+                an = "Artist",
+                dn = 0,
+                au = "https://other.cdn/art.jpg",
+                @in = null!,
+            },
+        };
+        var additions = new CatalogAdditionsAwaitingPublication(
+            PublishedPublicationId: 42,
+            LiveCatalogVersion: 7,
+            LiveContentHash: "hash-a",
+            Songs: [incomingSong, minimalSong]);
+
+        var first = cache.GetOrBuildIncoming(additions, options);
+        var second = cache.GetOrBuildIncoming(additions, options);
+        Assert.Equal(first.ETag, second.ETag);
+        Assert.Same(first.Json, second.Json);
+
+        using (var doc = JsonDocument.Parse(first.Json))
+        {
+            Assert.Equal(2, doc.RootElement.GetProperty("count").GetInt32());
+            Assert.Equal(42, doc.RootElement.GetProperty("publishedPublicationId").GetInt64());
+            var songs = doc.RootElement.GetProperty("songs").EnumerateArray().ToArray();
+            var full = songs.Single(s => s.GetProperty("songId").GetString() == "song-new");
+            Assert.Equal("art-1.jpg", full.GetProperty("albumArt").GetString());
+            Assert.True(full.GetProperty("awaitingPublication").GetBoolean());
+            Assert.Equal(2, full.GetProperty("difficulty").GetProperty("proVocals").GetInt32());
+
+            var minimal = songs.Single(s => s.GetProperty("songId").GetString() == "song-min");
+            Assert.Equal("https://other.cdn/art.jpg", minimal.GetProperty("albumArt").GetString());
+            Assert.False(minimal.TryGetProperty("durationSeconds", out _));
+            Assert.False(minimal.TryGetProperty("difficulty", out _));
+        }
+
+        // Changing hash or leaving catalog version null rebuilds instead of hitting cache.
+        var changed = additions with { LiveContentHash = "hash-b" };
+        var third = cache.GetOrBuildIncoming(changed, options);
+        Assert.NotSame(first.Json, third.Json);
+
+        var unversioned = additions with { LiveCatalogVersion = null };
+        var fourth = cache.GetOrBuildIncoming(unversioned, options);
+        var fifth = cache.GetOrBuildIncoming(unversioned, options);
+        Assert.NotSame(fourth.Json, fifth.Json);
+    }
+
+    [Fact]
+    public void GetStale_and_content_mutation_refresh_track_publication_and_depth()
+    {
+        long? publicationId = 10;
+        var cache = new SongsCacheService(
+            publicationIdProvider: () => publicationId,
+            cacheTtl: TimeSpan.Zero);
+        var refreshed = 0;
+        cache.SetDurableRefresh(() => refreshed++);
+
+        cache.Set(Encoding.UTF8.GetBytes("{\"count\":1}"));
+        Assert.Null(cache.Get());
+        Assert.NotNull(cache.GetStale());
+
+        publicationId = 11;
+        Assert.Null(cache.GetStale());
+
+        using (cache.BeginContentMutation())
+        {
+            using (cache.BeginContentMutation())
+            {
+                var token = cache.CaptureBuildToken();
+                var write = cache.TrySetIfBuildTokenUnchanged(
+                    Encoding.UTF8.GetBytes("{\"count\":2}"),
+                    token,
+                    out _);
+                Assert.Equal(SongsCacheWriteResult.Blocked, write);
+                Assert.Equal(0, refreshed);
+            }
+            Assert.Equal(0, refreshed);
+        }
+        Assert.Equal(1, refreshed);
+    }
+
     private static Song CreateSong(string songId) =>
         new()
         {

@@ -817,6 +817,58 @@ public sealed class PublicationPathArtifactTests : IDisposable
     }
 
     [Fact]
+    public async Task Publication_cache_prunes_oldest_generations_and_tolerates_corrupt_double_bass_manifest()
+    {
+        await SeedCatalogAsync("song-a");
+        SetGeneratedPaths("song-a");
+
+        var tempDir = Path.Combine(
+            Path.GetTempPath(),
+            $"fst-path-store-cov-{Guid.NewGuid():N}");
+        try
+        {
+            var manifestDir = Path.Combine(
+                tempDir,
+                "paths",
+                "song-a",
+                "generations",
+                "gen-song-a");
+            Directory.CreateDirectory(manifestDir);
+            await File.WriteAllTextAsync(
+                Path.Combine(manifestDir, PathArtifactResolver.ManifestFileName),
+                "{invalid-json");
+
+            var store = new PathDataStore(
+                DataSource,
+                options: Options.Create(new ScraperOptions
+                {
+                    DataDirectory = tempDir,
+                    UsePublicationPathArtifacts = true,
+                }));
+
+            for (var i = 0; i < 4; i++)
+            {
+                var scrapeId = Db.StartScrapeRun();
+                var pubId = Db.GetPublicationGenerationForScrape(scrapeId)!
+                    .PublicationId;
+                using (store.BeginPublicationRead(pubId))
+                {
+                    var scores = store.GetAllMaxScores();
+                    Assert.True(scores.ContainsKey("song-a"));
+                    Assert.Null(scores["song-a"].DoubleBassSupported);
+                }
+                Db.CompleteScrapeRun(scrapeId, 1, 1, 1, 1);
+                Db.PublishScrapeRun(scrapeId, promoteCachedResponses: false);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task Candidate_precompute_stages_population_tiers_without_song_payload()
     {
         await SeedCatalogAsync("song-a");

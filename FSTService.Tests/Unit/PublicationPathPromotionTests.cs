@@ -123,6 +123,31 @@ public sealed class PublicationPathPromotionTests : IDisposable
         Assert.Equal(
             PublicationPathArtifactSchema.ScrapePassStagingSource,
             promotion.PromotionSource);
+        Assert.True(Db.HasPendingStagedPathPromotions(publicationId));
+
+        var pathDataStore = new PathDataStore(DataSource);
+        var resolved = pathDataStore
+            .GetPublicationPathGenerationStateByGenerationId(
+                "song-a",
+                "gen-song-a");
+        Assert.NotNull(resolved);
+        Assert.Equal("gen-song-a", resolved!.ArtifactGenerationId);
+        Assert.Equal(1_234, resolved.MaxScores.MaxLeadScore);
+        Assert.Null(
+            pathDataStore.GetPublicationPathGenerationStateByGenerationId(
+                "song-a",
+                "missing-generation"));
+    }
+
+    [Fact]
+    public async Task HasPendingStagedPathPromotions_returns_false_without_staged_rows()
+    {
+        await SeedCatalogAsync("song-a");
+        var scrapeId = Db.StartScrapeRun();
+        var publicationId =
+            Db.GetPublicationGenerationForScrape(scrapeId)!.PublicationId;
+
+        Assert.False(Db.HasPendingStagedPathPromotions(publicationId));
     }
 
     [Fact]
