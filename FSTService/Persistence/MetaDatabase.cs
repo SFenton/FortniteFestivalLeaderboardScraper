@@ -12274,10 +12274,21 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 SELECT EXISTS (
                     SELECT 1
                     FROM band_current_projection_scope
+                    CROSS JOIN (
+                        SELECT COALESCE(
+                            publication.band_projection_generation,
+                            state.current_generation) AS committed_generation
+                        FROM scrape_publication_state publication
+                        CROSS JOIN band_current_projection_state state
+                        WHERE publication.id = TRUE
+                          AND state.id = TRUE
+                    ) committed
                     WHERE band_type = @bandType
                       AND ranking_scope = @scope
                       AND scope_combo_id = @comboId
-                      AND published_generation IS NOT NULL
+                      AND COALESCE(
+                          published_generation,
+                          committed.committed_generation) IS NOT NULL
                 );";
             scopeCmd.Parameters.AddWithValue("bandType", bandType);
             scopeCmd.Parameters.AddWithValue("scope", rankingScope);
@@ -12306,7 +12317,17 @@ public sealed partial class MetaDatabase : IMetaDatabase
              AND scope.band_type = cble.band_type
              AND scope.ranking_scope = cble.ranking_scope
              AND scope.scope_combo_id = cble.scope_combo_id
-             AND scope.published_generation = cble.projection_generation
+             AND COALESCE(
+                 scope.published_generation,
+                 (
+                     SELECT COALESCE(
+                         publication.band_projection_generation,
+                         projection_state.current_generation)
+                     FROM scrape_publication_state publication
+                     CROSS JOIN band_current_projection_state projection_state
+                     WHERE publication.id = TRUE
+                       AND projection_state.id = TRUE
+                 )) = cble.projection_generation
             WHERE cble.band_type = @bandType
               AND cble.ranking_scope = @scope
               AND cble.scope_combo_id = @comboId

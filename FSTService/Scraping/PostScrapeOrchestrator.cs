@@ -2038,6 +2038,7 @@ public sealed class PostScrapeOrchestrator
                 options.BandCurrentProjectionBatchScopesBySourcePair,
             PublishParallelism =
                 options.BandCurrentProjectionPublishParallelism,
+            PublishOnSuccess = false,
         };
 
     private async Task<BandMaintenanceTimingMetrics> RefreshBandCurrentProjectionScopesInChunksAsync(

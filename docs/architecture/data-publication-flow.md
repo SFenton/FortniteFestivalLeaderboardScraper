@@ -234,11 +234,19 @@ read-serving health does not admit the next scrape or imply source readiness.
      report evidence preserves retired identity after older publication-owned
      source maps leave the serving window.
    - Prepare the next publication generation outside the final commit.
+   - Band projection candidate rows use a distinct
+     `band_current_projection_state.candidate_generation`. Candidate generation
+     writes retain each scope's committed `published_generation` rows and never
+     advance the live band projection pointer.
    - Population tiers and every other publication-bound cache remain bound to
      the exact candidate catalog/scope.
 8. **Commit publication**
    - Record commit intent, drain bounded readers, and atomically advance the
      publication pointer and generation-owned state.
+   - In that same transaction, promote ready band scope
+     `published_generation` values, advance the committed band generation, and
+     only then prune superseded projection rows. Public readers retain one
+     committed scope generation throughout candidate construction.
    - Immediately before pointer movement, recompute the candidate's
      authoritative scope-source validation: generation/scrape identity,
      positive expected count, exact row set, canonical SHA-256 key hash, and

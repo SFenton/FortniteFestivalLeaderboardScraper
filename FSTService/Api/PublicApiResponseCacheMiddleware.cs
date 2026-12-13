@@ -35,6 +35,15 @@ public sealed class PublicApiResponseCacheMiddleware
             return;
         }
 
+        if (PublicReadGateMiddleware.IsApiRequest(context.Request))
+        {
+            context.Response.Headers["X-FST-Read-Class"] =
+                context.GetEndpoint()?.Metadata
+                    .GetMetadata<PublicationBound>() is not null
+                    ? "publication"
+                    : "operational";
+        }
+
         var publicationBound =
             PublicApiResponseCachePolicy
                 .IsAuthoritativePublicationBound(context);

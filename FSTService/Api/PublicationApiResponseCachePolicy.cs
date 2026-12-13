@@ -178,6 +178,13 @@ internal static class PublicApiResponseCachePolicy
                     ? "public, max-age=300, stale-while-revalidate=600"
                     : "public, max-age=300";
         }
+        else if (IsRivalsRequest(segments))
+        {
+            freezeCritical = true;
+            allowWriteThrough = true;
+            responseCacheControl =
+                "public, max-age=300, stale-while-revalidate=600";
+        }
 
         plan = new PublicApiCacheRequestPlan(
             normalizedRequestCacheKey ?? cacheKey,
@@ -240,7 +247,6 @@ internal static class PublicApiResponseCachePolicy
                 path.StartsWith(
                     prefix,
                     StringComparison.OrdinalIgnoreCase))
-            || HasSelectedOverlayQuery(request)
             || path.EndsWith(
                 "/notifications",
                 StringComparison.OrdinalIgnoreCase)
@@ -518,6 +524,25 @@ internal static class PublicApiResponseCachePolicy
                 "song-rows",
                 StringComparison.OrdinalIgnoreCase));
 
+    private static bool IsRivalsRequest(string[] segments) =>
+        segments.Length >= 4
+        && string.Equals(
+            segments[0],
+            "api",
+            StringComparison.OrdinalIgnoreCase)
+        && string.Equals(
+            segments[1],
+            "player",
+            StringComparison.OrdinalIgnoreCase)
+        && (string.Equals(
+                segments[3],
+                "rivals",
+                StringComparison.OrdinalIgnoreCase)
+            || string.Equals(
+                segments[3],
+                "leaderboard-rivals",
+                StringComparison.OrdinalIgnoreCase));
+
     private static bool IsPublishedBandSongRequest(
         HttpRequest request,
         string[] segments)
@@ -725,15 +750,6 @@ internal static class PublicApiResponseCachePolicy
         return true;
     }
 
-    private static bool HasSelectedOverlayQuery(
-        HttpRequest request) =>
-        request.Query.ContainsKey("accountId")
-        || request.Query.ContainsKey("teamKey")
-        || request.Query.ContainsKey(
-            "selectedTeamKey")
-        || request.Query.ContainsKey(
-            "selectedBandType");
-
     private static bool IsProfileInvariantRequest(
         PathString path)
     {
@@ -755,10 +771,27 @@ internal static class PublicApiResponseCachePolicy
 
         if (string.Equals(
                 segments[1],
+                "player",
+                StringComparison.OrdinalIgnoreCase)
+            || string.Equals(
+                segments[1],
+                "bands",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(
+                segments[1],
                 "rankings",
                 StringComparison.OrdinalIgnoreCase))
         {
-            return segments.Length == 3
+            return segments.Length >= 5
+                && string.Equals(
+                    segments[2],
+                    "bands",
+                    StringComparison.OrdinalIgnoreCase)
+                || segments.Length == 3
                 && (GlobalLeaderboardPersistence
                         .IsValidInstrument(segments[2])
                     || string.Equals(
@@ -779,14 +812,9 @@ internal static class PublicApiResponseCachePolicy
         }
 
         return string.Equals(
-                   segments[1],
-                   "leaderboard",
-                   StringComparison.OrdinalIgnoreCase)
-               || segments.Length == 3
-               && string.Equals(
-                   segments[1],
-                   "player",
-                   StringComparison.OrdinalIgnoreCase);
+            segments[1],
+            "leaderboard",
+            StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool TryGetCanonicalBandType(

@@ -3423,7 +3423,7 @@ public sealed partial class MetaDatabase
         using var command = conn.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            SELECT current_generation
+            SELECT COALESCE(candidate_generation, current_generation)
             FROM band_current_projection_state
             WHERE id = TRUE
             """;
@@ -3923,6 +3923,10 @@ public sealed partial class MetaDatabase
             tx,
             preparation.PublicationId,
             preparation.CurrentPublicationId);
+        PromoteBandProjectionGeneration(
+            conn,
+            tx,
+            preparation.BandProjectionGeneration);
         MarkPreviousBandBindingRetained(
             conn,
             tx,
@@ -4123,6 +4127,55 @@ public sealed partial class MetaDatabase
             preparation.ImprovementNotificationProjectionScopesJson;
         publish.ExecuteNonQuery();
         return false;
+    }
+
+    private static void PromoteBandProjectionGeneration(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        long? generation)
+    {
+        if (!generation.HasValue)
+            return;
+
+        using var promote = conn.CreateCommand();
+        promote.Transaction = tx;
+        promote.CommandText = """
+            WITH published_scopes AS (
+                UPDATE band_current_projection_scope scope
+                SET published_generation = projection_generation,
+                    published_row_count = row_count,
+                    updated_at = @now
+                WHERE status = 'ready'
+                  AND projection_generation IS DISTINCT FROM published_generation
+                  AND projection_generation <= @generation
+                RETURNING song_id,
+                          band_type,
+                          ranking_scope,
+                          scope_combo_id,
+                          published_generation
+            )
+            DELETE FROM current_band_leaderboard_entries projection
+            USING published_scopes published
+            WHERE projection.song_id = published.song_id
+              AND projection.band_type = published.band_type
+              AND projection.ranking_scope = published.ranking_scope
+              AND projection.scope_combo_id = published.scope_combo_id
+              AND projection.projection_generation
+                  <> published.published_generation;
+
+            UPDATE band_current_projection_state
+            SET current_generation = @generation,
+                candidate_generation = NULL,
+                row_count = COALESCE((
+                    SELECT SUM(published_row_count)
+                    FROM band_current_projection_scope
+                ), 0),
+                updated_at = @now
+            WHERE id = TRUE;
+            """;
+        promote.Parameters.AddWithValue("generation", generation.Value);
+        promote.Parameters.AddWithValue("now", DateTime.UtcNow);
+        promote.ExecuteNonQuery();
     }
 
     private static PublicationStateSnapshot ReadPublicationStateForCommit(

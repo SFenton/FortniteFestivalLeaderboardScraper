@@ -3809,6 +3809,9 @@ public static class DatabaseInitializer
             updated_at            TIMESTAMPTZ NOT NULL
         );
 
+        ALTER TABLE band_current_projection_state
+            ADD COLUMN IF NOT EXISTS candidate_generation BIGINT;
+
         CREATE TABLE IF NOT EXISTS band_current_projection_scope (
             song_id               TEXT        NOT NULL,
             band_type             TEXT        NOT NULL,

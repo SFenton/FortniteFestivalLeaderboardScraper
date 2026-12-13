@@ -253,7 +253,10 @@ public sealed class BandCurrentProjectionBuilder
             : BandCurrentProjectionPublishResult.NotPublished(generation, scopes.Count, 0, scopes.Count, failedScopes, 0);
 
         if (!options.PublishOnSuccess)
+        {
+            await MarkCandidateGenerationAsync(generation, ct);
             await RefreshGlobalStateFromScopesAsync(fullRebuiltAt: fullRebuiltAt, ct);
+        }
 
         var orphanedRows = canPruneOrphans && options.PublishOnSuccess
             ? await DeleteOrphanedProjectionRowsAsync(options, scopes, affectedBandTypes, ct)
@@ -462,6 +465,8 @@ public sealed class BandCurrentProjectionBuilder
                 : await TryPublishGenerationAsync(generation, scopesToRefresh, fullRebuiltAt: null, ct);
 
         await RefreshGlobalStateFromScopesAsync(fullRebuiltAt: null, ct);
+        if (!options.PublishOnSuccess)
+            await MarkCandidateGenerationAsync(generation, ct);
 
         var affectedBandTypes = GetAffectedBandTypes(options, scopesToRefresh, includeAllWhenUnfiltered: false);
         var candidateRowsDeleted = !options.PublishOnSuccess
@@ -1240,7 +1245,10 @@ public sealed class BandCurrentProjectionBuilder
                 if (options.PublishOnSuccess)
                     await TryPublishGenerationAsync(generation, [scope], fullRebuiltAt: null, ct);
                 else
+                {
+                    await MarkCandidateGenerationAsync(generation, ct);
                     await RefreshGlobalStateFromScopesAsync(fullRebuiltAt: null, ct);
+                }
             }
 
             sw.Stop();
@@ -2523,6 +2531,26 @@ public sealed class BandCurrentProjectionBuilder
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    private async Task MarkCandidateGenerationAsync(
+        long generation,
+        CancellationToken ct)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            INSERT INTO {StateTable} (id, candidate_generation, updated_at)
+            VALUES (TRUE, @generation, @now)
+            ON CONFLICT (id) DO UPDATE SET
+                candidate_generation = GREATEST(
+                    COALESCE({StateTable}.candidate_generation, 0),
+                    EXCLUDED.candidate_generation),
+                updated_at = EXCLUDED.updated_at
+            """;
+        cmd.Parameters.AddWithValue("generation", generation);
+        cmd.Parameters.AddWithValue("now", DateTime.UtcNow);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     private async Task MarkScopeFailedAsync(BandCurrentProjectionScopeKey scope, long generation, string errorMessage, CancellationToken ct)
     {
         try
@@ -3169,6 +3197,7 @@ public sealed class BandCurrentProjectionBuilder
         CREATE TABLE IF NOT EXISTS band_current_projection_state (
             id                    BOOLEAN     PRIMARY KEY DEFAULT TRUE CHECK (id),
             current_generation    BIGINT      NOT NULL DEFAULT 0,
+            candidate_generation  BIGINT,
             row_count             BIGINT      NOT NULL DEFAULT 0,
             scope_count           BIGINT      NOT NULL DEFAULT 0,
             failed_scope_count    BIGINT      NOT NULL DEFAULT 0,
@@ -3176,6 +3205,9 @@ public sealed class BandCurrentProjectionBuilder
             last_scope_rebuilt_at TIMESTAMPTZ,
             updated_at            TIMESTAMPTZ NOT NULL
         );
+
+        ALTER TABLE band_current_projection_state
+            ADD COLUMN IF NOT EXISTS candidate_generation BIGINT;
 
         CREATE TABLE IF NOT EXISTS band_current_projection_scope (
             song_id               TEXT        NOT NULL,

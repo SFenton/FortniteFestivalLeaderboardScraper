@@ -56,7 +56,7 @@ public static partial class ApiEndpoints
             var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(httpContext, cache);
             if (frozenMiss is not null) return frozenMiss;
 
-            var live = leaderboardRivalsCalculator.ComputeInstrument(accountId, instrument, effectiveRankBy);
+            var live = leaderboardRivalsCalculator.ComputeInstrumentFromPublished(accountId, instrument, effectiveRankBy);
             var rivals = live.Rivals;
             var names = metaDb.GetDisplayNames(rivals.Select(r => r.RivalAccountId));
             var userRank = live.GetUserRank(effectiveRankBy);
@@ -128,7 +128,7 @@ public static partial class ApiEndpoints
                 if (frozenMiss is not null) return frozenMiss;
             }
 
-            var live = leaderboardRivalsCalculator.ComputeInstrument(accountId, instrument, effectiveRankBy);
+            var live = leaderboardRivalsCalculator.ComputeInstrumentFromPublished(accountId, instrument, effectiveRankBy);
             var samples = live.Samples.Where(s => s.RivalAccountId.Equals(rivalId, StringComparison.OrdinalIgnoreCase)).ToList();
             var rivalName = metaDb.GetDisplayName(rivalId);
 
@@ -146,7 +146,7 @@ public static partial class ApiEndpoints
                 .ToDictionary(s => s.track.su, StringComparer.OrdinalIgnoreCase);
 
             // Compute song gaps (reuse existing method)
-            var songGaps = rivalsCalculator.ComputeSongGaps(accountId, rivalId, new[] { instrument });
+            var songGaps = rivalsCalculator.ComputeSongGapsFromPublished(accountId, rivalId, new[] { instrument });
 
             var payload = new
             {
