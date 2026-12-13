@@ -254,8 +254,11 @@ public sealed class BandCurrentProjectionBuilder
 
         if (!options.PublishOnSuccess)
         {
-            await MarkCandidateGenerationAsync(generation, ct);
-            await RefreshGlobalStateFromScopesAsync(fullRebuiltAt: fullRebuiltAt, ct);
+            await RefreshGlobalStateFromScopesAsync(
+                fullRebuiltAt: fullRebuiltAt,
+                ct);
+            if (failedScopes == 0 && results.Count > 0)
+                await MarkCandidateGenerationAsync(generation, ct);
         }
 
         var orphanedRows = canPruneOrphans && options.PublishOnSuccess
@@ -465,7 +468,7 @@ public sealed class BandCurrentProjectionBuilder
                 : await TryPublishGenerationAsync(generation, scopesToRefresh, fullRebuiltAt: null, ct);
 
         await RefreshGlobalStateFromScopesAsync(fullRebuiltAt: null, ct);
-        if (!options.PublishOnSuccess)
+        if (!options.PublishOnSuccess && failedScopes == 0 && orderedResults.Length > 0)
             await MarkCandidateGenerationAsync(generation, ct);
 
         var affectedBandTypes = GetAffectedBandTypes(options, scopesToRefresh, includeAllWhenUnfiltered: false);
@@ -820,8 +823,22 @@ public sealed class BandCurrentProjectionBuilder
                     UNION
                     SELECT song_id, band_type FROM unnest(@impactedSongIds::TEXT[], @impactedBandTypes::TEXT[]) AS i(song_id, band_type)
                     UNION
-                    SELECT song_id, band_type FROM {ScopeTable}
-                    WHERE status <> 'ready' OR projection_generation IS DISTINCT FROM published_generation;
+                    SELECT scope.song_id, scope.band_type
+                    FROM {ScopeTable} scope
+                    LEFT JOIN {StateTable} state ON state.id = TRUE
+                    WHERE scope.status <> 'ready'
+                       OR (
+                            scope.status = 'ready'
+                            AND scope.projection_generation IS DISTINCT FROM scope.published_generation
+                            AND (
+                                state.candidate_generation IS NULL
+                                OR scope.projection_generation > state.candidate_generation
+                            )
+                            AND NOT (
+                                scope.row_count = 0
+                                AND scope.published_generation IS NULL
+                            )
+                       );
                     ANALYZE _band_sweep_pairs;
                     """;
                 pairs.Parameters.AddWithValue("changedSince", changedSince!.Value);
@@ -1183,6 +1200,7 @@ public sealed class BandCurrentProjectionBuilder
              AND existing.band_type = source_scope.band_type
              AND existing.ranking_scope = source_scope.ranking_scope
              AND existing.scope_combo_id = source_scope.scope_combo_id
+            LEFT JOIN {StateTable} state ON state.id = TRUE
             WHERE (source_scope.projected_rows = 0
                    AND existing.song_id IS NOT NULL
                    AND (existing.status <> 'ready' OR existing.row_count <> 0))
@@ -1192,6 +1210,10 @@ public sealed class BandCurrentProjectionBuilder
                -- current forever while readers keep serving the older generation.
                OR (existing.status = 'ready'
                    AND existing.projection_generation IS DISTINCT FROM existing.published_generation
+                   AND (
+                        state.candidate_generation IS NULL
+                        OR existing.projection_generation > state.candidate_generation
+                   )
                    AND NOT (existing.row_count = 0 AND existing.published_generation IS NULL))
                OR (source_scope.projected_rows > 0 AND (
                     existing.song_id IS NULL
@@ -1376,6 +1398,9 @@ public sealed class BandCurrentProjectionBuilder
             cmd.Parameters.AddWithValue("expectedMembers", expectedMembers);
             cmd.Parameters.AddWithValue("generation", generation);
             cmd.Parameters.AddWithValue("now", now);
+            cmd.Parameters.AddWithValue(
+                "publishOnSuccess",
+                options.PublishOnSuccess);
 
             long insertedRows = 0;
             var sourceScopeExists = false;
@@ -1490,6 +1515,9 @@ public sealed class BandCurrentProjectionBuilder
                 scope.BandType));
         cmd.Parameters.AddWithValue("generation", generation);
         cmd.Parameters.AddWithValue("now", DateTime.UtcNow);
+        cmd.Parameters.AddWithValue(
+            "publishOnSuccess",
+            options.PublishOnSuccess);
 
         long insertedRows = 0;
         var sourceScopeExists = false;
@@ -1862,9 +1890,12 @@ public sealed class BandCurrentProjectionBuilder
         // current_generation, which the legacy single transaction advanced
         // atomically with every scope flip. The caller's final state refresh
         // recomputes it from the published scopes.
+        var previousCurrentGeneration =
+            await ReadCurrentGenerationAsync(ct);
         try
         {
             await AdvanceGlobalGenerationAsync(generation, ct);
+            BeforePerSongPublishParallelLoopTestHook?.Invoke();
             await Parallel.ForEachAsync(
                 songGroups,
                 new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = ct },
@@ -1881,10 +1912,16 @@ public sealed class BandCurrentProjectionBuilder
         {
             // Reconcile on any failure, including cancellation: the advanced
             // generation must not keep the gate closed when no song (or only
-            // some songs) published. Unpublished ready scopes stay selectable.
+            // some songs) published. Unpublished ready scopes stay selectable,
+            // and current_generation must never regress below its pre-publish
+            // value (e.g., an earlier empty-delta committed generation).
             try
             {
-                await RefreshGlobalStateFromScopesAsync(fullRebuiltAt: null, CancellationToken.None);
+                await RefreshGlobalStateFromScopesAsync(
+                    fullRebuiltAt: null,
+                    CancellationToken.None,
+                    preserveCurrentGeneration: false,
+                    minimumCurrentGeneration: previousCurrentGeneration);
             }
             catch (Exception reconcileFailure)
             {
@@ -2479,13 +2516,45 @@ public sealed class BandCurrentProjectionBuilder
         return totalDeleted;
     }
 
-    private async Task RefreshGlobalStateFromScopesAsync(DateTime? fullRebuiltAt, CancellationToken ct)
+    internal Action? BeforePerSongPublishParallelLoopTestHook { get; set; }
+
+    private async Task<long> ReadCurrentGenerationAsync(
+        CancellationToken ct)
     {
         await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await RefreshGlobalStateFromScopesAsync(conn, null, fullRebuiltAt, ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT COALESCE(current_generation, 0)
+            FROM {StateTable}
+            WHERE id = TRUE
+            """;
+        var value = await cmd.ExecuteScalarAsync(ct);
+        return value is null or DBNull ? 0L : Convert.ToInt64(value);
     }
 
-    private static async Task RefreshGlobalStateFromScopesAsync(NpgsqlConnection conn, NpgsqlTransaction? tx, DateTime? fullRebuiltAt, CancellationToken ct)
+    private async Task RefreshGlobalStateFromScopesAsync(
+        DateTime? fullRebuiltAt,
+        CancellationToken ct,
+        bool preserveCurrentGeneration = true,
+        long? minimumCurrentGeneration = null)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(ct);
+        await RefreshGlobalStateFromScopesAsync(
+            conn,
+            null,
+            fullRebuiltAt,
+            ct,
+            preserveCurrentGeneration,
+            minimumCurrentGeneration);
+    }
+
+    private static async Task RefreshGlobalStateFromScopesAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        DateTime? fullRebuiltAt,
+        CancellationToken ct,
+        bool preserveCurrentGeneration = true,
+        long? minimumCurrentGeneration = null)
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -2496,13 +2565,21 @@ public sealed class BandCurrentProjectionBuilder
             SELECT TRUE,
                    COALESCE((SELECT MAX(published_generation) FROM {ScopeTable} WHERE published_generation IS NOT NULL), 0),
                    COALESCE((SELECT SUM(published_row_count)::BIGINT FROM {ScopeTable} WHERE published_generation IS NOT NULL), 0),
-                   (SELECT COUNT(*)::BIGINT FROM {ScopeTable}),
+                   (SELECT COUNT(*)::BIGINT FROM {ScopeTable} WHERE published_generation IS NOT NULL),
                    (SELECT COUNT(*)::BIGINT FROM {ScopeTable} WHERE status = 'failed'),
                    COALESCE(@fullRebuiltAt, (SELECT full_rebuilt_at FROM {StateTable} WHERE id = TRUE)),
                    (SELECT MAX(last_rebuilt_at) FROM {ScopeTable} WHERE published_generation IS NOT NULL),
                    @now
             ON CONFLICT (id) DO UPDATE SET
-                current_generation = EXCLUDED.current_generation,
+                current_generation = CASE
+                    WHEN @preserveCurrentGeneration
+                    THEN GREATEST(
+                        COALESCE({StateTable}.current_generation, 0),
+                        EXCLUDED.current_generation)
+                    ELSE GREATEST(
+                        COALESCE(@minimumCurrentGeneration, 0),
+                        EXCLUDED.current_generation)
+                    END,
                 row_count = EXCLUDED.row_count,
                 scope_count = EXCLUDED.scope_count,
                 failed_scope_count = EXCLUDED.failed_scope_count,
@@ -2511,6 +2588,14 @@ public sealed class BandCurrentProjectionBuilder
                 updated_at = EXCLUDED.updated_at
             """;
         cmd.Parameters.AddWithValue("fullRebuiltAt", fullRebuiltAt.HasValue ? fullRebuiltAt.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue(
+            "preserveCurrentGeneration",
+            preserveCurrentGeneration);
+        cmd.Parameters.AddWithValue(
+            "minimumCurrentGeneration",
+            minimumCurrentGeneration.HasValue
+                ? minimumCurrentGeneration.Value
+                : DBNull.Value);
         cmd.Parameters.AddWithValue("now", DateTime.UtcNow);
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -2562,6 +2647,15 @@ public sealed class BandCurrentProjectionBuilder
                 (song_id, band_type, ranking_scope, scope_combo_id, projection_generation, row_count, status, error_message, updated_at)
                 VALUES (@songId, @bandType, @rankingScope, @scopeComboId, @generation, 0, 'failed', @errorMessage, @now)
                 ON CONFLICT (song_id, band_type, ranking_scope, scope_combo_id) DO UPDATE SET
+                    prune_pending =
+                        band_current_projection_scope.prune_pending
+                        OR (
+                            band_current_projection_scope.projection_generation
+                                IS DISTINCT FROM
+                                band_current_projection_scope.published_generation
+                            AND band_current_projection_scope.projection_generation
+                                IS DISTINCT FROM EXCLUDED.projection_generation
+                        ),
                     projection_generation = EXCLUDED.projection_generation,
                     status = EXCLUDED.status,
                     error_message = EXCLUDED.error_message,
@@ -2885,6 +2979,22 @@ public sealed class BandCurrentProjectionBuilder
                    @now,
                    @now
             ON CONFLICT (song_id, band_type, ranking_scope, scope_combo_id) DO UPDATE SET
+                prune_pending =
+                    band_current_projection_scope.prune_pending
+                    OR (
+                        band_current_projection_scope.projection_generation
+                            IS DISTINCT FROM
+                            band_current_projection_scope.published_generation
+                        AND band_current_projection_scope.projection_generation
+                            IS DISTINCT FROM EXCLUDED.projection_generation
+                    )
+                    OR (
+                        @publishOnSuccess
+                        AND band_current_projection_scope.published_generation
+                            IS NOT NULL
+                        AND band_current_projection_scope.published_generation
+                            IS DISTINCT FROM EXCLUDED.projection_generation
+                    ),
                 projection_generation = EXCLUDED.projection_generation,
                 row_count = EXCLUDED.row_count,
                 status = EXCLUDED.status,
@@ -3218,6 +3328,7 @@ public sealed class BandCurrentProjectionBuilder
             published_generation  BIGINT,
             row_count             BIGINT      NOT NULL DEFAULT 0,
             published_row_count   BIGINT      NOT NULL DEFAULT 0,
+            prune_pending         BOOLEAN     NOT NULL DEFAULT FALSE,
             status                TEXT        NOT NULL DEFAULT 'ready',
             error_message         TEXT,
             last_rebuilt_at       TIMESTAMPTZ,
@@ -3225,17 +3336,40 @@ public sealed class BandCurrentProjectionBuilder
             PRIMARY KEY (song_id, band_type, ranking_scope, scope_combo_id)
         );
 
-        ALTER TABLE band_current_projection_scope
-            ADD COLUMN IF NOT EXISTS published_generation BIGINT;
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'band_current_projection_scope'
+                  AND column_name = 'published_generation'
+            ) THEN
+                ALTER TABLE band_current_projection_scope
+                    ADD COLUMN published_generation BIGINT;
+                ALTER TABLE band_current_projection_scope
+                    ADD COLUMN IF NOT EXISTS published_row_count BIGINT NOT NULL DEFAULT 0;
+                UPDATE band_current_projection_scope
+                SET published_generation = projection_generation,
+                    published_row_count = row_count
+                WHERE status = 'ready';
+            END IF;
+        END $$;
 
         ALTER TABLE band_current_projection_scope
             ADD COLUMN IF NOT EXISTS published_row_count BIGINT NOT NULL DEFAULT 0;
 
-        UPDATE band_current_projection_scope scope
-        SET published_generation = scope.projection_generation,
-            published_row_count = scope.row_count
-        WHERE scope.published_generation IS NULL
-                    AND scope.status = 'ready';
+        ALTER TABLE band_current_projection_scope
+            ADD COLUMN IF NOT EXISTS prune_pending BOOLEAN NOT NULL DEFAULT FALSE;
+
+        CREATE INDEX IF NOT EXISTS ix_bcps_promote_pending
+            ON band_current_projection_scope (projection_generation)
+            WHERE status = 'ready'
+              AND projection_generation IS DISTINCT FROM published_generation;
+
+        CREATE INDEX IF NOT EXISTS ix_bcps_prune_pending
+            ON band_current_projection_scope (band_type, song_id, ranking_scope, scope_combo_id)
+            WHERE prune_pending = TRUE;
 
         CREATE INDEX IF NOT EXISTS ix_bcps_status_updated
             ON band_current_projection_scope (status, updated_at DESC);

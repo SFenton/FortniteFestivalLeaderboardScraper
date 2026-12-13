@@ -3821,6 +3821,7 @@ public static class DatabaseInitializer
             published_generation  BIGINT,
             row_count             BIGINT      NOT NULL DEFAULT 0,
             published_row_count   BIGINT      NOT NULL DEFAULT 0,
+            prune_pending         BOOLEAN     NOT NULL DEFAULT FALSE,
             status                TEXT        NOT NULL DEFAULT 'ready',
             error_message         TEXT,
             last_rebuilt_at       TIMESTAMPTZ,
@@ -3828,17 +3829,41 @@ public static class DatabaseInitializer
             PRIMARY KEY (song_id, band_type, ranking_scope, scope_combo_id)
         );
 
-        ALTER TABLE band_current_projection_scope
-            ADD COLUMN IF NOT EXISTS published_generation BIGINT;
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'band_current_projection_scope'
+                  AND column_name = 'published_generation'
+            ) THEN
+                ALTER TABLE band_current_projection_scope
+                    ADD COLUMN published_generation BIGINT;
+                ALTER TABLE band_current_projection_scope
+                    ADD COLUMN IF NOT EXISTS published_row_count BIGINT NOT NULL DEFAULT 0;
+                -- One-time migration from the pre-dual-generation schema.
+                UPDATE band_current_projection_scope
+                SET published_generation = projection_generation,
+                    published_row_count = row_count
+                WHERE status = 'ready';
+            END IF;
+        END $$;
 
         ALTER TABLE band_current_projection_scope
             ADD COLUMN IF NOT EXISTS published_row_count BIGINT NOT NULL DEFAULT 0;
 
-        UPDATE band_current_projection_scope scope
-        SET published_generation = scope.projection_generation,
-            published_row_count = scope.row_count
-        WHERE scope.published_generation IS NULL
-                    AND scope.status = 'ready';
+        ALTER TABLE band_current_projection_scope
+            ADD COLUMN IF NOT EXISTS prune_pending BOOLEAN NOT NULL DEFAULT FALSE;
+
+        CREATE INDEX IF NOT EXISTS ix_bcps_promote_pending
+            ON band_current_projection_scope (projection_generation)
+            WHERE status = 'ready'
+              AND projection_generation IS DISTINCT FROM published_generation;
+
+        CREATE INDEX IF NOT EXISTS ix_bcps_prune_pending
+            ON band_current_projection_scope (band_type, song_id, ranking_scope, scope_combo_id)
+            WHERE prune_pending = TRUE;
 
         CREATE INDEX IF NOT EXISTS ix_bcps_status_updated
             ON band_current_projection_scope (status, updated_at DESC);

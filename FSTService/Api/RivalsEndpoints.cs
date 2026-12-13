@@ -18,7 +18,6 @@ public static partial class ApiEndpoints
             string accountId,
             IMetaDatabase metaDb,
             ScrapeTimePrecomputer precomputer,
-            RivalsCalculator rivalsCalculator,
             [FromKeyedServices("RivalsCache")] ResponseCacheService rivalsCache) =>
         {
             httpContext.Response.Headers.CacheControl = "public, max-age=300, stale-while-revalidate=600";
@@ -41,28 +40,13 @@ public static partial class ApiEndpoints
                 if (frozenMiss is not null) return frozenMiss;
             }
 
-            var published = rivalsCalculator
-                .ComputeRivalsFromPublished(accountId);
-            var combos = published.Rivals
-                .GroupBy(
-                    static rival => rival.InstrumentCombo,
-                    StringComparer.OrdinalIgnoreCase)
-                .Select(group => new
-                {
-                    InstrumentCombo = group.Key,
-                    AboveCount = group.Count(
-                        static rival =>
-                            rival.Direction == "above"),
-                    BelowCount = group.Count(
-                        static rival =>
-                            rival.Direction == "below"),
-                })
-                .ToList();
+            var status = metaDb.GetRivalsStatus(accountId);
+            var combos = metaDb.GetRivalCombos(accountId);
 
             var payload = new
             {
                 accountId,
-                computedAt = (string?)null,
+                computedAt = status?.CompletedAt,
                 combos = combos.Select(c => new
                 {
                     combo = c.InstrumentCombo,
@@ -91,7 +75,6 @@ public static partial class ApiEndpoints
             string? combo,
             int? limit,
             IMetaDatabase metaDb,
-            RivalsCalculator rivalsCalculator,
             [FromKeyedServices("RivalsCache")] ResponseCacheService rivalsCache) =>
         {
             httpContext.Response.Headers.CacheControl = "public, max-age=300, stale-while-revalidate=600";
@@ -111,8 +94,7 @@ public static partial class ApiEndpoints
                 if (frozenMiss is not null) return frozenMiss;
             }
 
-            var published = rivalsCalculator
-                .ComputeRivalsFromPublished(accountId);
+            var status = metaDb.GetRivalsStatus(accountId);
 
             // Determine which combos to query
             var combosToQuery = new List<string>();
@@ -123,12 +105,8 @@ public static partial class ApiEndpoints
             else
             {
                 // No combo specified — use all available combos
-                combosToQuery.AddRange(
-                    published.Rivals
-                        .Select(static rival =>
-                            rival.InstrumentCombo)
-                        .Distinct(
-                            StringComparer.OrdinalIgnoreCase));
+                var allCombos = metaDb.GetRivalCombos(accountId);
+                combosToQuery.AddRange(allCombos.Select(c => c.InstrumentCombo));
             }
 
             // Gather top N rivals per direction across all requested combos
@@ -138,18 +116,12 @@ public static partial class ApiEndpoints
 
             foreach (var c in combosToQuery)
             {
-                foreach (var r in published.Rivals.Where(
-                             rival =>
-                                 rival.InstrumentCombo == c
-                                 && rival.Direction == "above"))
+                foreach (var r in metaDb.GetUserRivals(accountId, c, "above"))
                 {
                     if (seen.Add(r.RivalAccountId + ":above"))
                         aboveRivals.Add(r);
                 }
-                foreach (var r in published.Rivals.Where(
-                             rival =>
-                                 rival.InstrumentCombo == c
-                                 && rival.Direction == "below"))
+                foreach (var r in metaDb.GetUserRivals(accountId, c, "below"))
                 {
                     if (seen.Add(r.RivalAccountId + ":below"))
                         belowRivals.Add(r);
@@ -185,13 +157,9 @@ public static partial class ApiEndpoints
             // Build entries with song samples
             var entries = allRivals.Select(r =>
             {
-                var songs = published.Samples
-                    .Where(sample =>
-                        sample.RivalAccountId ==
-                            r.RivalAccountId
-                        && instrumentSet.Contains(
-                            sample.Instrument))
-                    .ToList();
+                var songs = new List<RivalSongSampleRow>();
+                foreach (var inst in instrumentSet)
+                    songs.AddRange(metaDb.GetRivalSongSamples(accountId, r.RivalAccountId, inst));
 
                 return new
                 {
@@ -218,7 +186,7 @@ public static partial class ApiEndpoints
             {
                 accountId,
                 combo = effectiveCombo,
-                computedAt = (string?)null,
+                computedAt = status?.CompletedAt,
                 rivals = entries,
             };
             var jsonOpts = httpContext.RequestServices
@@ -241,7 +209,6 @@ public static partial class ApiEndpoints
             string accountId,
             IMetaDatabase metaDb,
             ScrapeTimePrecomputer precomputer,
-            RivalsCalculator rivalsCalculator,
             [FromKeyedServices("RivalsCache")] ResponseCacheService rivalsCache) =>
         {
             httpContext.Response.Headers.CacheControl = "public, max-age=300, stale-while-revalidate=600";
@@ -264,31 +231,18 @@ public static partial class ApiEndpoints
                 if (frozenMiss is not null) return frozenMiss;
             }
 
-            var published = rivalsCalculator
-                .ComputeRivalsFromPublished(accountId);
-            var comboIds = published.Rivals
-                .Select(static rival => rival.InstrumentCombo)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            if (comboIds.Length == 0)
+            var combos = metaDb.GetRivalCombos(accountId);
+            if (combos.Count == 0)
                 return Results.NotFound(new { error = "No rivals found." });
 
             var allRivalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var comboData = new Dictionary<string, (List<UserRivalRow> Above, List<UserRivalRow> Below)>();
 
-            foreach (var comboId in comboIds)
+            foreach (var c in combos)
             {
-                var above = published.Rivals
-                    .Where(rival =>
-                        rival.InstrumentCombo == comboId
-                        && rival.Direction == "above")
-                    .ToList();
-                var below = published.Rivals
-                    .Where(rival =>
-                        rival.InstrumentCombo == comboId
-                        && rival.Direction == "below")
-                    .ToList();
-                comboData[comboId] = (above, below);
+                var above = metaDb.GetUserRivals(accountId, c.InstrumentCombo, "above");
+                var below = metaDb.GetUserRivals(accountId, c.InstrumentCombo, "below");
+                comboData[c.InstrumentCombo] = (above, below);
                 foreach (var r in above) allRivalIds.Add(r.RivalAccountId);
                 foreach (var r in below) allRivalIds.Add(r.RivalAccountId);
             }
@@ -416,7 +370,6 @@ public static partial class ApiEndpoints
             string combo,
             IMetaDatabase metaDb,
             ScrapeTimePrecomputer precomputer,
-            RivalsCalculator rivalsCalculator,
             [FromKeyedServices("RivalsCache")] ResponseCacheService rivalsCache) =>
         {
             httpContext.Response.Headers.CacheControl = "public, max-age=300, stale-while-revalidate=600";
@@ -444,18 +397,8 @@ public static partial class ApiEndpoints
                 if (frozenMiss is not null) return frozenMiss;
             }
 
-            var published = rivalsCalculator
-                .ComputeRivalsFromPublished(accountId);
-            var above = published.Rivals
-                .Where(rival =>
-                    rival.InstrumentCombo == combo
-                    && rival.Direction == "above")
-                .ToList();
-            var below = published.Rivals
-                .Where(rival =>
-                    rival.InstrumentCombo == combo
-                    && rival.Direction == "below")
-                .ToList();
+            var above = metaDb.GetUserRivals(accountId, combo, "above");
+            var below = metaDb.GetUserRivals(accountId, combo, "below");
 
             if (above.Count == 0 && below.Count == 0)
                 return Results.NotFound(new { error = "No rivals found for this combo." });
@@ -540,23 +483,53 @@ public static partial class ApiEndpoints
                 if (frozenMiss is not null) return frozenMiss;
             }
 
-            var allSamples = rivalsCalculator
-                .ComputeRivalsFromPublished(accountId)
-                .Samples
-                .Where(sample =>
-                    sample.RivalAccountId == rivalId
-                    && instruments.Contains(
-                        sample.Instrument,
-                        StringComparer.OrdinalIgnoreCase))
-                .ToList();
+            var allSamples = new List<RivalSongSampleRow>();
             var usedLiveComputation = false;
-            if (allSamples.Count == 0 && liveFallbackAllowed)
+            var usePublishedReadScope = rivalsCache.IsFrozen;
+            if (resolvedCombo.Value.IsProDrumsFamilyScope)
             {
-                var direct = resolvedCombo.Value.IsProDrumsFamilyScope
-                    ? rivalsCalculator.ComputeDirectProDrumsFamilySongSamplesFromPublished(accountId, rivalId)
-                    : rivalsCalculator.ComputeDirectSongSamplesFromPublished(accountId, rivalId, instruments);
-                allSamples.AddRange(direct);
-                usedLiveComputation = direct.Count > 0;
+                if (!usePublishedReadScope)
+                {
+                    foreach (var inst in instruments)
+                        allSamples.AddRange(metaDb.GetRivalSongSamples(accountId, rivalId, inst));
+                }
+
+                if (allSamples.Count == 0 && liveFallbackAllowed)
+                {
+                    var direct = usePublishedReadScope
+                        ? rivalsCalculator.ComputeDirectProDrumsFamilySongSamplesFromPublished(accountId, rivalId)
+                        : rivalsCalculator.ComputeDirectProDrumsFamilySongSamples(accountId, rivalId);
+                    allSamples.AddRange(direct);
+                    usedLiveComputation = direct.Count > 0;
+                }
+            }
+            else
+            {
+                var missingSampleInstruments = new List<string>();
+                if (usePublishedReadScope)
+                {
+                    missingSampleInstruments.AddRange(instruments);
+                }
+                else
+                {
+                    foreach (var inst in instruments)
+                    {
+                        var storedSamples = metaDb.GetRivalSongSamples(accountId, rivalId, inst);
+                        if (storedSamples.Count == 0)
+                            missingSampleInstruments.Add(inst);
+                        else
+                            allSamples.AddRange(storedSamples);
+                    }
+                }
+
+                if (missingSampleInstruments.Count > 0 && liveFallbackAllowed)
+                {
+                    var direct = usePublishedReadScope
+                        ? rivalsCalculator.ComputeDirectSongSamplesFromPublished(accountId, rivalId, missingSampleInstruments)
+                        : rivalsCalculator.ComputeDirectSongSamples(accountId, rivalId, missingSampleInstruments);
+                    allSamples.AddRange(direct);
+                    usedLiveComputation = direct.Count > 0;
+                }
             }
 
             if (allSamples.Count == 0)
@@ -570,8 +543,12 @@ public static partial class ApiEndpoints
             if (liveGapsRequested)
             {
                 var gaps = resolvedCombo.Value.IsProDrumsFamilyScope
-                    ? rivalsCalculator.ComputeProDrumsFamilySongGapsFromPublished(accountId, rivalId)
-                    : rivalsCalculator.ComputeSongGapsFromPublished(accountId, rivalId, instruments);
+                    ? (usePublishedReadScope
+                        ? rivalsCalculator.ComputeProDrumsFamilySongGapsFromPublished(accountId, rivalId)
+                        : rivalsCalculator.ComputeProDrumsFamilySongGaps(accountId, rivalId))
+                    : (usePublishedReadScope
+                        ? rivalsCalculator.ComputeSongGapsFromPublished(accountId, rivalId, instruments)
+                        : rivalsCalculator.ComputeSongGaps(accountId, rivalId, instruments));
 
                 songsToCompete = gaps.SongsToCompete.Select(g =>
                 {
@@ -637,7 +614,6 @@ public static partial class ApiEndpoints
             string? sort,
             IMetaDatabase metaDb,
             FestivalService festivalService,
-            RivalsCalculator rivalsCalculator,
             [FromKeyedServices("RivalsCache")] ResponseCacheService rivalsCache) =>
         {
             httpContext.Response.Headers.CacheControl = "public, max-age=120, stale-while-revalidate=300";
@@ -656,13 +632,7 @@ public static partial class ApiEndpoints
                 if (frozenMiss is not null) return frozenMiss;
             }
 
-            var samples = rivalsCalculator
-                .ComputeRivalsFromPublished(accountId)
-                .Samples
-                .Where(sample =>
-                    sample.RivalAccountId == rivalId
-                    && sample.Instrument == instrument)
-                .ToList();
+            var samples = metaDb.GetRivalSongSamples(accountId, rivalId, instrument);
             if (samples.Count == 0)
                 return Results.NotFound(new { error = "No song data for this rival on this instrument." });
 

@@ -925,6 +925,9 @@ public static partial class ApiEndpoints
                 effectiveLimit,
                 BandSongPerformanceReadMode.Published);
             if (!extremes.IsAvailable)
+            {
+                httpContext.Response.Headers.CacheControl =
+                    "no-store";
                 return Results.Ok(new
                 {
                     bandType,
@@ -934,6 +937,7 @@ public static partial class ApiEndpoints
                     best = Array.Empty<object>(),
                     worst = Array.Empty<object>(),
                 });
+            }
 
             return Results.Ok(new
             {
@@ -975,6 +979,9 @@ public static partial class ApiEndpoints
                 teamKey,
                 comboValidation.ComboId);
             if (!published.IsAvailable)
+            {
+                httpContext.Response.Headers.CacheControl =
+                    "no-store";
                 return Results.Ok(new
                 {
                     bandType,
@@ -983,6 +990,7 @@ public static partial class ApiEndpoints
                     count = 0,
                     entries = Array.Empty<object>(),
                 });
+            }
 
             return Results.Ok(new
             {

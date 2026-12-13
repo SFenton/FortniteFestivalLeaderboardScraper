@@ -736,6 +736,7 @@ builder.Services.AddSingleton<LeaderboardRivalsCalculator>();
 builder.Services.AddKeyedSingleton<FSTService.Api.ResponseCacheService>("LeaderboardRivalsCache",
     (sp, _) => new FSTService.Api.ResponseCacheService(TimeSpan.FromMinutes(5),
         sp.GetRequiredService<FSTService.Api.PublicReadGateService>(),
+        requireCachedReadsWhenFrozen: true,
         publicationIdProvider: () => sp
             .GetRequiredService<FSTService.Api.PublicationReadContextService>()
             .GetPointers()

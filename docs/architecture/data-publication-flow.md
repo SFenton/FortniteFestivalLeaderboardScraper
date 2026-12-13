@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: worker
-last_verified: 2026-12-10
-last_verified_commit: 3fa637f5
+last_verified: 2026-12-13
+last_verified_commit: 6aa17a3f
 sources:
   - FSTService/ScraperWorker.cs
   - FSTService/SnapshotGenerationRetentionSafePointQueue.cs
@@ -25,6 +25,8 @@ sources:
   - FSTService/Persistence/RegistrationMutationGuard.cs
   - FSTService/Persistence/MetaDatabase.cs
   - FSTService/Persistence/MetaDatabase.Publication.cs
+  - FSTService/Persistence/MetaDatabase.BandProjectionPruning.cs
+  - FSTService/Persistence/BandCurrentProjectionBuilder.cs
   - FSTService/Persistence/PublicationGeneration.cs
   - FSTService/Persistence/DatabaseInitializer.cs
   - FSTService/Persistence/ScrapeAcquisitionCheckpointSchema.cs
@@ -114,6 +116,10 @@ read-serving health does not admit the next scrape or imply source readiness.
      mutation hosted services and performs none of the recovery below.
    - Wait for startup initialization and load the song catalog.
    - Resume a publication that was durably prepared but deferred.
+   - After deferred-publication recovery, boundedly drain
+     `band_current_projection_scope.prune_pending` work outside publication
+     advisory locks. This recovers interrupted post-commit pruning without
+     moving it back into the publication cutover.
    - Complete required improvement-notification recovery before another scrape.
    - A marker already completed for the exact published scrape remains terminal
      while a later candidate is frozen only in explicit run-once resume mode
@@ -237,16 +243,26 @@ read-serving health does not admit the next scrape or imply source readiness.
    - Band projection candidate rows use a distinct
      `band_current_projection_state.candidate_generation`. Candidate generation
      writes retain each scope's committed `published_generation` rows and never
-     advance the live band projection pointer.
+     advance the live band projection pointer. Schema initialization performs
+     the legacy ready-scope backfill only when it adds the
+     `published_generation` column; later restarts never promote an
+     unpublished ready candidate.
    - Population tiers and every other publication-bound cache remain bound to
      the exact candidate catalog/scope.
 8. **Commit publication**
    - Record commit intent, drain bounded readers, and atomically advance the
      publication pointer and generation-owned state.
    - In that same transaction, promote ready band scope
-     `published_generation` values, advance the committed band generation, and
-     only then prune superseded projection rows. Public readers retain one
-     committed scope generation throughout candidate construction.
+     `published_generation` values and update row/scope/rebuild aggregates from
+     promoted deltas. The committed generation is monotonic, including commits
+     that promoted no rows, and the effective value is persisted in
+     `scrape_publication_state.band_projection_generation`. If the band
+     projection candidate generation advances between preparation and commit,
+     commit throws a retryable re-prepare busy error so the worker releases
+     commit intent, re-prepares against the newer generation, and retries.
+     Superseded rows are not deleted inside this 5-second final cutover. Public
+     readers retain one committed scope generation throughout candidate
+     construction.
    - Immediately before pointer movement, recompute the candidate's
      authoritative scope-source validation: generation/scrape identity,
      positive expected count, exact row set, canonical SHA-256 key hash, and
@@ -264,6 +280,21 @@ read-serving health does not admit the next scrape or imply source readiness.
    - A deferred/restarted commit revalidates prepared publication cache
      bindings against the exact catalog before pointer movement.
 9. **Release and notify**
+   - After the publication cleanup transaction commits and outside all
+     publication advisory locks, one worker per band type drains marked
+     superseded projection rows. A batch uses one partition-pruned DELETE
+     bounded by scope count and estimated rows, followed by a guarded
+     `FOR UPDATE SKIP LOCKED` flag clear. Timeouts halve the limits; the
+     invocation has a ten-minute wall budget, and repeatedly concurrent scopes
+     remain marked for startup or later-publication recovery.
+   - Failed publication cleanup clears `candidate_generation`, resets
+     unpublished candidate scopes back to their committed
+     `published_generation` (or `0` when never published) with
+     `last_rebuilt_at = NULL`, and marks them `prune_pending`. After commit
+     intent is restored and public reads are unfrozen (or after failure
+     isolation completes), the out-of-lock pruner reclaims all rows whose
+     generation is neither the scope's `published_generation` nor its active
+     `projection_generation`.
    - Unfreeze public reads and invalidate in-process caches.
    - Retire the generation that just left current/previous/working only after
      its servable cache/catalog/path/band surfaces are gone and its exact

@@ -398,12 +398,17 @@ public sealed class PublicApiResponseCacheMiddleware
 
         if (gate.IsFrozen)
         {
-            await BlockFrozenMissIfRequiredAsync(
-                context,
-                gate,
-                telemetry,
-                publicationBound: true,
-                plan);
+            if (await BlockFrozenMissIfRequiredAsync(
+                    context,
+                    gate,
+                    telemetry,
+                    publicationBound: true,
+                    plan))
+            {
+                return;
+            }
+
+            await _next(context);
             return;
         }
 
@@ -463,7 +468,8 @@ public sealed class PublicApiResponseCacheMiddleware
                 "application/json",
                 StringComparison.OrdinalIgnoreCase)
             || json.Length == 0
-            || json.Length > plan.MaxPayloadBytes)
+            || json.Length > plan.MaxPayloadBytes
+            || ResponseForbidsCaching(context.Response))
         {
             telemetry.RecordOperation(
                 context,
@@ -560,6 +566,33 @@ public sealed class PublicApiResponseCacheMiddleware
         await FlushResponseAsync();
     }
 
+    private static bool ResponseForbidsCaching(
+        HttpResponse response)
+    {
+        foreach (var directive in response.Headers.CacheControl
+                     .ToString()
+                     .Split(
+                         ',',
+                         StringSplitOptions.RemoveEmptyEntries
+                         | StringSplitOptions.TrimEntries))
+        {
+            if (directive.Equals(
+                    "no-store",
+                    StringComparison.OrdinalIgnoreCase)
+                || directive.Equals(
+                    "private",
+                    StringComparison.OrdinalIgnoreCase)
+                || directive.StartsWith(
+                    "private=",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static async Task<bool>
         BlockFrozenMissIfRequiredAsync(
             HttpContext context,
@@ -574,6 +607,7 @@ public sealed class PublicApiResponseCacheMiddleware
         if (!publicationBound
             || !gate.RequiresCachedReads
             || state.PublicationCommitPending
+            || plan.EndpointHandlesFrozenMiss
             || !(plan.FreezeCritical
                  || PublicReadGateMiddleware
                      .RequiresPublishedData(context.Request)

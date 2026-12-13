@@ -37,9 +37,10 @@ public sealed class PublicReadResilienceIntegrationTests
                 PublishOnSuccess = false,
             });
 
+        var freezeScrapeId = metaDb.StartScrapeRun();
         metaDb.SetPublicReadFreeze(
             true,
-            scrapeId: 9001,
+            scrapeId: freezeScrapeId,
             reason: "scrape");
         try
         {
@@ -50,8 +51,6 @@ public sealed class PublicReadResilienceIntegrationTests
                 "/api/player/cold-player/rivals/all",
                 "/api/player/cold-player/rivals/Solo_Guitar",
                 "/api/player/cold-player/rivals/Solo_Guitar/cold-rival?includeGaps=true",
-                "/api/player/cold-player/leaderboard-rivals/Solo_Guitar",
-                "/api/player/cold-player/leaderboard-rivals/Solo_Guitar/cold-rival",
                 "/api/rankings/bands/Band_Duets/cold-team/songs",
                 "/api/rankings/bands/Band_Duets/cold-team/song-rows",
                 "/api/rankings/bands/Band_Duets/cold-team/history",
@@ -65,6 +64,19 @@ public sealed class PublicReadResilienceIntegrationTests
                 using var response =
                     await client.GetAsync(route);
                 Assert.NotEqual(
+                    HttpStatusCode.ServiceUnavailable,
+                    response.StatusCode);
+            }
+
+            foreach (var route in new[]
+            {
+                "/api/player/cold-player/leaderboard-rivals/Solo_Guitar",
+                "/api/player/cold-player/leaderboard-rivals/Solo_Guitar/cold-rival",
+            })
+            {
+                using var response =
+                    await client.GetAsync(route);
+                Assert.Equal(
                     HttpStatusCode.ServiceUnavailable,
                     response.StatusCode);
             }
@@ -152,6 +164,16 @@ public sealed class PublicReadResilienceIntegrationTests
             "publication",
             bandSongsResponse.Headers.GetValues(
                 "X-FST-Read-Class").Single());
+        Assert.Contains(
+            "no-store",
+            bandSongsResponse.Headers.CacheControl?.ToString());
+
+        using var bandRowsResponse = await client.GetAsync(
+            "/api/rankings/bands/Band_Duets/cold-team/song-rows");
+        Assert.Equal(HttpStatusCode.OK, bandRowsResponse.StatusCode);
+        Assert.Contains(
+            "no-store",
+            bandRowsResponse.Headers.CacheControl?.ToString());
     }
 
     [Fact]
@@ -164,9 +186,10 @@ public sealed class PublicReadResilienceIntegrationTests
         metaDb.RegisterUser(
             $"resilience-device-{Guid.NewGuid():N}",
             accountId);
+        var freezeScrapeId = metaDb.StartScrapeRun();
         metaDb.SetPublicReadFreeze(
             true,
-            scrapeId: 9002,
+            scrapeId: freezeScrapeId,
             reason: "post-process");
         try
         {

@@ -25,7 +25,8 @@ public sealed record PublicApiCacheRequestPlan(
     bool AllowWriteThrough,
     TimeSpan MaxBuildDuration,
     int MaxPayloadBytes,
-    string? ResponseCacheControl = null);
+    string? ResponseCacheControl = null,
+    bool EndpointHandlesFrozenMiss = false);
 
 public static class PublicationApiCacheKeys
 {
@@ -114,6 +115,7 @@ internal static class PublicApiResponseCachePolicy
             };
         var freezeCritical = false;
         var allowWriteThrough = false;
+        var endpointHandlesFrozenMiss = false;
         string? responseCacheControl = null;
         string? normalizedRequestCacheKey = null;
         var path = request.Path.Value!;
@@ -180,8 +182,12 @@ internal static class PublicApiResponseCachePolicy
         }
         else if (IsRivalsRequest(segments))
         {
+            // Rivals endpoints read non-URL precomputed keys (rivals-all:*,
+            // rivals-list:*, lb-rivals:*) and enforce fail-closed 503 via
+            // CacheHelper.ServeUnavailableIfFrozen when cached reads are required.
             freezeCritical = true;
             allowWriteThrough = true;
+            endpointHandlesFrozenMiss = true;
             responseCacheControl =
                 "public, max-age=300, stale-while-revalidate=600";
         }
@@ -200,7 +206,8 @@ internal static class PublicApiResponseCachePolicy
             allowWriteThrough,
             TimeSpan.FromSeconds(1),
             2 * 1024 * 1024,
-            responseCacheControl);
+            responseCacheControl,
+            endpointHandlesFrozenMiss);
         return true;
     }
 
