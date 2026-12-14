@@ -244,6 +244,96 @@ public sealed class PublicReadResilienceIntegrationTests
         await projectionBuilder.RebuildAllAsync(
             new SoloCurrentProjectionRebuildOptions { ClearExisting = true });
 
+        // Publish those four solo scopes so BeginPublishedSoloReadScope() resolves them
+        // strictly from the committed publication while public reads are frozen.
+        var publishedScrapeId = metaDb.StartScrapeRun();
+        metaDb.CompleteScrapeRun(
+            publishedScrapeId,
+            songsScraped: 4,
+            totalEntries: 6,
+            totalRequests: 4,
+            totalBytes: 1024);
+
+        var publishedSongs = new (string SongId, long RowCount)[]
+        {
+            ("res_lb_shared_close", 2),
+            ("res_lb_shared_lead", 2),
+            ("res_lb_rival_only", 1),
+            ("res_lb_user_only", 1),
+        };
+        var ds = _factory.Services.GetRequiredService<NpgsqlDataSource>();
+        int? previousPublishedScrapeId = null;
+        await using (var conn = await ds.OpenConnectionAsync())
+        {
+            await using (var prevCmd = conn.CreateCommand())
+            {
+                prevCmd.CommandText =
+                    "SELECT published_scrape_id FROM scrape_publication_state WHERE id = TRUE";
+                var prevValue = await prevCmd.ExecuteScalarAsync();
+                if (prevValue is int prevInt)
+                    previousPublishedScrapeId = prevInt;
+            }
+
+            await using (var pubCmd = conn.CreateCommand())
+            {
+                pubCmd.CommandText = """
+                    INSERT INTO scrape_publication_state (id, published_scrape_id, published_at, updated_at)
+                    VALUES (TRUE, @scrapeId, now(), now())
+                    ON CONFLICT (id) DO UPDATE SET
+                        published_scrape_id = EXCLUDED.published_scrape_id,
+                        published_at = EXCLUDED.published_at,
+                        updated_at = EXCLUDED.updated_at
+                    """;
+                pubCmd.Parameters.AddWithValue("scrapeId", (int)publishedScrapeId);
+                await pubCmd.ExecuteNonQueryAsync();
+            }
+
+            await using (var scopeCmd = conn.CreateCommand())
+            {
+                scopeCmd.CommandText = """
+                    UPDATE solo_current_projection_scope
+                    SET source_snapshot_id = @publishedScrapeId
+                    WHERE instrument = 'Solo_Guitar'
+                      AND song_id = ANY(@songIds)
+                    """;
+                scopeCmd.Parameters.AddWithValue("publishedScrapeId", (long)publishedScrapeId);
+                scopeCmd.Parameters.AddWithValue(
+                    "songIds",
+                    publishedSongs.Select(s => s.SongId).ToArray());
+                await scopeCmd.ExecuteNonQueryAsync();
+            }
+
+            foreach (var (songId, rowCount) in publishedSongs)
+            {
+                await using var srcCmd = conn.CreateCommand();
+                srcCmd.CommandText = """
+                    INSERT INTO leaderboard_published_scope_source (
+                        published_scrape_id, song_id, instrument, scope_kind, source_kind,
+                        source_snapshot_id, source_scrape_id, row_count, content_fingerprint,
+                        coverage_fingerprint, reported_total_entries, reported_total_pages,
+                        is_complete, created_at, validated_at)
+                    VALUES (
+                        @publishedScrapeId, @songId, 'Solo_Guitar', 'alltime', 'snapshot',
+                        @publishedScrapeId, @publishedScrapeId, @rowCount, md5(@songId),
+                        md5(@songId || ':coverage'), @rowCount, 1,
+                        TRUE, now(), now())
+                    ON CONFLICT (published_scrape_id, instrument, song_id, scope_kind) DO UPDATE SET
+                        source_kind = EXCLUDED.source_kind,
+                        source_snapshot_id = EXCLUDED.source_snapshot_id,
+                        source_scrape_id = EXCLUDED.source_scrape_id,
+                        row_count = EXCLUDED.row_count,
+                        reported_total_entries = EXCLUDED.reported_total_entries,
+                        reported_total_pages = EXCLUDED.reported_total_pages,
+                        is_complete = EXCLUDED.is_complete,
+                        validated_at = EXCLUDED.validated_at
+                    """;
+                srcCmd.Parameters.AddWithValue("publishedScrapeId", (long)publishedScrapeId);
+                srcCmd.Parameters.AddWithValue("songId", songId);
+                srcCmd.Parameters.AddWithValue("rowCount", rowCount);
+                await srcCmd.ExecuteNonQueryAsync();
+            }
+        }
+
         var publishedPayload = JsonSerializer.SerializeToUtf8Bytes(new
         {
             accountId = userId,
@@ -337,6 +427,26 @@ public sealed class PublicReadResilienceIntegrationTests
         finally
         {
             metaDb.SetPublicReadFreeze(false);
+            await using (var conn = await ds.OpenConnectionAsync())
+            {
+                await using var restoreCmd = conn.CreateCommand();
+                restoreCmd.CommandText = """
+                    UPDATE scrape_publication_state
+                    SET published_scrape_id = @previousScrapeId,
+                        updated_at = now()
+                    WHERE id = TRUE;
+                    DELETE FROM leaderboard_published_scope_source
+                    WHERE published_scrape_id = @publishedScrapeId;
+                    """;
+                restoreCmd.Parameters.AddWithValue(
+                    "previousScrapeId",
+                    NpgsqlTypes.NpgsqlDbType.Integer,
+                    previousPublishedScrapeId.HasValue
+                        ? previousPublishedScrapeId.Value
+                        : DBNull.Value);
+                restoreCmd.Parameters.AddWithValue("publishedScrapeId", (long)publishedScrapeId);
+                await restoreCmd.ExecuteNonQueryAsync();
+            }
             gate.Invalidate();
         }
 
