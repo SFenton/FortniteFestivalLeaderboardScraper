@@ -384,12 +384,17 @@ replace their lanes without carry-forward.
   max-score maintenance freezes) keep `RivalsCache` cache-only, serving
   published `rivals-all` detail snapshots where available and failing closed
   with `503` on cold misses or live-only queries.
-- Leaderboard-rivals depend on live `account_rankings`, so their response
-  cache is cache-only during a normal scrape freeze. A warm hit remains
-  available; a cold miss returns `503` with `Retry-After: 30` rather than
-  blocking on the unpublished ranking replacement or caching it under the
-  prior publication ID. Fail-closed isolation and commit hazards remain the
-  corresponding strict-gate cases for other publication reads.
+- Leaderboard-rivals list reads (`/api/player/{accountId}/leaderboard-rivals/{instrument}`)
+  depend on live `account_rankings`, so `LeaderboardRivalsCache` remains
+  cache-only during a normal scrape freeze: a warm or precomputed `lb-rivals:`
+  hit remains available, while a cold miss returns `503` with `Retry-After: 30`
+  rather than blocking on the unpublished ranking replacement or caching it
+  under the prior publication ID. Leaderboard-rivals head-to-head detail reads
+  (`/api/player/{accountId}/leaderboard-rivals/{instrument}/{rivalId}`) query
+  only the two players' committed published solo scores via
+  `ComputeHeadToHeadFromPublished` on `RivalsCache` (without `account_rankings`
+  or unrelated neighbors), so normal scrape/post-process/publish freezes serve
+  `200` while strict isolation and commit hazards still fail closed with `503`.
 - Operational-live endpoints expose current process/coordination state.
 - Admin/private endpoints must not be reclassified as public data accidentally.
 

@@ -64,6 +64,177 @@ public sealed class LeaderboardRivalsCalculator
     }
 
     /// <summary>
+    /// Computes head-to-head song comparisons and exclusive-song gaps between
+    /// <paramref name="userId"/> and <paramref name="rivalId"/> on
+    /// <paramref name="instrument"/> strictly from the committed publication's
+    /// solo source map, without querying <c>account_rankings</c> or unrelated
+    /// leaderboard neighbors.
+    /// </summary>
+    /// <param name="userId">Requesting player's Epic account ID.</param>
+    /// <param name="rivalId">Rival player's Epic account ID.</param>
+    /// <param name="instrument">Canonical instrument identifier.</param>
+    /// <param name="rankMethod">Rank method echoed on produced sample rows.</param>
+    /// <returns>Shared song samples (capped at <see cref="MaxSamplesPerRival"/>) and per-direction song gaps.</returns>
+    public LeaderboardRivalHeadToHeadResult
+        ComputeHeadToHeadFromPublished(
+            string userId,
+            string rivalId,
+            string instrument,
+            string rankMethod) =>
+        ComputeHeadToHead(
+            userId,
+            rivalId,
+            instrument,
+            rankMethod,
+            usePublishedReadScope: true);
+
+    /// <summary>
+    /// Computes head-to-head song comparisons and gaps using live sources unless
+    /// a frozen cache requires the committed publication's solo source map.
+    /// </summary>
+    /// <param name="userId">Requesting player's Epic account ID.</param>
+    /// <param name="rivalId">Rival player's Epic account ID.</param>
+    /// <param name="instrument">Canonical instrument identifier.</param>
+    /// <param name="rankMethod">Rank method echoed on produced sample rows.</param>
+    /// <param name="usePublishedReadScope">Whether to pin reads to the committed publication.</param>
+    /// <returns>Shared song samples and per-direction song gaps.</returns>
+    public LeaderboardRivalHeadToHeadResult ComputeHeadToHead(
+        string userId,
+        string rivalId,
+        string instrument,
+        string rankMethod,
+        bool usePublishedReadScope)
+    {
+        var db = _persistence.GetOrCreateInstrumentDb(instrument);
+        return ComputeHeadToHeadFromProfiles(
+            userId,
+            rivalId,
+            instrument,
+            rankMethod,
+            usePublishedReadScope,
+            () => db.GetCurrentStatePlayerScoresForAccounts(
+                [userId, rivalId]));
+    }
+
+    internal static LeaderboardRivalHeadToHeadResult
+        ComputeHeadToHeadFromProfiles(
+            string userId,
+            string rivalId,
+            string instrument,
+            string rankMethod,
+            bool usePublishedReadScope,
+            Func<Dictionary<string, List<PlayerScoreDto>>>
+                readProfiles)
+    {
+        using var published = usePublishedReadScope
+            ? InstrumentDatabase.BeginPublishedSoloReadScope()
+            : null;
+        var profiles = readProfiles();
+        var userScores = profiles.TryGetValue(userId, out var uScores)
+            ? uScores
+            : [];
+        var rivalScores = profiles.TryGetValue(rivalId, out var rScores)
+            ? rScores
+            : [];
+
+        return BuildHeadToHeadResult(
+            userId,
+            rivalId,
+            instrument,
+            rankMethod,
+            userScores,
+            rivalScores);
+    }
+
+    internal static LeaderboardRivalHeadToHeadResult BuildHeadToHeadResult(
+        string userId,
+        string rivalId,
+        string instrument,
+        string rankMethod,
+        IReadOnlyList<PlayerScoreDto> userScores,
+        IReadOnlyList<PlayerScoreDto> rivalScores)
+    {
+        var userScoreMap = userScores.ToDictionary(
+            score => score.SongId,
+            StringComparer.OrdinalIgnoreCase);
+        var rivalScoreMap = rivalScores.ToDictionary(
+            score => score.SongId,
+            StringComparer.OrdinalIgnoreCase);
+
+        var sharedSamples = new List<LeaderboardRivalSongSampleRow>();
+        var yourExclusives = new List<SongGapEntry>();
+        foreach (var (songId, userScore) in userScoreMap)
+        {
+            if (rivalScoreMap.TryGetValue(songId, out var rivalScore))
+            {
+                var userSongRank = userScore.Rank > 0
+                    ? userScore.Rank
+                    : userScore.ApiRank;
+                var rivalSongRank = rivalScore.Rank > 0
+                    ? rivalScore.Rank
+                    : rivalScore.ApiRank;
+                if (userSongRank == 0 || rivalSongRank == 0)
+                    continue;
+
+                sharedSamples.Add(new LeaderboardRivalSongSampleRow
+                {
+                    UserId = userId,
+                    RivalAccountId = rivalId,
+                    Instrument = instrument,
+                    RankMethod = rankMethod,
+                    SongId = songId,
+                    UserRank = userSongRank,
+                    RivalRank = rivalSongRank,
+                    RankDelta = rivalSongRank - userSongRank,
+                    UserScore = userScore.Score,
+                    RivalScore = rivalScore.Score,
+                });
+            }
+            else
+            {
+                yourExclusives.Add(new SongGapEntry
+                {
+                    SongId = userScore.SongId,
+                    Instrument = instrument,
+                    Score = userScore.Score,
+                    Rank = userScore.Rank,
+                });
+            }
+        }
+
+        var songsToCompete = new List<SongGapEntry>();
+        foreach (var (songId, rivalScore) in rivalScoreMap)
+        {
+            if (!userScoreMap.ContainsKey(songId))
+            {
+                songsToCompete.Add(new SongGapEntry
+                {
+                    SongId = rivalScore.SongId,
+                    Instrument = instrument,
+                    Score = rivalScore.Score,
+                    Rank = rivalScore.Rank,
+                });
+            }
+        }
+
+        return new LeaderboardRivalHeadToHeadResult
+        {
+            Samples = sharedSamples
+                .OrderBy(s => Math.Abs(s.RankDelta))
+                .Take(MaxSamplesPerRival)
+                .ToList(),
+            SongsToCompete = songsToCompete
+                .OrderBy(e => e.Rank <= 0 ? int.MaxValue : e.Rank)
+                .Take(RivalsCalculator.MaxSongGapsPerDirection)
+                .ToList(),
+            YourExclusives = yourExclusives
+                .OrderBy(e => e.Rank <= 0 ? int.MaxValue : e.Rank)
+                .Take(RivalsCalculator.MaxSongGapsPerDirection)
+                .ToList(),
+        };
+    }
+
+    /// <summary>
     /// Compute leaderboard rivals for a single user across all instruments and rank methods.
     /// </summary>
     public LeaderboardRivalsResult ComputeForUser(
@@ -731,6 +902,17 @@ public sealed class LeaderboardRivalsCalculator
         IReadOnlyList<AccountRankingDto> Above,
         AccountRankingDto? Self,
         IReadOnlyList<AccountRankingDto> Below);
+}
+
+/// <summary>
+/// Head-to-head shared song samples and exclusive-song gaps for one
+/// leaderboard rival pair on a single instrument.
+/// </summary>
+public sealed class LeaderboardRivalHeadToHeadResult
+{
+    public IReadOnlyList<LeaderboardRivalSongSampleRow> Samples { get; init; } = [];
+    public IReadOnlyList<SongGapEntry> SongsToCompete { get; init; } = [];
+    public IReadOnlyList<SongGapEntry> YourExclusives { get; init; } = [];
 }
 
 /// <summary>Result summary from leaderboard rivals computation.</summary>

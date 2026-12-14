@@ -429,6 +429,96 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
         }
     }
 
+    private bool HasAnyMatchingReadyCurrentProjectionScope(
+        NpgsqlConnection conn,
+        string? songId = null)
+    {
+        if (MustBypassCurrentProjection)
+            return false;
+
+        try
+        {
+            using var cmd =
+                CreateAnyMatchingReadyCurrentProjectionScopeCommand(
+                    conn,
+                    songId);
+            return Convert.ToBoolean(cmd.ExecuteScalar());
+        }
+        catch (PostgresException ex)
+            when (ex.SqlState == PostgresErrorCodes.UndefinedTable)
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool>
+        HasAnyMatchingReadyCurrentProjectionScopeAsync(
+            NpgsqlConnection conn,
+            string? songId,
+            CancellationToken ct)
+    {
+        if (MustBypassCurrentProjection)
+            return false;
+
+        try
+        {
+            await using var cmd =
+                CreateAnyMatchingReadyCurrentProjectionScopeCommand(
+                    conn,
+                    songId);
+            return Convert.ToBoolean(
+                await cmd.ExecuteScalarAsync(ct));
+        }
+        catch (PostgresException ex)
+            when (ex.SqlState ==
+                  PostgresErrorCodes.UndefinedTable)
+        {
+            return false;
+        }
+    }
+
+    private NpgsqlCommand
+        CreateAnyMatchingReadyCurrentProjectionScopeCommand(
+            NpgsqlConnection conn,
+            string? songId)
+    {
+        var cmd = conn.CreateCommand();
+        var projectionGenerationGuard = UsePublishedScopeSourcesForRead
+            ? $"""
+                AND (
+                    scope.row_count = 0
+                    OR EXISTS (
+                        SELECT 1
+                        FROM {SoloCurrentProjectionTable} projection
+                        WHERE projection.song_id = scope.song_id
+                          AND projection.instrument = scope.instrument
+                          AND projection.projection_generation =
+                                scope.projection_generation
+                    )
+                )
+                """
+            : string.Empty;
+        cmd.CommandText = $"""
+            WITH {BuildProjectionSourceCtes(
+                filterSong: songId is not null)}
+            SELECT EXISTS (
+                SELECT 1
+                FROM selected_sources source
+                JOIN {SoloCurrentProjectionScopeTable} scope
+                  ON scope.song_id = source.song_id
+                 AND scope.instrument = @instrument
+                 AND scope.status = 'ready'
+                 AND scope.source_snapshot_id IS NOT DISTINCT FROM
+                        source.source_snapshot_id
+                {projectionGenerationGuard}
+            )
+            """;
+        cmd.Parameters.AddWithValue("instrument", Instrument);
+        if (songId is not null)
+            cmd.Parameters.AddWithValue("songId", songId);
+        return cmd;
+    }
+
     private NpgsqlCommand
         CreateAnyReadyCurrentProjectionScopeCommand(
             NpgsqlConnection conn)
@@ -1466,37 +1556,11 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
     public HashSet<string> GetCurrentStateSongIdsForAccount(string accountId)
     {
         using var conn = _ds.OpenConnection();
-        if (HasAnyReadyCurrentProjectionScope(conn))
-        {
-            using var projectedCmd = conn.CreateCommand();
-            projectedCmd.CommandText = $"""
-                WITH {BuildProjectionSourceCtes(filterSong: false)}
-                SELECT projection.song_id
-                FROM {SoloCurrentProjectionTable} projection
-                JOIN {SoloCurrentProjectionScopeTable} scope
-                  ON scope.song_id = projection.song_id
-                 AND scope.instrument = projection.instrument
-                 AND scope.projection_generation = projection.projection_generation
-                 AND scope.status = 'ready'
-                  AND scope.row_count > 0
-                JOIN selected_sources source
-                  ON source.song_id = scope.song_id
-                 AND scope.source_snapshot_id IS NOT DISTINCT FROM source.source_snapshot_id
-                WHERE projection.account_id = @accountId
-                  AND projection.instrument = @instrument
-                ORDER BY projection.song_id
-                """;
-            projectedCmd.Parameters.AddWithValue("accountId", accountId);
-            projectedCmd.Parameters.AddWithValue("instrument", Instrument);
-            var projectedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using var projectedReader = projectedCmd.ExecuteReader();
-            while (projectedReader.Read())
-                projectedSet.Add(projectedReader.GetString(0));
-            return projectedSet;
-        }
-
+        var useProjection =
+            HasAnyMatchingReadyCurrentProjectionScope(conn);
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = BuildCurrentStateSongIdsForAccountSql();
+        cmd.CommandText =
+            BuildCurrentStateSongIdsForAccountSql(useProjection);
         cmd.Parameters.AddWithValue("accountId", accountId);
         cmd.Parameters.AddWithValue("instrument", Instrument);
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1529,23 +1593,21 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
             return new();
 
         using var conn = _ds.OpenConnection();
-        if (AllRequestedScopesReady(conn, songIds))
-            return GetProjectedCurrentStatePlayerScores(conn, accountId, songIds);
-
+        var distinctSongIds = songIds
+            .Where(static songId => !string.IsNullOrWhiteSpace(songId))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (distinctSongIds.Length == 0)
+            return new();
+        var useProjection =
+            HasAnyMatchingReadyCurrentProjectionScope(conn);
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = BuildCurrentStatePlayerScoresForSongsSql(songIds.Count);
+        cmd.CommandText =
+            BuildCurrentStatePlayerScoresForSongsSql(useProjection);
         cmd.CommandTimeout = 0;
         cmd.Parameters.AddWithValue("accountId", accountId);
         cmd.Parameters.AddWithValue("instrument", Instrument);
-        var parameterNames = new string[songIds.Count];
-        int index = 0;
-        foreach (var songId in songIds)
-        {
-            var name = $"s{index}";
-            parameterNames[index] = $"@{name}";
-            cmd.Parameters.AddWithValue(name, songId);
-            index++;
-        }
+        cmd.Parameters.AddWithValue("songIds", distinctSongIds);
         var list = new List<PlayerScoreDto>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -1572,11 +1634,12 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
     public List<PlayerScoreDto> GetCurrentStatePlayerScores(string accountId, string? songId = null)
     {
         using var conn = _ds.OpenConnection();
-        if (songId is null ? HasAnyReadyCurrentProjectionScope(conn) : TryGetReadyCurrentProjectionRowCount(conn, songId).HasValue)
-            return GetProjectedCurrentStatePlayerScores(conn, accountId, songId is null ? null : [songId]);
-
+        var useProjection =
+            HasAnyMatchingReadyCurrentProjectionScope(conn, songId);
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = BuildCurrentStatePlayerScoresSql(songId is not null);
+        cmd.CommandText = BuildCurrentStatePlayerScoresSql(
+            hasSongIdFilter: songId is not null,
+            useProjection: useProjection);
         cmd.CommandTimeout = 0;
         cmd.Parameters.AddWithValue("accountId", accountId);
         cmd.Parameters.AddWithValue("instrument", Instrument);
@@ -1621,53 +1684,16 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
             return new Dictionary<string, List<PlayerScoreDto>>(StringComparer.OrdinalIgnoreCase);
 
         await using var conn = await _ds.OpenConnectionAsync(ct);
-        var useProjection = songId is null
-            ? await HasAnyReadyCurrentProjectionScopeAsync(
-                conn,
-                ct)
-            : (await TryGetReadyCurrentProjectionRowCountAsync(
+        var useProjection =
+            await HasAnyMatchingReadyCurrentProjectionScopeAsync(
                 conn,
                 songId,
-                ct)).HasValue;
+                ct);
         await using var cmd = conn.CreateCommand();
-        var projectedSongFilter = songId is not null
-            ? "AND projection.song_id = @songId"
-            : string.Empty;
-        cmd.CommandText = useProjection
-            ? $"""
-                WITH {BuildProjectionSourceCtes(filterSong: false)}
-                SELECT projection.account_id,
-                       projection.song_id,
-                       projection.score,
-                       projection.accuracy,
-                       projection.is_full_combo,
-                       projection.stars,
-                       projection.season,
-                       projection.difficulty,
-                       projection.percentile,
-                       projection.end_time,
-                       projection.rank,
-                       projection.api_rank
-                FROM {SoloCurrentProjectionTable} projection
-                JOIN {SoloCurrentProjectionScopeTable} scope
-                  ON scope.song_id = projection.song_id
-                 AND scope.instrument = projection.instrument
-                 AND scope.projection_generation =
-                        projection.projection_generation
-                 AND scope.status = 'ready'
-                 AND scope.row_count > 0
-                JOIN selected_sources source
-                  ON source.song_id = scope.song_id
-                 AND scope.source_snapshot_id IS NOT DISTINCT FROM
-                        source.source_snapshot_id
-                WHERE projection.account_id = ANY(@accountIds)
-                  AND projection.instrument = @instrument
-                  {projectedSongFilter}
-                ORDER BY projection.account_id, projection.song_id
-                """
-            : BuildCurrentStatePlayerScoresSql(
-                hasSongIdFilter: songId is not null,
-                includeAccountId: true);
+        cmd.CommandText = BuildCurrentStatePlayerScoresSql(
+            hasSongIdFilter: songId is not null,
+            includeAccountId: true,
+            useProjection: useProjection);
         cmd.CommandTimeout = 0;
         cmd.Parameters.AddWithValue("accountIds", normalizedAccountIds);
         cmd.Parameters.AddWithValue("instrument", Instrument);
@@ -1704,46 +1730,6 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
 
         return profiles;
     }
-
-    private List<PlayerScoreDto> GetProjectedCurrentStatePlayerScores(
-        NpgsqlConnection conn,
-        string accountId,
-        IReadOnlyCollection<string>? songIds)
-    {
-        using var cmd = conn.CreateCommand();
-        var songFilter = songIds is { Count: > 0 } ? "AND projection.song_id = ANY(@songIds)" : string.Empty;
-        cmd.CommandText = $"""
-            WITH {BuildProjectionSourceCtes(filterSong: false)}
-            SELECT projection.song_id, projection.score, projection.accuracy, projection.is_full_combo,
-                   projection.stars, projection.season, projection.difficulty, projection.percentile,
-                   projection.end_time, projection.rank, projection.api_rank
-            FROM {SoloCurrentProjectionTable} projection
-            JOIN {SoloCurrentProjectionScopeTable} scope
-              ON scope.song_id = projection.song_id
-             AND scope.instrument = projection.instrument
-             AND scope.projection_generation = projection.projection_generation
-             AND scope.status = 'ready'
-             AND scope.row_count > 0
-            JOIN selected_sources source
-              ON source.song_id = scope.song_id
-             AND scope.source_snapshot_id IS NOT DISTINCT FROM source.source_snapshot_id
-            WHERE projection.account_id = @accountId
-              AND projection.instrument = @instrument
-              {songFilter}
-            ORDER BY projection.song_id
-            """;
-        cmd.Parameters.AddWithValue("accountId", accountId);
-        cmd.Parameters.AddWithValue("instrument", Instrument);
-        if (songIds is { Count: > 0 })
-            cmd.Parameters.AddWithValue("songIds", songIds.Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
-
-        var list = new List<PlayerScoreDto>();
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-            list.Add(ReadPlayerScore(reader));
-        return list;
-    }
-
     public Dictionary<string, int> GetPlayerRankings(string accountId, string? songId = null)
     {
         if (UseSnapshotOverlayWorkerReaders)
@@ -1761,69 +1747,13 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
 
     public Dictionary<string, int> GetCurrentStatePlayerRankings(string accountId, string? songId = null)
     {
-        using var conn = _ds.OpenConnection();
-        if (songId is null ? HasAnyReadyCurrentProjectionScope(conn) : TryGetReadyCurrentProjectionRowCount(conn, songId).HasValue)
-        {
-            using var projectedCmd = conn.CreateCommand();
-            var projectedSongFilter = songId is not null ? "AND projection.song_id = @songId" : string.Empty;
-            projectedCmd.CommandText = $"""
-                WITH {BuildProjectionSourceCtes(filterSong: false)}
-                SELECT projection.song_id, projection.rank
-                FROM {SoloCurrentProjectionTable} projection
-                JOIN {SoloCurrentProjectionScopeTable} scope
-                  ON scope.song_id = projection.song_id
-                 AND scope.instrument = projection.instrument
-                 AND scope.projection_generation = projection.projection_generation
-                 AND scope.status = 'ready'
-                 AND scope.row_count > 0
-                JOIN selected_sources source
-                  ON source.song_id = scope.song_id
-                 AND scope.source_snapshot_id IS NOT DISTINCT FROM source.source_snapshot_id
-                WHERE projection.account_id = @accountId
-                  AND projection.instrument = @instrument
-                  {projectedSongFilter}
-                """;
-            projectedCmd.Parameters.AddWithValue("accountId", accountId);
-            projectedCmd.Parameters.AddWithValue("instrument", Instrument);
-            if (songId is not null)
-                projectedCmd.Parameters.AddWithValue("songId", songId);
-            var projectedRanks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            using var projectedReader = projectedCmd.ExecuteReader();
-            while (projectedReader.Read())
-                projectedRanks[projectedReader.GetString(0)] = projectedReader.GetInt32(1);
-            return projectedRanks;
-        }
-
-        using var cmd = conn.CreateCommand();
-        var songFilter = songId is not null ? "AND song_id = @songId" : string.Empty;
-        cmd.CommandText = $"""
-            WITH current_rows AS (
-                {BuildCurrentStateResolvedEntriesSql()}
-            ),
-            player_songs AS (
-                SELECT song_id
-                FROM current_rows
-                WHERE account_id = @accountId {songFilter}
-            ),
-            ranked AS (
-                SELECT account_id, song_id,
-                       ROW_NUMBER() OVER (PARTITION BY song_id ORDER BY {SoloLeaderboardOrderingSql.OrderBy()}) AS rank
-                FROM current_rows
-                WHERE song_id IN (SELECT song_id FROM player_songs)
-            )
-            SELECT song_id, rank
-            FROM ranked
-            WHERE account_id = @accountId
-            """;
-        cmd.Parameters.AddWithValue("accountId", accountId);
-        cmd.Parameters.AddWithValue("instrument", Instrument);
-        if (songId is not null)
-            cmd.Parameters.AddWithValue("songId", songId);
-        var dict = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-            dict[reader.GetString(0)] = (int)reader.GetInt64(1);
-        return dict;
+        var rankings =
+            new Dictionary<string, int>(
+                StringComparer.OrdinalIgnoreCase);
+        foreach (var score in
+                 GetCurrentStatePlayerScores(accountId, songId))
+            rankings[score.SongId] = score.Rank;
+        return rankings;
     }
 
     private static void AddMaxThresholdParameters(
@@ -1889,39 +1819,27 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
     {
         if (maxScores.Count == 0) return GetCurrentStatePlayerRankings(accountId, songId);
         using var conn = _ds.OpenConnection();
-        if (songId is null ? HasAnyReadyCurrentProjectionScope(conn) : TryGetReadyCurrentProjectionRowCount(conn, songId).HasValue)
-            return GetProjectedCurrentStatePlayerRankingsFiltered(conn, accountId, maxScores, songId);
+        var useProjection =
+            HasAnyMatchingReadyCurrentProjectionScope(conn, songId);
+        var dict = useProjection
+            ? GetProjectedCurrentStatePlayerRankingsFiltered(
+                conn,
+                accountId,
+                maxScores,
+                songId)
+            : new Dictionary<string, int>(
+                StringComparer.OrdinalIgnoreCase);
 
         using var cmd = conn.CreateCommand();
-        var songFilter = songId is not null ? "AND song_id = @songId" : string.Empty;
-        cmd.CommandText = $"""
-            WITH {MaxThresholdsCte},
-            current_rows AS (
-                {BuildCurrentStateResolvedEntriesSql()}
-            ),
-            player_songs AS (
-                SELECT song_id
-                FROM current_rows
-                WHERE account_id = @accountId {songFilter}
-            ),
-            ranked AS (
-                SELECT current_rows.account_id, current_rows.song_id,
-                       ROW_NUMBER() OVER (PARTITION BY current_rows.song_id ORDER BY {SoloLeaderboardOrderingSql.OrderBy("current_rows")}) AS rank
-                FROM current_rows
-                LEFT JOIN max_thresholds mt ON mt.song_id = current_rows.song_id
-                WHERE current_rows.song_id IN (SELECT song_id FROM player_songs)
-                  AND current_rows.score <= COALESCE(mt.max_score, current_rows.score + 1)
-            )
-            SELECT song_id, rank
-            FROM ranked
-            WHERE account_id = @accountId
-            """;
+        cmd.CommandText =
+            BuildCurrentStatePlayerRankingsFallbackSql(
+                hasSongIdFilter: songId is not null,
+                useProjection);
         AddMaxThresholdParameters(cmd, maxScores);
         cmd.Parameters.AddWithValue("accountId", accountId);
         cmd.Parameters.AddWithValue("instrument", Instrument);
         if (songId is not null)
             cmd.Parameters.AddWithValue("songId", songId);
-        var dict = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
             dict[reader.GetString(0)] = (int)reader.GetInt64(1);
@@ -4207,6 +4125,105 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
             """;
     }
 
+    private string BuildPlayerReadSourceCtes(
+        bool filterSong,
+        bool useProjection)
+    {
+        var sourceCtes = useProjection
+            ? BuildProjectionSourceCtes(filterSong)
+            : BuildSelectedSourceCtes(filterSong);
+        var publishedSongFilter = filterSong
+            ? "AND source.song_id = @songId"
+            : string.Empty;
+        var fallbackSources = UsePublishedScopeSourcesForRead
+            ? $"""
+                SELECT source.song_id,
+                       source.source_kind,
+                       source.source_snapshot_id
+                FROM published_sources source
+                WHERE source.instrument = @instrument
+                  {publishedSongFilter}
+              """
+            : useProjection
+                ? """
+                    SELECT source.song_id,
+                           source.source_kind,
+                           source.source_snapshot_id
+                    FROM selected_sources source
+                    WHERE source.source_snapshot_id IS NOT NULL
+                  """
+                : """
+                    SELECT source.song_id,
+                           source.source_kind,
+                           source.source_snapshot_id
+                    FROM selected_sources source
+                  """;
+        if (!useProjection)
+        {
+            return $"""
+                {sourceCtes},
+                fallback_sources AS (
+                    {fallbackSources}
+                ),
+                ready_sources AS (
+                    SELECT NULL::text AS song_id,
+                           NULL::bigint AS projection_generation
+                    WHERE FALSE
+                ),
+                missing_sources AS (
+                    SELECT source.song_id,
+                           source.source_kind,
+                           source.source_snapshot_id
+                    FROM fallback_sources source
+                )
+                """;
+        }
+
+        var projectionGenerationGuard = UsePublishedScopeSourcesForRead
+            ? $"""
+                AND (
+                    scope.row_count = 0
+                    OR EXISTS (
+                        SELECT 1
+                        FROM {SoloCurrentProjectionTable} projection
+                        WHERE projection.song_id = scope.song_id
+                          AND projection.instrument = scope.instrument
+                          AND projection.projection_generation =
+                                scope.projection_generation
+                    )
+                )
+                """
+            : string.Empty;
+        return $"""
+            {sourceCtes},
+            fallback_sources AS (
+                {fallbackSources}
+            ),
+            ready_sources AS (
+                SELECT DISTINCT
+                       source.song_id,
+                       scope.projection_generation
+                FROM selected_sources source
+                JOIN {SoloCurrentProjectionScopeTable} scope
+                  ON scope.song_id = source.song_id
+                 AND scope.instrument = @instrument
+                 AND scope.status = 'ready'
+                 AND scope.source_snapshot_id IS NOT DISTINCT FROM
+                        source.source_snapshot_id
+                {projectionGenerationGuard}
+            ),
+            missing_sources AS (
+                SELECT source.song_id,
+                       source.source_kind,
+                       source.source_snapshot_id
+                FROM fallback_sources source
+                LEFT JOIN ready_sources ready
+                  ON ready.song_id = source.song_id
+                WHERE ready.song_id IS NULL
+            )
+            """;
+    }
+
     private string BuildCurrentStateLeaderboardSql(bool includeTotalCount, bool hasMaxScore, string limitClause)
     {
         var totalProjection = includeTotalCount ? "total_count" : "0";
@@ -4288,58 +4305,97 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
             ORDER BY rank, account_id ASC
             """;
 
-    private string BuildCurrentStateSongIdsForAccountSql()
+    private string BuildCurrentStateSongIdsForAccountSql(
+        bool useProjection = true)
     {
         var allowLegacyRows = !UsePublishedScopeSourcesForRead && !UseSnapshotOverlayWorkerReaders ? "TRUE" : "FALSE";
         var allowUnmappedOverlayRows = UsePublishedScopeSourcesForRead ? "FALSE" : "TRUE";
+        var projectedRows = useProjection
+            ? $"""
+                SELECT projection.song_id, projection.account_id
+                FROM {SoloCurrentProjectionTable} projection
+                JOIN ready_sources ready
+                  ON ready.song_id = projection.song_id
+                 AND ready.projection_generation =
+                        projection.projection_generation
+                WHERE projection.account_id = @accountId
+                  AND projection.instrument = @instrument
+              """
+            : """
+                SELECT NULL::text AS song_id, NULL::text AS account_id
+                WHERE FALSE
+              """;
         return
         $"""
-            WITH {BuildSelectedSourceCtes(filterSong: false)},
-            base_rows AS (
-                SELECT le.song_id, le.account_id, le.score, le.accuracy, le.is_full_combo, le.stars, le.season, le.difficulty, le.percentile, le.end_time, le.rank, le.api_rank, le.source, le.first_seen_at,
+            WITH {BuildPlayerReadSourceCtes(
+                filterSong: false,
+                useProjection)},
+            fallback_target_rows AS (
+                SELECT le.song_id, le.account_id,
                        1 AS origin_precedence,
                        0 AS source_priority
                 FROM leaderboard_entries le
                 WHERE le.instrument = @instrument
+                  AND le.account_id = @accountId
                   AND {allowLegacyRows}
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM selected_sources selected
+                      FROM fallback_sources selected
                       WHERE selected.song_id = le.song_id
                   )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM ready_sources ready
+                      WHERE ready.song_id = le.song_id
+                  )
                 UNION ALL
-                SELECT snapshot.song_id, snapshot.account_id, snapshot.score, snapshot.accuracy, snapshot.is_full_combo, snapshot.stars, snapshot.season, snapshot.difficulty, snapshot.percentile, snapshot.end_time, snapshot.rank, snapshot.api_rank, snapshot.source, snapshot.first_seen_at,
+                SELECT snapshot.song_id, snapshot.account_id,
                        1 AS origin_precedence,
                        0 AS source_priority
                 FROM {LeaderboardEntriesSnapshotTable} snapshot
-                JOIN selected_sources selected
+                JOIN missing_sources selected
                   ON selected.song_id = snapshot.song_id
                  AND selected.source_kind = 'snapshot'
                  AND selected.source_snapshot_id = snapshot.snapshot_id
                 WHERE snapshot.instrument = @instrument
+                  AND snapshot.account_id = @accountId
                 UNION ALL
-                SELECT overlay.song_id, overlay.account_id, overlay.score, overlay.accuracy, overlay.is_full_combo, overlay.stars, overlay.season, overlay.difficulty, overlay.percentile, overlay.end_time, overlay.rank, overlay.api_rank, overlay.source, overlay.first_seen_at,
+                SELECT overlay.song_id, overlay.account_id,
                        0 AS origin_precedence,
                        overlay.source_priority
                 FROM {LeaderboardEntriesOverlayTable} overlay
                 WHERE overlay.instrument = @instrument
+                  AND overlay.account_id = @accountId
                   AND (
-                      {allowUnmappedOverlayRows}
+                      (
+                          {allowUnmappedOverlayRows}
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM ready_sources ready
+                              WHERE ready.song_id = overlay.song_id
+                          )
+                      )
                       OR EXISTS (
-                          SELECT 1 FROM selected_sources selected
+                          SELECT 1 FROM missing_sources selected
                           WHERE selected.song_id = overlay.song_id
                       )
                   )
             ),
-            resolved_rows AS (
+            fallback_rows AS (
                 SELECT DISTINCT ON (song_id, account_id)
                     song_id, account_id
-                FROM base_rows
+                FROM fallback_target_rows
                 ORDER BY song_id, account_id, origin_precedence ASC, source_priority DESC
+            ),
+            projected_rows AS (
+                {projectedRows}
             )
             SELECT song_id
-            FROM resolved_rows
-            WHERE account_id = @accountId
+            FROM (
+                SELECT song_id FROM projected_rows
+                UNION
+                SELECT song_id FROM fallback_rows
+            ) all_song_ids
             ORDER BY song_id
             """;
     }
@@ -4454,116 +4510,403 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
 
     private string BuildCurrentStatePlayerScoresSql(
         bool hasSongIdFilter,
-        bool includeAccountId = false)
+        bool includeAccountId = false,
+        bool hasSongIdsFilter = false,
+        bool useProjection = true)
     {
-        var songFilter = hasSongIdFilter ? "AND song_id = @songId" : string.Empty;
+        var songFilterFor = new Func<string, string>(alias =>
+            hasSongIdFilter
+                ? $"AND {alias}.song_id = @songId"
+                : hasSongIdsFilter
+                    ? $"AND {alias}.song_id = ANY(@songIds)"
+                    : string.Empty);
+        var songFilter = songFilterFor("projection");
+        var targetAccountFilter = includeAccountId
+            ? "account_id = ANY(@accountIds)"
+            : "account_id = @accountId";
+        var branchTargetAccountFilter = includeAccountId
+            ? "ANY(@accountIds)"
+            : "@accountId";
         var accountFilter = includeAccountId
             ? "account_id = ANY(@accountIds)"
             : "account_id = @accountId";
         var accountProjection = includeAccountId ? "account_id, " : string.Empty;
-        if (UsePublishedScopeSourcesForRead)
-        {
-            return $"""
-                WITH {PublishedSoloScopeSql.CurrentResolvedEntriesCte},
-                ranked_rows AS (
-                    SELECT song_id,
-                           account_id,
-                           score,
-                           accuracy,
-                           is_full_combo,
-                           stars,
-                           season,
-                           difficulty,
-                           percentile,
-                           end_time,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY song_id
-                               ORDER BY {SoloLeaderboardOrderingSql.OrderBy()})
-                               AS rank,
-                           api_rank
-                    FROM resolved_rows
-                )
-                SELECT {accountProjection}song_id,
-                       score,
-                       accuracy,
-                       is_full_combo,
-                       stars,
-                       season,
-                       difficulty,
-                       percentile,
-                       end_time,
-                       rank,
-                       api_rank
-                FROM ranked_rows
-                WHERE {accountFilter} {songFilter}
-                ORDER BY {accountProjection}song_id
-                """;
-        }
-
         var allowLegacyRows = !UsePublishedScopeSourcesForRead && !UseSnapshotOverlayWorkerReaders ? "TRUE" : "FALSE";
         var allowUnmappedOverlayRows = UsePublishedScopeSourcesForRead ? "FALSE" : "TRUE";
+        var projectedRows = useProjection
+            ? $"""
+                SELECT projection.account_id,
+                       projection.song_id,
+                       projection.score,
+                       projection.accuracy,
+                       projection.is_full_combo,
+                       projection.stars,
+                       projection.season,
+                       projection.difficulty,
+                       projection.percentile,
+                       projection.end_time,
+                       projection.rank::INT AS rank,
+                       projection.api_rank
+                FROM {SoloCurrentProjectionTable} projection
+                JOIN ready_sources ready
+                  ON ready.song_id = projection.song_id
+                 AND ready.projection_generation =
+                        projection.projection_generation
+                WHERE projection.{targetAccountFilter}
+                  AND projection.instrument = @instrument
+                  {songFilter}
+              """
+            : """
+                SELECT NULL::text AS account_id,
+                       NULL::text AS song_id,
+                       NULL::integer AS score,
+                       NULL::integer AS accuracy,
+                       NULL::boolean AS is_full_combo,
+                       NULL::integer AS stars,
+                       NULL::integer AS season,
+                       NULL::integer AS difficulty,
+                       NULL::double precision AS percentile,
+                       NULL::text AS end_time,
+                       NULL::integer AS rank,
+                       NULL::integer AS api_rank
+                WHERE FALSE
+              """;
         return $"""
-            WITH {BuildSelectedSourceCtes(filterSong: false)},
-            base_rows AS (
-                SELECT le.song_id, le.account_id, le.score, le.accuracy, le.is_full_combo, le.stars, le.season, le.difficulty, le.percentile, le.end_time, le.rank, le.api_rank, le.source, le.first_seen_at,
+            WITH {BuildPlayerReadSourceCtes(
+                filterSong: hasSongIdFilter,
+                useProjection)},
+            target_rows AS (
+                SELECT le.song_id, le.account_id,
                        1 AS origin_precedence,
                        0 AS source_priority
                 FROM leaderboard_entries le
                 WHERE le.instrument = @instrument
+                  AND le.account_id = {branchTargetAccountFilter}
                   AND {allowLegacyRows}
+                  {songFilterFor("le")}
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM selected_sources selected
+                      FROM fallback_sources selected
                       WHERE selected.song_id = le.song_id
                   )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM ready_sources ready
+                      WHERE ready.song_id = le.song_id
+                  )
                 UNION ALL
-                SELECT snapshot.song_id, snapshot.account_id, snapshot.score, snapshot.accuracy, snapshot.is_full_combo, snapshot.stars, snapshot.season, snapshot.difficulty, snapshot.percentile, snapshot.end_time, snapshot.rank, snapshot.api_rank, snapshot.source, snapshot.first_seen_at,
+                SELECT snapshot.song_id, snapshot.account_id,
                        1 AS origin_precedence,
                        0 AS source_priority
                 FROM {LeaderboardEntriesSnapshotTable} snapshot
-                JOIN selected_sources selected
+                JOIN missing_sources selected
                   ON selected.song_id = snapshot.song_id
                  AND selected.source_kind = 'snapshot'
                  AND selected.source_snapshot_id = snapshot.snapshot_id
                 WHERE snapshot.instrument = @instrument
+                  AND snapshot.account_id = {branchTargetAccountFilter}
+                  {songFilterFor("snapshot")}
                 UNION ALL
-                SELECT overlay.song_id, overlay.account_id, overlay.score, overlay.accuracy, overlay.is_full_combo, overlay.stars, overlay.season, overlay.difficulty, overlay.percentile, overlay.end_time, overlay.rank, overlay.api_rank, overlay.source, overlay.first_seen_at,
+                SELECT overlay.song_id, overlay.account_id,
                        0 AS origin_precedence,
                        overlay.source_priority
                 FROM {LeaderboardEntriesOverlayTable} overlay
                 WHERE overlay.instrument = @instrument
+                  AND overlay.account_id = {branchTargetAccountFilter}
+                  {songFilterFor("overlay")}
                   AND (
-                      {allowUnmappedOverlayRows}
+                      (
+                          {allowUnmappedOverlayRows}
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM ready_sources ready
+                              WHERE ready.song_id = overlay.song_id
+                          )
+                      )
                       OR EXISTS (
-                          SELECT 1 FROM selected_sources selected
+                          SELECT 1 FROM missing_sources selected
                           WHERE selected.song_id = overlay.song_id
                       )
                   )
             ),
-            resolved_rows AS (
+            affected_songs AS (
+                SELECT DISTINCT song_id
+                FROM target_rows
+            ),
+            fallback_base_rows AS (
+                SELECT le.song_id, le.account_id, le.score, le.accuracy, le.is_full_combo, le.stars,
+                       le.season, le.difficulty, le.percentile, le.end_time, le.api_rank, le.first_seen_at,
+                       1 AS origin_precedence,
+                       0 AS source_priority
+                FROM leaderboard_entries le
+                JOIN affected_songs affected
+                  ON affected.song_id = le.song_id
+                WHERE le.instrument = @instrument
+                  AND {allowLegacyRows}
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM fallback_sources selected
+                      WHERE selected.song_id = le.song_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM ready_sources ready
+                      WHERE ready.song_id = le.song_id
+                  )
+                UNION ALL
+                SELECT snapshot.song_id, snapshot.account_id, snapshot.score, snapshot.accuracy,
+                       snapshot.is_full_combo, snapshot.stars, snapshot.season, snapshot.difficulty,
+                       snapshot.percentile, snapshot.end_time, snapshot.api_rank, snapshot.first_seen_at,
+                       1 AS origin_precedence,
+                       0 AS source_priority
+                FROM {LeaderboardEntriesSnapshotTable} snapshot
+                JOIN missing_sources selected
+                  ON selected.song_id = snapshot.song_id
+                 AND selected.source_kind = 'snapshot'
+                 AND selected.source_snapshot_id = snapshot.snapshot_id
+                JOIN affected_songs affected
+                  ON affected.song_id = snapshot.song_id
+                WHERE snapshot.instrument = @instrument
+                UNION ALL
+                SELECT overlay.song_id, overlay.account_id, overlay.score, overlay.accuracy,
+                       overlay.is_full_combo, overlay.stars, overlay.season, overlay.difficulty,
+                       overlay.percentile, overlay.end_time, overlay.api_rank, overlay.first_seen_at,
+                       0 AS origin_precedence,
+                       overlay.source_priority
+                FROM {LeaderboardEntriesOverlayTable} overlay
+                JOIN affected_songs affected
+                  ON affected.song_id = overlay.song_id
+                WHERE overlay.instrument = @instrument
+                  AND (
+                      (
+                          {allowUnmappedOverlayRows}
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM ready_sources ready
+                              WHERE ready.song_id = overlay.song_id
+                          )
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM missing_sources selected
+                          WHERE selected.song_id = overlay.song_id
+                      )
+                  )
+            ),
+            fallback_resolved_rows AS (
                 SELECT DISTINCT ON (song_id, account_id)
-                    song_id, account_id, score, accuracy, is_full_combo, stars, season, difficulty, percentile, end_time, rank, api_rank, first_seen_at
-                FROM base_rows
+                    song_id, account_id, score, accuracy, is_full_combo, stars, season,
+                    difficulty, percentile, end_time, api_rank, first_seen_at
+                FROM fallback_base_rows
                 ORDER BY song_id, account_id, origin_precedence ASC, source_priority DESC
             ),
-            ranked_rows AS (
+            fallback_ranked_rows AS (
                 SELECT song_id, account_id, score, accuracy, is_full_combo, stars, season, difficulty, percentile, end_time,
-                       ROW_NUMBER() OVER (PARTITION BY song_id ORDER BY {SoloLeaderboardOrderingSql.OrderBy()}) AS rank,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY song_id
+                           ORDER BY {SoloLeaderboardOrderingSql.OrderBy()})::INT AS rank,
                        api_rank
-                FROM resolved_rows
+                FROM fallback_resolved_rows
+            ),
+            fallback_rows AS (
+                SELECT account_id, song_id, score, accuracy, is_full_combo, stars, season,
+                       difficulty, percentile, end_time, rank, api_rank
+                FROM fallback_ranked_rows
+                WHERE {accountFilter}
+            ),
+            projected_rows AS (
+                {projectedRows}
             )
             SELECT {accountProjection}song_id, score, accuracy, is_full_combo, stars, season, difficulty, percentile, end_time, rank, api_rank
-            FROM ranked_rows
-            WHERE {accountFilter} {songFilter}
+            FROM (
+                SELECT account_id, song_id, score, accuracy, is_full_combo, stars, season,
+                       difficulty, percentile, end_time, rank, api_rank
+                FROM projected_rows
+                UNION ALL
+                SELECT account_id, song_id, score, accuracy, is_full_combo, stars, season,
+                       difficulty, percentile, end_time, rank, api_rank
+                FROM fallback_rows
+            ) all_player_scores
             ORDER BY {accountProjection}song_id
             """;
     }
 
-    private string BuildCurrentStatePlayerScoresForSongsSql(int songIdCount)
+    private string BuildCurrentStatePlayerScoresForSongsSql(
+        bool useProjection = true) =>
+        BuildCurrentStatePlayerScoresSql(
+            hasSongIdFilter: false,
+            hasSongIdsFilter: true,
+            useProjection: useProjection);
+
+    private string BuildCurrentStatePlayerRankingsFallbackSql(
+        bool hasSongIdFilter,
+        bool useProjection)
     {
-        var parameterNames = Enumerable.Range(0, songIdCount).Select(i => $"@s{i}");
-        return BuildCurrentStatePlayerScoresSql(hasSongIdFilter: false)
-            .Replace("WHERE account_id = @accountId", $"WHERE account_id = @accountId AND song_id IN ({string.Join(",", parameterNames)})");
+        var songFilter = hasSongIdFilter
+            ? "AND le.song_id = @songId"
+            : string.Empty;
+        var snapshotSongFilter = hasSongIdFilter
+            ? "AND snapshot.song_id = @songId"
+            : string.Empty;
+        var overlaySongFilter = hasSongIdFilter
+            ? "AND overlay.song_id = @songId"
+            : string.Empty;
+        var allowLegacyRows =
+            !UsePublishedScopeSourcesForRead
+            && !UseSnapshotOverlayWorkerReaders
+                ? "TRUE"
+                : "FALSE";
+        var allowUnmappedOverlayRows =
+            UsePublishedScopeSourcesForRead
+                ? "FALSE"
+                : "TRUE";
+        return $"""
+            WITH {MaxThresholdsCte},
+            {BuildPlayerReadSourceCtes(
+                filterSong: hasSongIdFilter,
+                useProjection)},
+            target_rows AS (
+                SELECT le.song_id, le.account_id,
+                       1 AS origin_precedence,
+                       0 AS source_priority
+                FROM leaderboard_entries le
+                WHERE le.instrument = @instrument
+                  AND le.account_id = @accountId
+                  AND {allowLegacyRows}
+                  {songFilter}
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM fallback_sources selected
+                      WHERE selected.song_id = le.song_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM ready_sources ready
+                      WHERE ready.song_id = le.song_id
+                  )
+                UNION ALL
+                SELECT snapshot.song_id, snapshot.account_id,
+                       1 AS origin_precedence,
+                       0 AS source_priority
+                FROM {LeaderboardEntriesSnapshotTable} snapshot
+                JOIN missing_sources selected
+                  ON selected.song_id = snapshot.song_id
+                 AND selected.source_kind = 'snapshot'
+                 AND selected.source_snapshot_id = snapshot.snapshot_id
+                WHERE snapshot.instrument = @instrument
+                  AND snapshot.account_id = @accountId
+                  {snapshotSongFilter}
+                UNION ALL
+                SELECT overlay.song_id, overlay.account_id,
+                       0 AS origin_precedence,
+                       overlay.source_priority
+                FROM {LeaderboardEntriesOverlayTable} overlay
+                WHERE overlay.instrument = @instrument
+                  AND overlay.account_id = @accountId
+                  {overlaySongFilter}
+                  AND (
+                      (
+                          {allowUnmappedOverlayRows}
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM ready_sources ready
+                              WHERE ready.song_id = overlay.song_id
+                          )
+                      )
+                      OR EXISTS (
+                          SELECT 1
+                          FROM missing_sources selected
+                          WHERE selected.song_id = overlay.song_id
+                      )
+                  )
+            ),
+            affected_songs AS (
+                SELECT DISTINCT song_id
+                FROM target_rows
+            ),
+            fallback_base_rows AS (
+                SELECT le.song_id, le.account_id, le.score,
+                       le.end_time, le.first_seen_at,
+                       1 AS origin_precedence,
+                       0 AS source_priority
+                FROM leaderboard_entries le
+                JOIN affected_songs affected
+                  ON affected.song_id = le.song_id
+                WHERE le.instrument = @instrument
+                  AND {allowLegacyRows}
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM fallback_sources selected
+                      WHERE selected.song_id = le.song_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM ready_sources ready
+                      WHERE ready.song_id = le.song_id
+                  )
+                UNION ALL
+                SELECT snapshot.song_id, snapshot.account_id, snapshot.score,
+                       snapshot.end_time, snapshot.first_seen_at,
+                       1 AS origin_precedence,
+                       0 AS source_priority
+                FROM {LeaderboardEntriesSnapshotTable} snapshot
+                JOIN missing_sources selected
+                  ON selected.song_id = snapshot.song_id
+                 AND selected.source_kind = 'snapshot'
+                 AND selected.source_snapshot_id = snapshot.snapshot_id
+                JOIN affected_songs affected
+                  ON affected.song_id = snapshot.song_id
+                WHERE snapshot.instrument = @instrument
+                UNION ALL
+                SELECT overlay.song_id, overlay.account_id, overlay.score,
+                       overlay.end_time, overlay.first_seen_at,
+                       0 AS origin_precedence,
+                       overlay.source_priority
+                FROM {LeaderboardEntriesOverlayTable} overlay
+                JOIN affected_songs affected
+                  ON affected.song_id = overlay.song_id
+                WHERE overlay.instrument = @instrument
+                  AND (
+                      (
+                          {allowUnmappedOverlayRows}
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM ready_sources ready
+                              WHERE ready.song_id = overlay.song_id
+                          )
+                      )
+                      OR EXISTS (
+                          SELECT 1
+                          FROM missing_sources selected
+                          WHERE selected.song_id = overlay.song_id
+                      )
+                  )
+            ),
+            fallback_resolved_rows AS (
+                SELECT DISTINCT ON (song_id, account_id)
+                       song_id, account_id, score, end_time, first_seen_at
+                FROM fallback_base_rows
+                ORDER BY song_id, account_id,
+                         origin_precedence ASC,
+                         source_priority DESC
+            ),
+            fallback_ranked_rows AS (
+                SELECT resolved.song_id,
+                       resolved.account_id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY resolved.song_id
+                           ORDER BY {SoloLeaderboardOrderingSql.OrderBy("resolved")})
+                           AS rank
+                FROM fallback_resolved_rows resolved
+                LEFT JOIN max_thresholds threshold
+                  ON threshold.song_id = resolved.song_id
+                WHERE resolved.score <= COALESCE(
+                    threshold.max_score,
+                    resolved.score + 1)
+            )
+            SELECT song_id, rank
+            FROM fallback_ranked_rows
+            WHERE account_id = @accountId
+            """;
     }
 
     private sealed record LeaderboardOverlayWriteRow(
