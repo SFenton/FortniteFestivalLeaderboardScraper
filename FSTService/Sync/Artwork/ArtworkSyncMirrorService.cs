@@ -73,12 +73,13 @@ public sealed class ArtworkSyncMirrorService
     protected override async Task ExecuteAsync(
         CancellationToken stoppingToken)
     {
-        if (_startup is null)
-            return;
-
         try
         {
-            await _startup.WaitForReadyAsync(stoppingToken);
+            if (_startup is not null)
+            {
+                await _startup.WaitForReadyAsync(stoppingToken);
+            }
+
             if (_options.InitialDelay > TimeSpan.Zero)
             {
                 await Task.Delay(
@@ -87,10 +88,21 @@ public sealed class ArtworkSyncMirrorService
                     stoppingToken);
             }
 
+            var consecutiveFailures = 0;
             while (!stoppingToken.IsCancellationRequested)
             {
-                await ReconcileOnceAsync(stoppingToken);
-                await WaitForNextPassAsync(stoppingToken);
+                if (await RunPassSafelyAsync(stoppingToken))
+                {
+                    consecutiveFailures = 0;
+                    await WaitForNextPassAsync(stoppingToken);
+                    continue;
+                }
+
+                consecutiveFailures++;
+                await Task.Delay(
+                    GetFailureBackoff(consecutiveFailures),
+                    _timeProvider,
+                    stoppingToken);
             }
         }
         catch (OperationCanceledException)
@@ -102,6 +114,28 @@ public sealed class ArtworkSyncMirrorService
             _log.LogError(
                 exception,
                 "Artwork sync mirror stopped unexpectedly.");
+        }
+    }
+
+    internal async Task<bool> RunPassSafelyAsync(
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ReconcileOnceAsync(cancellationToken);
+            return true;
+        }
+        catch (OperationCanceledException)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _log.LogError(
+                exception,
+                "Artwork sync mirror pass failed; it will be retried.");
+            return false;
         }
     }
 
@@ -120,26 +154,48 @@ public sealed class ArtworkSyncMirrorService
 
         using (writerLock)
         {
+            _store.SweepTemporaryDirectory(writerLock);
+            ArtworkSyncManifest manifest;
+            try
+            {
+                manifest =
+                    _store.LoadManifestForWriter(writerLock);
+            }
+            catch (ArtworkManifestUnavailableException)
+            {
+                return ArtworkSyncMirrorPassResult
+                    .ManifestUnavailable;
+            }
+
             var catalog = SnapshotCatalog();
-            var snapshot = _store.GetSnapshot();
             var catalogCollapsed =
                 catalog.Count == 0
-                || snapshot.Items.Count > 0
-                && catalog.Count * 2L < snapshot.Items.Count;
+                || manifest.Items.Count > 0
+                && catalog.Count * 2L < manifest.Items.Count;
             if (catalogCollapsed)
             {
                 _log.LogWarning(
                     "Artwork mirror catalog collapse guard is active. Count={Count}; Existing={Existing}; removals will be skipped.",
                     catalog.Count,
-                    snapshot.Items.Count);
+                    manifest.Items.Count);
             }
 
-            var manifest = _store.CloneManifest();
             manifest.CatalogCount = catalog.Count;
-            var plans = BuildFetchPlans(
-                    catalog,
-                    manifest)
-                .ToArray();
+            var availableFreeBytes =
+                _store.AvailableFreeBytes();
+            var lowDisk =
+                availableFreeBytes < _options.MinFreeBytes;
+            if (lowDisk)
+            {
+                _log.LogWarning(
+                    "Artwork mirror downloads are paused because available storage is below the configured reserve. Available={Available}; Minimum={Minimum}.",
+                    availableFreeBytes,
+                    _options.MinFreeBytes);
+            }
+
+            var plans = lowDisk
+                ? []
+                : BuildFetchPlans(catalog, manifest).ToArray();
             var completedDownloads = 0;
             var aborted = false;
 
@@ -174,13 +230,14 @@ public sealed class ArtworkSyncMirrorService
                     }
 
                     await ApplyFetchResultAsync(
+                        writerLock,
                         manifest,
                         result,
                         cancellationToken);
                 }
 
                 CompactChanges(manifest);
-                _store.CommitManifest(manifest);
+                _store.CommitManifest(writerLock, manifest);
             }
 
             if (!aborted)
@@ -196,12 +253,18 @@ public sealed class ArtworkSyncMirrorService
                 manifest.NextPassAt = retryTimes.Length == 0
                     ? null
                     : retryTimes.Min();
-                await _store.CollectGarbageAsync(
-                    manifest,
-                    cancellationToken);
-                CompactChanges(manifest);
-                _store.CommitManifest(manifest);
             }
+            else if (!catalogCollapsed)
+            {
+                PruneNonCatalogFailures(manifest, catalog);
+            }
+
+            await _store.CollectGarbageAsync(
+                writerLock,
+                manifest,
+                cancellationToken);
+            CompactChanges(manifest);
+            _store.CommitManifest(writerLock, manifest);
 
             return new ArtworkSyncMirrorPassResult(
                 completedDownloads,
@@ -260,21 +323,26 @@ public sealed class ArtworkSyncMirrorService
             manifest.Failures.TryGetValue(
                 source.SongId,
                 out var failure);
+            var failureApplies = failure is not null
+                && string.Equals(
+                    failure.SourceUrl,
+                    source.SourceUrl,
+                    StringComparison.Ordinal);
+            if (failureApplies
+                && failure!.NextRetryAt > now)
+            {
+                continue;
+            }
+
             var missingObject = existing is not null
-                && !File.Exists(Path.Combine(
-                    _store.ObjectDirectory,
-                    $"{existing.Sha256}.img"));
-            var retryDue = failure is null
-                || failure.NextRetryAt <= now;
+                && !ObjectFileExistsWithExpectedSize(existing);
             var fullGet = existing is null
                           || !string.Equals(
                               existing.SourceUrl,
                               source.SourceUrl,
                               StringComparison.Ordinal)
                           || missingObject
-                          || retryDue
-                              && manifest.Failures.ContainsKey(
-                                  source.SongId);
+                          || failure is not null;
             var sourceChanged = existing is not null
                                 && existing.SourceLastModified
                                     != source.LastModified;
@@ -477,6 +545,7 @@ public sealed class ArtworkSyncMirrorService
     }
 
     private async Task ApplyFetchResultAsync(
+        ArtworkSyncWriterLease lease,
         ArtworkSyncManifest manifest,
         ArtworkFetchResult result,
         CancellationToken cancellationToken)
@@ -528,6 +597,7 @@ public sealed class ArtworkSyncMirrorService
 
         var downloaded = result.Bytes!;
         await _store.WriteObjectAsync(
+            lease,
             result.Sha256!,
             downloaded,
             cancellationToken);
@@ -593,6 +663,38 @@ public sealed class ArtworkSyncMirrorService
                      .ToArray())
         {
             manifest.Failures.Remove(songId);
+        }
+    }
+
+    private static void PruneNonCatalogFailures(
+        ArtworkSyncManifest manifest,
+        IReadOnlyDictionary<string, ArtworkCatalogSource> catalog)
+    {
+        foreach (var songId in manifest.Failures.Keys
+                     .Where(songId => !catalog.ContainsKey(songId))
+                     .ToArray())
+        {
+            manifest.Failures.Remove(songId);
+        }
+    }
+
+    private bool ObjectFileExistsWithExpectedSize(
+        ArtworkSyncItem item)
+    {
+        try
+        {
+            var information = new FileInfo(
+                Path.Combine(
+                    _store.ObjectDirectory,
+                    $"{item.Sha256}.img"));
+            return information.Exists
+                && information.Length == item.Bytes;
+        }
+        catch (Exception exception)
+            when (exception is IOException
+                or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -680,6 +782,22 @@ public sealed class ArtworkSyncMirrorService
                 minRetained);
             manifest.Changes = retained;
         }
+    }
+
+    private TimeSpan GetFailureBackoff(int consecutiveFailures)
+    {
+        var interval = _options.Interval > TimeSpan.Zero
+            ? _options.Interval
+            : TimeSpan.FromMinutes(30);
+        var exponent = Math.Min(30, consecutiveFailures - 1);
+        var requestedTicks = TimeSpan.FromMinutes(1).Ticks
+            * Math.Pow(2, exponent);
+        if (requestedTicks >= interval.Ticks)
+        {
+            return interval;
+        }
+
+        return TimeSpan.FromTicks((long)requestedTicks);
     }
 
     private async Task WaitForNextPassAsync(
@@ -844,6 +962,8 @@ internal sealed record ArtworkSyncMirrorPassResult(
     internal static ArtworkSyncMirrorPassResult Disabled { get; } =
         new(0, false, false);
     internal static ArtworkSyncMirrorPassResult LockContended { get; } =
+        new(0, false, false);
+    internal static ArtworkSyncMirrorPassResult ManifestUnavailable { get; } =
         new(0, false, false);
 }
 

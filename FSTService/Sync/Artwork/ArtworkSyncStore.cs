@@ -1,4 +1,7 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 
 namespace FSTService.Sync.Artwork;
@@ -51,10 +54,16 @@ public sealed class ArtworkSyncStore
         new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan RestatInterval =
         TimeSpan.FromSeconds(5);
+    private static readonly Regex ObjectFileNamePattern =
+        new(
+            "^[0-9a-f]{64}\\.img$",
+            RegexOptions.CultureInvariant
+            | RegexOptions.NonBacktracking);
 
     private readonly object _sync = new();
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<ArtworkSyncStore> _log;
+    private readonly TimeSpan _downloadTimeout;
     private DateTimeOffset _lastRestat;
     private DateTimeOffset _knownManifestWrite;
     private long _knownManifestLength = -1;
@@ -91,11 +100,10 @@ public sealed class ArtworkSyncStore
         TemporaryDirectory = Path.Combine(RootDirectory, "tmp");
         WriterLockPath = Path.Combine(RootDirectory, ".writer.lock");
         OrphanGrace = options.OrphanGrace;
-        Directory.CreateDirectory(ObjectDirectory);
-        Directory.CreateDirectory(TemporaryDirectory);
+        _downloadTimeout = options.DownloadTimeout;
+        TryEnsureDirectories();
 
         var manifest = LoadManifest() ?? CreateManifest();
-        CaptureManifestMarker();
         _snapshot = Freeze(manifest);
         _lastRestat = _timeProvider.GetUtcNow();
     }
@@ -126,27 +134,43 @@ public sealed class ArtworkSyncStore
     }
 
     /// <summary>Returns true and opens the exclusive cross-process writer lock.</summary>
-    internal bool TryAcquireWriterLock(out IDisposable? writerLock)
+    internal bool TryAcquireWriterLock(
+        [NotNullWhen(true)] out ArtworkSyncWriterLease? lease)
     {
         try
         {
-            writerLock = new FileStream(
-                WriterLockPath,
-                FileMode.OpenOrCreate,
-                FileAccess.ReadWrite,
-                FileShare.None,
-                1,
-                FileOptions.Asynchronous);
+            Directory.CreateDirectory(RootDirectory);
+            var lockingDisabled =
+                Environment.GetEnvironmentVariable(
+                    "DOTNET_SYSTEM_IO_DISABLEFILELOCKING");
+            var enforced = !string.Equals(
+                lockingDisabled,
+                "1",
+                StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(
+                    lockingDisabled,
+                    "true",
+                    StringComparison.OrdinalIgnoreCase);
+            lease = new ArtworkSyncWriterLease(
+                this,
+                enforced,
+                new FileStream(
+                    WriterLockPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    1,
+                    FileOptions.Asynchronous));
             return true;
         }
         catch (IOException)
         {
-            writerLock = null;
+            lease = null;
             return false;
         }
         catch (UnauthorizedAccessException)
         {
-            writerLock = null;
+            lease = null;
             return false;
         }
     }
@@ -183,8 +207,11 @@ public sealed class ArtworkSyncStore
     }
 
     /// <summary>Atomically writes the manifest and swaps the public snapshot.</summary>
-    internal void CommitManifest(ArtworkSyncManifest manifest)
+    internal void CommitManifest(
+        ArtworkSyncWriterLease lease,
+        ArtworkSyncManifest manifest)
     {
+        ValidateLease(lease);
         Directory.CreateDirectory(TemporaryDirectory);
         var temporaryPath = Path.Combine(
             TemporaryDirectory,
@@ -192,12 +219,12 @@ public sealed class ArtworkSyncStore
         try
         {
             using (var stream = new FileStream(
-                       temporaryPath,
-                       FileMode.CreateNew,
-                       FileAccess.Write,
-                       FileShare.None,
-                       16 * 1024,
-                       FileOptions.Asynchronous))
+                temporaryPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                16 * 1024,
+                FileOptions.Asynchronous))
             {
                 JsonSerializer.Serialize(
                     stream,
@@ -218,46 +245,62 @@ public sealed class ArtworkSyncStore
                 CaptureManifestMarker();
             }
         }
-        finally
+        catch
         {
-            if (File.Exists(temporaryPath))
-                File.Delete(temporaryPath);
+            TryDeleteFile(temporaryPath);
+            throw;
         }
     }
 
     /// <summary>Atomically stores already-validated object bytes.</summary>
     internal async Task WriteObjectAsync(
+        ArtworkSyncWriterLease lease,
         string sha256,
         byte[] bytes,
         CancellationToken cancellationToken)
     {
+        ValidateLease(lease);
+        Directory.CreateDirectory(ObjectDirectory);
+        Directory.CreateDirectory(TemporaryDirectory);
         var destination = Path.Combine(
             ObjectDirectory,
             $"{sha256}.img");
-        if (File.Exists(destination))
+        if (ObjectMatches(
+                destination,
+                sha256,
+                bytes.LongLength))
+        {
             return;
+        }
 
         var temporaryPath = Path.Combine(
             TemporaryDirectory,
             $"{Guid.NewGuid():N}.img");
         try
         {
-            await File.WriteAllBytesAsync(
+            await using (var stream = new FileStream(
                 temporaryPath,
-                bytes,
-                cancellationToken);
-            try
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                16 * 1024,
+                FileOptions.Asynchronous))
             {
-                File.Move(temporaryPath, destination);
+                await stream.WriteAsync(
+                    bytes,
+                    cancellationToken);
+                stream.Flush(flushToDisk: true);
             }
-            catch (IOException) when (File.Exists(destination))
-            {
-            }
+
+            File.Move(
+                temporaryPath,
+                destination,
+                overwrite: true);
         }
-        finally
+        catch
         {
-            if (File.Exists(temporaryPath))
-                File.Delete(temporaryPath);
+            TryDeleteFile(temporaryPath);
+            throw;
         }
     }
 
@@ -306,10 +349,16 @@ public sealed class ArtworkSyncStore
 
     /// <summary>Deletes expired pending deletions and old stray object files.</summary>
     internal async Task CollectGarbageAsync(
+        ArtworkSyncWriterLease lease,
         ArtworkSyncManifest manifest,
         CancellationToken cancellationToken)
     {
+        ValidateLease(lease);
+        SweepTemporaryDirectory(lease);
         var now = _timeProvider.GetUtcNow();
+        var referencedByItems = manifest.Items.Values
+            .Select(item => item.Sha256)
+            .ToHashSet(StringComparer.Ordinal);
         var expired = manifest.PendingDeletes
             .Where(pair => pair.Value.RemoveNotBefore <= now)
             .Select(pair => pair.Key)
@@ -317,41 +366,189 @@ public sealed class ArtworkSyncStore
         foreach (var sha256 in expired)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (referencedByItems.Contains(sha256))
+            {
+                manifest.PendingDeletes.Remove(sha256);
+                continue;
+            }
+
             var path = Path.Combine(
                 ObjectDirectory,
                 $"{sha256}.img");
-            if (File.Exists(path))
-                File.Delete(path);
-            manifest.PendingDeletes.Remove(sha256);
+            if (TryDeleteFile(path))
+            {
+                manifest.PendingDeletes.Remove(sha256);
+            }
         }
 
-        var referenced = manifest.Items.Values
-            .Select(item => item.Sha256)
+        var referenced = referencedByItems
             .Concat(manifest.PendingDeletes.Keys)
             .ToHashSet(StringComparer.Ordinal);
-        foreach (var path in Directory.EnumerateFiles(
-                     ObjectDirectory,
-                     "*.img"))
+        if (!Directory.Exists(ObjectDirectory))
+        {
+            return;
+        }
+
+        foreach (var entry in new DirectoryInfo(ObjectDirectory)
+                     .EnumerateFileSystemInfos())
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var sha256 = Path.GetFileNameWithoutExtension(path);
-            if (referenced.Contains(sha256))
+            var isReferencedFile =
+                entry is FileInfo
+                && ObjectFileNamePattern.IsMatch(entry.Name)
+                && referenced.Contains(
+                    Path.GetFileNameWithoutExtension(entry.Name));
+            if (isReferencedFile)
+            {
                 continue;
-            if (new FileInfo(path).LastWriteTimeUtc
+            }
+
+            if (entry.LastWriteTimeUtc
                 <= (now - OrphanGrace).UtcDateTime)
             {
-                File.Delete(path);
+                if (entry is DirectoryInfo)
+                {
+                    TryDeleteDirectory(entry.FullName);
+                }
+                else
+                {
+                    TryDeleteFile(entry.FullName);
+                }
             }
         }
 
         await Task.CompletedTask;
     }
 
+    /// <summary>Removes abandoned temporary files under the writer lease.</summary>
+    internal int SweepTemporaryDirectory(
+        ArtworkSyncWriterLease lease)
+    {
+        ValidateLease(lease);
+        if (!Directory.Exists(TemporaryDirectory))
+            return 0;
+
+        var now = _timeProvider.GetUtcNow();
+        var maxAge = lease.Enforced
+            ? TimeSpan.Zero
+            : Max(
+                TimeSpan.FromHours(1),
+                _downloadTimeout > TimeSpan.FromTicks(
+                    TimeSpan.MaxValue.Ticks / 4)
+                    ? TimeSpan.MaxValue
+                    : _downloadTimeout * 4);
+        var cutoff = (now - maxAge).UtcDateTime;
+        var removed = 0;
+        foreach (var entry in new DirectoryInfo(TemporaryDirectory)
+                     .EnumerateFileSystemInfos())
+        {
+            if (!lease.Enforced
+                && entry.LastWriteTimeUtc > cutoff)
+            {
+                continue;
+            }
+
+            var deleted = entry is DirectoryInfo
+                ? TryDeleteDirectory(entry.FullName)
+                : TryDeleteFile(entry.FullName);
+            if (deleted)
+            {
+                removed++;
+            }
+        }
+
+        return removed;
+    }
+
+    /// <summary>Reloads the writer manifest without using the reader restat marker.</summary>
+    internal ArtworkSyncManifest LoadManifestForWriter(
+        ArtworkSyncWriterLease lease)
+    {
+        ValidateLease(lease);
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                ArtworkSyncManifest? manifest;
+                try
+                {
+                    using var stream = File.OpenRead(ManifestPath);
+                    manifest = JsonSerializer
+                        .Deserialize<ArtworkSyncManifest>(
+                            stream,
+                            JsonOptions);
+                }
+                catch (FileNotFoundException)
+                {
+                    manifest = CreateManifest();
+                    PublishWriterManifest(manifest);
+                    return manifest;
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    manifest = CreateManifest();
+                    PublishWriterManifest(manifest);
+                    return manifest;
+                }
+                catch (JsonException exception)
+                {
+                    _log.LogWarning(
+                        exception,
+                        "Artwork sync manifest is corrupt and will be quarantined.");
+                    QuarantineManifest();
+                    manifest = CreateManifest();
+                    PublishWriterManifest(manifest);
+                    return manifest;
+                }
+
+                if (manifest is null
+                    || manifest.FormatVersion != FormatVersion
+                    || string.IsNullOrWhiteSpace(manifest.Epoch))
+                {
+                    _log.LogWarning(
+                        "Artwork sync manifest format is invalid and will be quarantined.");
+                    QuarantineManifest();
+                    manifest = CreateManifest();
+                }
+
+                PublishWriterManifest(manifest);
+                return manifest;
+            }
+            catch (Exception exception)
+                when (exception is IOException
+                    or UnauthorizedAccessException)
+            {
+                if (attempt >= 2)
+                {
+                    throw new ArtworkManifestUnavailableException(
+                        "Artwork sync manifest could not be read by the writer.",
+                        exception);
+                }
+
+                Thread.Sleep(50);
+            }
+        }
+    }
+
+    /// <summary>Returns available storage or an unbounded value when unavailable.</summary>
+    internal long AvailableFreeBytes()
+    {
+        try
+        {
+            return new DriveInfo(RootDirectory).AvailableFreeSpace;
+        }
+        catch (Exception exception)
+            when (exception is IOException
+                or UnauthorizedAccessException
+                or ArgumentException
+                or NotSupportedException)
+        {
+            return long.MaxValue;
+        }
+    }
+
     private ArtworkSyncManifest? LoadManifest()
     {
-        if (!File.Exists(ManifestPath))
-            return null;
-
         try
         {
             using var stream = File.OpenRead(ManifestPath);
@@ -362,6 +559,7 @@ public sealed class ArtworkSyncStore
                 && manifest.FormatVersion == FormatVersion
                 && !string.IsNullOrWhiteSpace(manifest.Epoch))
             {
+                CaptureManifestMarker();
                 return manifest;
             }
 
@@ -369,13 +567,27 @@ public sealed class ArtworkSyncStore
                 "Artwork sync manifest format is invalid; a new epoch will be created.");
         }
         catch (Exception exception)
-            when (exception is IOException
-                or UnauthorizedAccessException
-                or JsonException)
+            when (exception is JsonException)
         {
             _log.LogWarning(
                 exception,
-                "Artwork sync manifest is unavailable or corrupt; a new epoch will be created.");
+                "Artwork sync manifest is corrupt; a new in-memory epoch will be created.");
+        }
+        catch (Exception exception)
+            when (exception is IOException
+                or UnauthorizedAccessException)
+        {
+            if (exception is FileNotFoundException
+                or DirectoryNotFoundException)
+            {
+                CaptureManifestMarker();
+            }
+            else
+            {
+                _log.LogWarning(
+                    exception,
+                    "Artwork sync manifest is unavailable; a previous snapshot will be retained.");
+            }
         }
 
         return null;
@@ -383,12 +595,31 @@ public sealed class ArtworkSyncStore
 
     private void RefreshFromDiskIfChanged()
     {
-        if (!File.Exists(ManifestPath))
+        DateTime lastWriteTimeUtc;
+        long length;
+        try
+        {
+            var information = new FileInfo(ManifestPath);
+            length = information.Length;
+            lastWriteTimeUtc = information.LastWriteTimeUtc;
+        }
+        catch (Exception exception)
+            when (exception is FileNotFoundException
+                or DirectoryNotFoundException)
+        {
+            CaptureManifestMarker();
             return;
+        }
+        catch (Exception exception)
+            when (exception is IOException
+                or UnauthorizedAccessException)
+        {
+            return;
+        }
 
-        var information = new FileInfo(ManifestPath);
-        if (information.LastWriteTimeUtc == _knownManifestWrite.UtcDateTime
-            && information.Length == _knownManifestLength)
+        if (lastWriteTimeUtc
+                == _knownManifestWrite.UtcDateTime
+            && length == _knownManifestLength)
         {
             return;
         }
@@ -397,22 +628,170 @@ public sealed class ArtworkSyncStore
         if (manifest is null)
             return;
         _snapshot = Freeze(manifest);
-        CaptureManifestMarker();
     }
 
     private void CaptureManifestMarker()
     {
-        if (!File.Exists(ManifestPath))
+        try
+        {
+            var information = new FileInfo(ManifestPath);
+            var length = information.Length;
+            var lastWriteTimeUtc =
+                information.LastWriteTimeUtc;
+            _knownManifestWrite = lastWriteTimeUtc;
+            _knownManifestLength = length;
+        }
+        catch (Exception exception)
+            when (exception is FileNotFoundException
+                or DirectoryNotFoundException)
         {
             _knownManifestWrite = DateTimeOffset.MinValue;
             _knownManifestLength = -1;
-            return;
         }
-
-        var information = new FileInfo(ManifestPath);
-        _knownManifestWrite = information.LastWriteTimeUtc;
-        _knownManifestLength = information.Length;
+        catch (Exception exception)
+            when (exception is IOException
+                or UnauthorizedAccessException)
+        {
+            _log.LogDebug(
+                exception,
+                "Could not refresh the artwork sync manifest marker.");
+        }
     }
+
+    private void PublishWriterManifest(ArtworkSyncManifest manifest)
+    {
+        var frozen = Freeze(manifest);
+        lock (_sync)
+        {
+            _snapshot = frozen;
+            _lastRestat = _timeProvider.GetUtcNow();
+            CaptureManifestMarker();
+        }
+    }
+
+    private void QuarantineManifest()
+    {
+        File.Move(
+            ManifestPath,
+            Path.Combine(
+                RootDirectory,
+                "manifest.corrupt.json"),
+            overwrite: true);
+    }
+
+    private void ValidateLease(ArtworkSyncWriterLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        if (!ReferenceEquals(lease.Owner, this)
+            || lease.IsDisposed)
+        {
+            throw new InvalidOperationException(
+                "Artwork sync mutation requires this store's active writer lease.");
+        }
+    }
+
+    private bool ObjectMatches(
+        string path,
+        string expectedSha256,
+        long expectedLength)
+    {
+        try
+        {
+            var information = new FileInfo(path);
+            if (!information.Exists
+                || information.Length != expectedLength)
+            {
+                return false;
+            }
+
+            using var stream = File.OpenRead(path);
+            var actual =
+                Convert.ToHexStringLower(
+                    SHA256.HashData(stream));
+            return string.Equals(
+                actual,
+                expectedSha256,
+                StringComparison.Ordinal);
+        }
+        catch (Exception exception)
+            when (exception is IOException
+                or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private bool TryDeleteFile(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                _log.LogWarning(
+                    "Could not delete artwork sync file because the path is a directory: {Path}.",
+                    path);
+                return false;
+            }
+
+            File.Delete(path);
+            return true;
+        }
+        catch (Exception exception)
+            when (exception is IOException
+                or UnauthorizedAccessException)
+        {
+            _log.LogWarning(
+                exception,
+                "Could not delete artwork sync file {Path}.",
+                path);
+            return false;
+        }
+    }
+
+    private bool TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+
+            return true;
+        }
+        catch (Exception exception)
+            when (exception is IOException
+                or UnauthorizedAccessException)
+        {
+            _log.LogWarning(
+                exception,
+                "Could not delete artwork sync directory {Path}.",
+                path);
+            return false;
+        }
+    }
+
+    private bool TryEnsureDirectories()
+    {
+        try
+        {
+            Directory.CreateDirectory(ObjectDirectory);
+            Directory.CreateDirectory(TemporaryDirectory);
+            return true;
+        }
+        catch (Exception exception)
+            when (exception is IOException
+                or UnauthorizedAccessException)
+        {
+            _log.LogWarning(
+                exception,
+                "Artwork sync storage directories are unavailable.");
+            return false;
+        }
+    }
+
+    private static TimeSpan Max(TimeSpan left, TimeSpan right) =>
+        left >= right ? left : right;
 
     private static ArtworkSyncManifest CreateManifest() =>
         new()
@@ -451,6 +830,41 @@ public sealed class ArtworkSyncStore
                 StringComparer.Ordinal),
         });
 }
+
+/// <summary>Owns the exclusive writer lock for one artwork store.</summary>
+internal sealed class ArtworkSyncWriterLease : IDisposable
+{
+    private readonly FileStream _stream;
+    private int _disposed;
+
+    internal ArtworkSyncWriterLease(
+        ArtworkSyncStore owner,
+        bool enforced,
+        FileStream stream)
+    {
+        Owner = owner;
+        Enforced = enforced;
+        _stream = stream;
+    }
+
+    internal ArtworkSyncStore Owner { get; }
+    internal bool Enforced { get; }
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _stream.Dispose();
+        }
+    }
+}
+
+/// <summary>Signals that a writer must abort because the manifest is unreadable.</summary>
+internal sealed class ArtworkManifestUnavailableException(
+    string message,
+    Exception innerException)
+    : Exception(message, innerException);
 
 internal sealed class ArtworkSyncManifest
 {

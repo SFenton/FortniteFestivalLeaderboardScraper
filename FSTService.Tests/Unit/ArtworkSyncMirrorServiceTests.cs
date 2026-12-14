@@ -114,18 +114,26 @@ public sealed class ArtworkSyncMirrorServiceTests
             "song-c",
             AlbumUrl("song-c.png"),
             Now);
-        await store.WriteObjectAsync(
-            songASha,
-            Png(1),
-            CancellationToken.None);
-        await store.WriteObjectAsync(
-            songBSha,
-            Png(2),
-            CancellationToken.None);
-        await store.WriteObjectAsync(
-            songCSha,
-            Png(3),
-            CancellationToken.None);
+        using (var lease =
+               TemporaryDirectory.AcquireLease(store))
+        {
+            await store.WriteObjectAsync(
+                lease,
+                songASha,
+                Png(1),
+                CancellationToken.None);
+            await store.WriteObjectAsync(
+                lease,
+                songBSha,
+                Png(2),
+                CancellationToken.None);
+            await store.WriteObjectAsync(
+                lease,
+                songCSha,
+                Png(3),
+                CancellationToken.None);
+        }
+
         var http = new RecordingHandler(
             () => Response(
                 HttpStatusCode.OK,
@@ -191,10 +199,16 @@ public sealed class ArtworkSyncMirrorServiceTests
             "song-a",
             AlbumUrl("song-a.png"),
             Now - TimeSpan.FromDays(1));
-        await store.WriteObjectAsync(
-            sha256,
-            Png(1),
-            CancellationToken.None);
+        using (var lease =
+               TemporaryDirectory.AcquireLease(store))
+        {
+            await store.WriteObjectAsync(
+                lease,
+                sha256,
+                Png(1),
+                CancellationToken.None);
+        }
+
         var mirror = CreateMirror(
             [Song(
                 "song-a",
@@ -219,6 +233,360 @@ public sealed class ArtworkSyncMirrorServiceTests
         Assert.True(
             store.GetSnapshot().Failures["song-a"].NextRetryAt
             > Now);
+    }
+
+    [Fact]
+    public async Task Reconcile_aborted_pass_still_collects_garbage()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var options = new ArtworkSyncOptions
+        {
+            OrphanGrace = TimeSpan.FromHours(1),
+        };
+        var store = temp.CreateStore(options, time);
+        var orphanSha = new string('c', 64);
+        var orphanPath = Path.Combine(
+            store.ObjectDirectory,
+            $"{orphanSha}.img");
+        await File.WriteAllBytesAsync(orphanPath, Png(9));
+        File.SetLastWriteTimeUtc(
+            orphanPath,
+            Now.AddHours(-2).UtcDateTime);
+        var http = new RecordingHandler(
+            () => Response(
+                HttpStatusCode.TooManyRequests,
+                []));
+        var mirror = CreateMirror(
+            [Song(
+                "song-a",
+                AlbumUrl("song-a.png"),
+                Now.UtcDateTime)],
+            store,
+            http,
+            time,
+            options);
+
+        var pass = await mirror.ReconcileOnceAsync(
+            CancellationToken.None);
+
+        Assert.True(pass.Aborted);
+        Assert.False(File.Exists(orphanPath));
+        Assert.False(store.GetSnapshot().InitialPassComplete);
+        Assert.True(
+            store.GetSnapshot().Failures.ContainsKey("song-a"));
+    }
+
+    [Fact]
+    public async Task Reconcile_low_disk_skips_download_but_runs_gc_and_commit()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var options = new ArtworkSyncOptions
+        {
+            MinFreeBytes = long.MaxValue,
+            OrphanGrace = TimeSpan.FromHours(1),
+        };
+        var store = temp.CreateStore(options, time);
+        var orphanSha = new string('d', 64);
+        var orphanPath = Path.Combine(
+            store.ObjectDirectory,
+            $"{orphanSha}.img");
+        await File.WriteAllBytesAsync(orphanPath, Png(8));
+        File.SetLastWriteTimeUtc(
+            orphanPath,
+            Now.AddHours(-2).UtcDateTime);
+        var http = new RecordingHandler(
+            () => throw new Xunit.Sdk.XunitException(
+                "Low-disk reconciliation must not download."));
+        var mirror = CreateMirror(
+            [Song(
+                "song-a",
+                AlbumUrl("song-a.png"),
+                Now.UtcDateTime)],
+            store,
+            http,
+            time,
+            options);
+
+        var pass = await mirror.ReconcileOnceAsync(
+            CancellationToken.None);
+
+        Assert.False(pass.Aborted);
+        Assert.Equal(0, http.RequestCount);
+        Assert.False(File.Exists(orphanPath));
+        Assert.True(store.GetSnapshot().InitialPassComplete);
+        Assert.Equal(1, store.GetSnapshot().CatalogCount);
+        Assert.True(File.Exists(store.ManifestPath));
+    }
+
+    [Theory]
+    [InlineData("new")]
+    [InlineData("url-changed")]
+    [InlineData("missing-object")]
+    public async Task Reconcile_future_failure_backoff_applies_across_fetch_shapes(
+        string shape)
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var options = new ArtworkSyncOptions();
+        var store = temp.CreateStore(options, time);
+        var sourceUrl = AlbumUrl("new.png");
+        var manifest = store.CloneManifest();
+        if (shape != "new")
+        {
+            var sha256 = new string('e', 64);
+            manifest.Items["song-a"] = new ArtworkSyncItem
+            {
+                SongId = "song-a",
+                Raw = "old.png",
+                SourceUrl = shape == "url-changed"
+                    ? AlbumUrl("old.png")
+                    : sourceUrl,
+                Sha256 = sha256,
+                Bytes = Png(1).LongLength,
+                ContentType = "image/png",
+                SourceLastModified = Now,
+                VerifiedAt = Now,
+            };
+            if (shape == "url-changed")
+            {
+                await File.WriteAllBytesAsync(
+                    Path.Combine(
+                        store.ObjectDirectory,
+                        $"{sha256}.img"),
+                    Png(1));
+            }
+        }
+
+        manifest.Failures["song-a"] =
+            new ArtworkSyncFailure
+            {
+                Failures = 1,
+                NextRetryAt = Now.AddHours(1),
+                SourceUrl = sourceUrl,
+            };
+        using (var lease =
+               TemporaryDirectory.AcquireLease(store))
+        {
+            store.CommitManifest(lease, manifest);
+        }
+
+        var http = new RecordingHandler(
+            () => throw new Xunit.Sdk.XunitException(
+                "Future same-URL failure must suppress the fetch."));
+        var mirror = CreateMirror(
+            [Song("song-a", sourceUrl, Now.UtcDateTime)],
+            store,
+            http,
+            time,
+            options);
+
+        await mirror.ReconcileOnceAsync(
+            CancellationToken.None);
+
+        Assert.Equal(0, http.RequestCount);
+        Assert.True(
+            store.GetSnapshot().Failures.ContainsKey("song-a"));
+    }
+
+    [Fact]
+    public async Task Reconcile_changed_url_retries_immediately_after_old_url_failure()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var options = new ArtworkSyncOptions();
+        var store = temp.CreateStore(options, time);
+        var oldSha = SeedExistingItem(
+            store,
+            "song-a",
+            AlbumUrl("old.png"),
+            Now);
+        using (var lease =
+               TemporaryDirectory.AcquireLease(store))
+        {
+            await store.WriteObjectAsync(
+                lease,
+                oldSha,
+                Png(1),
+                CancellationToken.None);
+            var manifest = store.CloneManifest();
+            manifest.Failures["song-a"] =
+                new ArtworkSyncFailure
+                {
+                    Failures = 1,
+                    NextRetryAt = Now.AddHours(1),
+                    SourceUrl = AlbumUrl("old.png"),
+                };
+            store.CommitManifest(lease, manifest);
+        }
+
+        var http = new RecordingHandler(
+            () => Response(
+                HttpStatusCode.OK,
+                Png(2)));
+        var mirror = CreateMirror(
+            [Song(
+                "song-a",
+                AlbumUrl("new.png"),
+                Now.UtcDateTime)],
+            store,
+            http,
+            time,
+            options);
+
+        await mirror.ReconcileOnceAsync(
+            CancellationToken.None);
+
+        Assert.Equal(1, http.RequestCount);
+        Assert.Equal(
+            AlbumUrl("new.png"),
+            store.GetSnapshot().Items["song-a"].SourceUrl);
+        Assert.Empty(store.GetSnapshot().Failures);
+    }
+
+    [Fact]
+    public async Task Reconcile_repairs_truncated_existing_object()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var options = new ArtworkSyncOptions();
+        var store = temp.CreateStore(options, time);
+        var payload = Png(7);
+        var sha256 = Convert.ToHexStringLower(
+            SHA256.HashData(payload));
+        var manifest = store.CloneManifest();
+        manifest.Items["song-a"] = new ArtworkSyncItem
+        {
+            SongId = "song-a",
+            Raw = "song-a.png",
+            SourceUrl = AlbumUrl("song-a.png"),
+            Sha256 = sha256,
+            Bytes = payload.LongLength,
+            ContentType = "image/png",
+            SourceLastModified = Now,
+            VerifiedAt = Now,
+        };
+        using (var lease =
+               TemporaryDirectory.AcquireLease(store))
+        {
+            store.CommitManifest(lease, manifest);
+        }
+
+        var objectPath = Path.Combine(
+            store.ObjectDirectory,
+            $"{sha256}.img");
+        await File.WriteAllBytesAsync(
+            objectPath,
+            payload[..4]);
+        var http = new RecordingHandler(
+            () => Response(
+                HttpStatusCode.OK,
+                payload));
+        var mirror = CreateMirror(
+            [Song(
+                "song-a",
+                AlbumUrl("song-a.png"),
+                Now.UtcDateTime)],
+            store,
+            http,
+            time,
+            options);
+
+        await mirror.ReconcileOnceAsync(
+            CancellationToken.None);
+
+        Assert.Equal(1, http.RequestCount);
+        Assert.Equal(
+            payload,
+            await File.ReadAllBytesAsync(objectPath));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_keeps_running_after_pass_exception()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var reachedRetry = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var providerCalls = 0;
+        var options = new ArtworkSyncOptions
+        {
+            InitialDelay = TimeSpan.Zero,
+            Interval = TimeSpan.FromMilliseconds(5),
+            MinFreeBytes = 0,
+        };
+        var store = temp.CreateStore(options, time);
+        var mirror = CreateMirror(
+            () =>
+            {
+                if (Interlocked.Increment(ref providerCalls) == 1)
+                {
+                    throw new IOException("transient catalog read");
+                }
+
+                reachedRetry.TrySetResult();
+                return [];
+            },
+            store,
+            new RecordingHandler(
+                () => throw new Xunit.Sdk.XunitException(
+                    "Empty catalog must not download.")),
+            time,
+            options);
+
+        await mirror.StartAsync(CancellationToken.None);
+        try
+        {
+            await reachedRetry.Task.WaitAsync(
+                TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await mirror.StopAsync(CancellationToken.None);
+        }
+
+        Assert.True(providerCalls >= 2);
+        Assert.True(store.GetSnapshot().InitialPassComplete);
+    }
+
+    [Fact]
+    public async Task Reconcile_lock_contention_does_not_sweep_or_commit()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var store = temp.CreateStore(
+            new ArtworkSyncOptions(),
+            time);
+        var staleTemporaryPath = Path.Combine(
+            store.TemporaryDirectory,
+            "in-flight.tmp");
+        await File.WriteAllTextAsync(
+            staleTemporaryPath,
+            "keep");
+        using var held =
+            TemporaryDirectory.AcquireLease(store);
+        var http = new RecordingHandler(
+            () => throw new Xunit.Sdk.XunitException(
+                "Lock contention must happen before catalog or network work."));
+        var mirror = CreateMirror(
+            [Song(
+                "song-a",
+                AlbumUrl("song-a.png"),
+                Now.UtcDateTime)],
+            store,
+            http,
+            time);
+
+        var pass = await mirror.ReconcileOnceAsync(
+            CancellationToken.None);
+
+        Assert.Equal(
+            ArtworkSyncMirrorPassResult.LockContended,
+            pass);
+        Assert.True(File.Exists(staleTemporaryPath));
+        Assert.False(File.Exists(store.ManifestPath));
+        Assert.Equal(0, http.RequestCount);
     }
 
     [Theory]
@@ -251,6 +619,24 @@ public sealed class ArtworkSyncMirrorServiceTests
         ArtworkSyncOptions? options = null) =>
         new(
             () => catalog,
+            startup: null,
+            store,
+            new HttpClient(handler),
+            options ?? new ArtworkSyncOptions
+            {
+                BatchCommitSize = 1,
+            },
+            NullLogger<ArtworkSyncMirrorService>.Instance,
+            time);
+
+    private static ArtworkSyncMirrorService CreateMirror(
+        Func<IReadOnlyList<Song>> catalogProvider,
+        ArtworkSyncStore store,
+        HttpMessageHandler handler,
+        FakeTimeProvider time,
+        ArtworkSyncOptions? options = null) =>
+        new(
+            catalogProvider,
             startup: null,
             store,
             new HttpClient(handler),
@@ -298,7 +684,7 @@ public sealed class ArtworkSyncMirrorServiceTests
                 : "song-b.png",
             SourceUrl = sourceUrl,
             Sha256 = sha256,
-            Bytes = 8,
+            Bytes = Png(1).LongLength,
             ContentType = "image/png",
             SourceLastModified = verifiedAt,
             VerifiedAt = verifiedAt,
@@ -306,7 +692,9 @@ public sealed class ArtworkSyncMirrorServiceTests
         manifest.Items[songId] = item;
         manifest.CatalogCount++;
         manifest.InitialPassComplete = true;
-        store.CommitManifest(manifest);
+        using var lease =
+            TemporaryDirectory.AcquireLease(store);
+        store.CommitManifest(lease, manifest);
         return sha256;
     }
 

@@ -177,7 +177,8 @@ public sealed class SyncVersionRouterTests
                 DateTimeOffset.UnixEpoch),
         ];
         manifest.InitialPassComplete = true;
-        store.CommitManifest(manifest);
+        using var lease = TemporaryDirectory.AcquireLease(store);
+        store.CommitManifest(lease, manifest);
     }
 
     internal static AppVersion Parse(string text)
@@ -231,6 +232,14 @@ internal sealed class TemporaryDirectory : IDisposable
             NullLogger<ArtworkSyncStore>.Instance,
             time ?? new FakeTimeProvider(
                 DateTimeOffset.UtcNow));
+
+    public static ArtworkSyncWriterLease AcquireLease(
+        ArtworkSyncStore store)
+    {
+        Assert.True(
+            store.TryAcquireWriterLock(out var lease));
+        return lease!;
+    }
 
     public void Dispose()
     {

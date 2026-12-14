@@ -167,10 +167,16 @@ public sealed class SyncEndpointsTests
         var store = temp.CreateStore();
         var sha256 = new string('a', 64);
         var bytes = new byte[] { 0x89, 0x50, 0x4E, 0x47 };
-        await store.WriteObjectAsync(
-            sha256,
-            bytes,
-            CancellationToken.None);
+        using (var lease =
+               TemporaryDirectory.AcquireLease(store))
+        {
+            await store.WriteObjectAsync(
+                lease,
+                sha256,
+                bytes,
+                CancellationToken.None);
+        }
+
         SyncVersionRouterTests.SeedItem(store, "song-a");
         var first = CreateContext();
 

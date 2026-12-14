@@ -90,6 +90,7 @@ or `FrontendOnly` mode. Persistent state is isolated below
 | `Interval` / `InitialDelay` | `00:30:00` / `00:00:30` | Periodic reconciliation and startup delay after readiness |
 | `OrphanGrace` / `RevalidateInterval` | `7.00:00:00` / `7.00:00:00` | Deletion grace and object revalidation window |
 | `MaxBytes` | `8388608` | Maximum streamed object size |
+| `MinFreeBytes` | `1073741824` | Minimum available storage before downloads pause; cleanup and manifest maintenance continue |
 | `MaxChangeEntries` / `ChangeRetention` | `5000` / `30.00:00:00` | Delta compaction bounds |
 | `BatchCommitSize` | `25` | Manifest commit interval during downloads |
 | `AllowedSourceHosts` | `cdn2.unrealengine.com` | HTTPS host allowlist |

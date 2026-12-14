@@ -36,7 +36,20 @@ State is filesystem-only under
 `objects/<sha256>.img` files, temporary writes, and an exclusive
 `.writer.lock`. Revision changes and delta retention are bounded by
 `Scraper:ArtworkSync`; removed objects remain downloadable for seven days
-before garbage collection. A catalog collapse below 50% suppresses removals.
+before garbage collection. Every mutating pass owns the writer lease, reloads
+the manifest from disk, sweeps abandoned temporary entries, and runs garbage
+collection even when a provider pass is rate-limited. Corrupt manifests are
+quarantined as `manifest.corrupt.json`; transient I/O failures abort that pass
+without committing a replacement epoch. Pending deletes survive a failed
+unlink for the next cleanup pass, and live item hashes are never deleted.
+A catalog collapse below 50% suppresses removals.
+
+The mirror pauses downloads when available filesystem space falls below
+`Scraper:ArtworkSync:MinFreeBytes`, while retaining cleanup and manifest
+maintenance. Existing image files are verified by length and SHA-256 and are
+rewritten atomically when truncated or mismatched. Unexpected pass exceptions
+are logged and retried with capped exponential backoff without terminating the
+hosted mirror.
 
 Downloads are HTTPS-only and host-allowlisted, never follow redirects, reject
 unsupported magic bytes and objects larger than 8 MiB, and use the hash of the

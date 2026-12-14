@@ -18,6 +18,7 @@ public sealed class ArtworkSyncOptions
     public TimeSpan RevalidateInterval { get; set; } =
         TimeSpan.FromDays(7);
     public long MaxBytes { get; set; } = 8_388_608;
+    public long MinFreeBytes { get; set; } = 1_073_741_824;
     public int MaxChangeEntries { get; set; } = 5_000;
     public TimeSpan ChangeRetention { get; set; } =
         TimeSpan.FromDays(30);
