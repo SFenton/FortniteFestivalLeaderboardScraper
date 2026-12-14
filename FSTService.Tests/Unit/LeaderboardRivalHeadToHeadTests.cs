@@ -1,3 +1,4 @@
+using FSTService.Api;
 using FSTService.Persistence;
 using FSTService.Scraping;
 
@@ -5,6 +6,54 @@ namespace FSTService.Tests.Unit;
 
 public sealed class LeaderboardRivalHeadToHeadTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ComputeHeadToHeadFromProfiles_UsesPublishedScopeOnlyWhenRequested(
+        bool usePublishedReadScope)
+    {
+        var observedScope = false;
+
+        LeaderboardRivalsCalculator.ComputeHeadToHeadFromProfiles(
+            "user_a",
+            "rival_b",
+            "Solo_Guitar",
+            "totalscore",
+            usePublishedReadScope,
+            () =>
+            {
+                observedScope =
+                    InstrumentDatabase.IsPublishedSoloReadScopeActive;
+                return new Dictionary<
+                    string,
+                    List<PlayerScoreDto>>(
+                    StringComparer.OrdinalIgnoreCase);
+            });
+
+        Assert.Equal(usePublishedReadScope, observedScope);
+        Assert.False(
+            InstrumentDatabase.IsPublishedSoloReadScopeActive);
+    }
+
+    [Fact]
+    public void LeaderboardRivalDetail_UsesPublishedScopeOnlyWhileCacheIsFrozen()
+    {
+        using var cache = new ResponseCacheService(
+            TimeSpan.FromMinutes(5));
+
+        Assert.False(
+            ApiEndpoints
+                .ShouldUsePublishedLeaderboardRivalReadScope(
+                    cache));
+
+        cache.Freeze();
+
+        Assert.True(
+            ApiEndpoints
+                .ShouldUsePublishedLeaderboardRivalReadScope(
+                    cache));
+    }
+
     [Fact]
     public void BuildHeadToHeadResult_ComputesSharedSamplesAndGapsWithApiRankFallbackAndCaps()
     {

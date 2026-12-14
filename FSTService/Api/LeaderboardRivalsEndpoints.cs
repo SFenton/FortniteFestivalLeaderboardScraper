@@ -127,11 +127,13 @@ public static partial class ApiEndpoints
                 if (frozenMiss is not null) return frozenMiss;
             }
 
-            var headToHead = leaderboardRivalsCalculator.ComputeHeadToHeadFromPublished(
+            var headToHead = leaderboardRivalsCalculator.ComputeHeadToHead(
                 accountId,
                 rivalId,
                 instrument,
-                effectiveRankBy);
+                effectiveRankBy,
+                usePublishedReadScope:
+                    ShouldUsePublishedLeaderboardRivalReadScope(cache));
             var samples = headToHead.Samples;
             var rivalName = metaDb.GetDisplayName(rivalId);
 
@@ -212,6 +214,9 @@ public static partial class ApiEndpoints
         .RequireRateLimiting("protected")
         .RequireAuthorization();
     }
+
+    internal static bool ShouldUsePublishedLeaderboardRivalReadScope(
+        ResponseCacheService cache) => cache.IsFrozen;
 
     private static object MapRival(LeaderboardRivalRow r, Dictionary<string, string> names)
     {

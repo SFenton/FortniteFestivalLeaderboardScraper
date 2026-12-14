@@ -80,13 +80,56 @@ public sealed class LeaderboardRivalsCalculator
             string userId,
             string rivalId,
             string instrument,
-            string rankMethod)
+            string rankMethod) =>
+        ComputeHeadToHead(
+            userId,
+            rivalId,
+            instrument,
+            rankMethod,
+            usePublishedReadScope: true);
+
+    /// <summary>
+    /// Computes head-to-head song comparisons and gaps using live sources unless
+    /// a frozen cache requires the committed publication's solo source map.
+    /// </summary>
+    /// <param name="userId">Requesting player's Epic account ID.</param>
+    /// <param name="rivalId">Rival player's Epic account ID.</param>
+    /// <param name="instrument">Canonical instrument identifier.</param>
+    /// <param name="rankMethod">Rank method echoed on produced sample rows.</param>
+    /// <param name="usePublishedReadScope">Whether to pin reads to the committed publication.</param>
+    /// <returns>Shared song samples and per-direction song gaps.</returns>
+    public LeaderboardRivalHeadToHeadResult ComputeHeadToHead(
+        string userId,
+        string rivalId,
+        string instrument,
+        string rankMethod,
+        bool usePublishedReadScope)
     {
-        using var published = InstrumentDatabase
-            .BeginPublishedSoloReadScope();
         var db = _persistence.GetOrCreateInstrumentDb(instrument);
-        var profiles = db.GetCurrentStatePlayerScoresForAccounts(
-            [userId, rivalId]);
+        return ComputeHeadToHeadFromProfiles(
+            userId,
+            rivalId,
+            instrument,
+            rankMethod,
+            usePublishedReadScope,
+            () => db.GetCurrentStatePlayerScoresForAccounts(
+                [userId, rivalId]));
+    }
+
+    internal static LeaderboardRivalHeadToHeadResult
+        ComputeHeadToHeadFromProfiles(
+            string userId,
+            string rivalId,
+            string instrument,
+            string rankMethod,
+            bool usePublishedReadScope,
+            Func<Dictionary<string, List<PlayerScoreDto>>>
+                readProfiles)
+    {
+        using var published = usePublishedReadScope
+            ? InstrumentDatabase.BeginPublishedSoloReadScope()
+            : null;
+        var profiles = readProfiles();
         var userScores = profiles.TryGetValue(userId, out var uScores)
             ? uScores
             : [];
