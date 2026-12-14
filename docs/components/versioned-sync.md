@@ -6,6 +6,8 @@ last_verified_commit: b8112bcc
 sources:
   - FSTService/Sync/
   - FSTService/Api/SyncEndpoints.cs
+  - FSTService/Api/PublicationChangeMonitorService.cs
+  - FSTService/Scraping/ItemShopService.cs
   - FSTService/SongCatalogRefreshWorker.cs
   - FSTService/HostedWorkerMode.cs
   - FSTService/Program.cs
@@ -22,10 +24,12 @@ domain's independent epoch and revision. Invalid cursors cause a clean reset
 instead of a client-visible parse error.
 
 The artwork mirror is hosted only in `ApiOnly` and `FrontendOnly` roles and
-starts after persisted catalog initialization. Catalog refresh wakes the mirror
-on additions, changes, and removals, while the periodic loop remains the
-recovery path. Full-worker, registration-worker, strict one-shot, and sticky
-read-only roles register no mirror.
+starts after persisted catalog initialization. Catalog refresh
+(`SongCatalogRefreshWorker`), unmatched-track shop catalog refreshes
+(`ItemShopService`), and publication advances
+(`PublicationChangeMonitorService`) all wake the mirror non-blockingly, while
+the periodic loop remains the recovery path. Full-worker, registration-worker,
+strict one-shot, and sticky read-only roles register no mirror.
 
 State is filesystem-only under
 `Scraper:DataDirectory/sync/artwork/`: an atomic `manifest.json`, immutable

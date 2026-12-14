@@ -908,7 +908,8 @@ builder.Services.AddSingleton<ItemShopService>(sp =>
             sp.GetRequiredService<FestivalService>(),
             sp.GetRequiredService<IMetaDatabase>(),
             sp.GetRequiredService<ImprovementNotificationService>(),
-            sp.GetRequiredService<ILogger<ItemShopService>>())
+            sp.GetRequiredService<ILogger<ItemShopService>>(),
+            sp.GetService<IArtworkSyncMirrorTrigger>())
         : throw new InvalidOperationException());
 
 

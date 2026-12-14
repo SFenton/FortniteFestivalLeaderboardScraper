@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using FortniteFestival.Core.Services;
 using FSTService.Api;
 using FSTService.Persistence;
+using FSTService.Sync.Artwork;
 
 namespace FSTService.Scraping;
 
@@ -68,6 +69,7 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
     private readonly FestivalService _festivalService;
     private readonly IMetaDatabase _metaDb;
     private readonly ImprovementNotificationService? _improvementNotifications;
+    private readonly IArtworkSyncMirrorTrigger? _artworkSyncMirror;
     private readonly ILogger<ItemShopService> _log;
     private NotificationService? _notifications;
     private FSTService.Api.ShopCacheService? _shopCache;
@@ -116,13 +118,15 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
         FestivalService festivalService,
         IMetaDatabase metaDb,
         ImprovementNotificationService? improvementNotifications,
-        ILogger<ItemShopService> log)
+        ILogger<ItemShopService> log,
+        IArtworkSyncMirrorTrigger? artworkSyncMirror = null)
     {
         _http = http;
         _festivalService = festivalService;
         _metaDb = metaDb;
         _improvementNotifications = improvementNotifications;
         _log = log;
+        _artworkSyncMirror = artworkSyncMirror;
     }
 
     public ItemShopService(
@@ -284,8 +288,15 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
                 "{Unmatched} shop tracks unmatched. Syncing song catalog...",
                 unmatchedCount);
 
+            var previousMatchedCount = matchedEntries.Count;
+            var previousSongCount = _festivalService.Songs.Count;
             await _festivalService.SyncSongsAsync();
             matchedEntries = MatchEntriesToSongs(entries);
+            if (_festivalService.Songs.Count != previousSongCount
+                || matchedEntries.Count > previousMatchedCount)
+            {
+                _artworkSyncMirror?.TriggerReconcile();
+            }
 
             var stillUnmatched = entries.Count - matchedEntries.Count;
             if (stillUnmatched > 0)
