@@ -187,6 +187,34 @@ export type SongsResponse = {
   songs: ServerSong[];
 };
 
+export type ArtworkSyncItem = {
+  songId: string;
+  raw: string;
+  sha256: string;
+  bytes: number;
+  contentType: string;
+  url: string;
+};
+
+export type ArtworkSyncDomain = {
+  schemaVersion: number;
+  status: 'ready' | 'partial' | 'unavailable';
+  totalCount: number;
+  readyCount: number;
+  reset: boolean;
+  items: ArtworkSyncItem[];
+  removed: string[];
+};
+
+export type SyncResponse = {
+  syncVersion: number;
+  appVersion: string;
+  cursor: string;
+  domains: {
+    artwork: ArtworkSyncDomain;
+  } & Record<string, object>;
+};
+
 export type MemberScoreFilterResponse = {
   count: number;
   songIds: string[];

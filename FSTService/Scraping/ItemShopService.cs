@@ -1049,7 +1049,7 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
                 songId,
                 (song.track.tt ?? entry.Title).Trim(),
                 (song.track.an ?? "Unknown Artist").Trim(),
-                TrimAlbumArt(song.track.au),
+                AlbumArtUrl.Trim(song.track.au),
                 BuildServiceNotificationSourceKey(entry, detectedAtUtc),
                 entry.InDate));
         }
@@ -1160,11 +1160,6 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
         => entry.InDate is { } inDate
             ? $"in:{inDate.ToUniversalTime():O}"
             : $"detected-day:{detectedAtUtc:yyyy-MM-dd}";
-
-    private static string? TrimAlbumArt(string? url)
-        => url is not null && url.StartsWith(ApiEndpoints.AlbumArtPrefix, StringComparison.Ordinal)
-            ? url[ApiEndpoints.AlbumArtPrefix.Length..]
-            : url;
 
     public void Dispose()
     {

@@ -399,6 +399,8 @@ public sealed class ApiPublicationClassificationTests
         new(HttpMethods.Get, "/api/status"),
         new(HttpMethods.Get, "/api/version"),
         new(HttpMethods.Get, "/api/songs"),
+        new(HttpMethods.Get, "/api/sync"),
+        new(HttpMethods.Get, "/api/sync/artwork/{sha256}"),
         new(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}"),
         new(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}/data"),
         new(HttpMethods.Get, "/api/songs/incoming"),

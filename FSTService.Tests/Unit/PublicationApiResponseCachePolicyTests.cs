@@ -133,6 +133,21 @@ public sealed class PublicationApiResponseCachePolicyTests
     }
 
     [Theory]
+    [InlineData("/api/sync")]
+    [InlineData("/api/sync?appVersion=1.0&cursor=s1.invalid")]
+    [InlineData("/api/sync/artwork/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    public void Sync_routes_are_excluded_from_publication_response_cache(
+        string target)
+    {
+        var context = Context(target);
+
+        Assert.False(
+            PublicApiResponseCachePolicy.TryCreateRequestPlan(
+                context,
+                out _));
+    }
+
+    [Theory]
     [InlineData("/api/rankings/overview?pageSize=51")]
     [InlineData("/api/rankings/overview?pageSize=11")]
     [InlineData("/api/rankings/overview?pageSize=invalid")]

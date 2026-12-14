@@ -89,8 +89,27 @@ public class HostedWorkerModeResolverTests
         Assert.False(plan.RegisterPublicationChangeMonitor);
         Assert.False(plan.RegisterSongCatalogRefresh);
         Assert.False(plan.RegisterAutomaticPathGeneration);
+        Assert.False(plan.RegisterArtworkSyncMirror);
         Assert.False(plan.RegisterRegistrationBackfill);
         Assert.False(plan.RegisterFullWorkerServices);
+    }
+
+    [Theory]
+    [InlineData((int)HostedWorkerMode.FullWorker, false)]
+    [InlineData((int)HostedWorkerMode.ApiOnly, true)]
+    [InlineData((int)HostedWorkerMode.FrontendOnly, true)]
+    [InlineData((int)HostedWorkerMode.RegistrationSyncWorker, false)]
+    public void ResolveHostedServicePlan_hosts_artwork_only_on_read_services(
+        int modeValue,
+        bool expected)
+    {
+        var plan = HostedWorkerModeResolver.ResolveHostedServicePlan(
+            (HostedWorkerMode)modeValue,
+            rolloutReadOnlyStartup: false,
+            runOnceRequested: false,
+            backfillOnlyRequested: false);
+
+        Assert.Equal(expected, plan.RegisterArtworkSyncMirror);
     }
 
     [Theory]

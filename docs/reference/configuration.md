@@ -10,6 +10,7 @@ sources:
   - FSTService/Scraping/PiaRegionRotator.cs
   - FSTService/Scraping/ProxyPool.cs
   - FSTService/SongCatalogRefreshWorker.cs
+  - FSTService/Sync/
   - FSTService/Scraping/ItemShopService.cs
   - FSTService/StartupInitializer.cs
   - FSTService/Scraping/PathGenerationModels.cs
@@ -61,6 +62,7 @@ overrides intentionally diverge between the public service and mutation worker.
 | Section | Scope |
 |---|---|
 | `Scraper` | hosting mode, schedule, concurrency, phases, catalog/path work, proxy pool |
+| `Scraper:ArtworkSync` | API-owned versioned artwork mirror, source allowlist, bounded downloads, retry and retention policy |
 | `Features` | persistence/publication rollout, App Manual, and in-app feedback |
 | `ClientTelemetry` | bounded browser interaction diagnostics |
 | `Feedback` | in-app bug report/feature request GitHub target, limits, and media conversion ([In-app feedback](../components/in-app-feedback.md)) |
@@ -73,6 +75,24 @@ overrides intentionally diverge between the public service and mutation worker.
 | `Api` | API key and allowed origins |
 | `ConnectionStrings` | PostgreSQL |
 | `Kestrel` | HTTP listener |
+
+## Artwork sync
+
+Artwork sync is bound from `Scraper:ArtworkSync` and runs only in `ApiOnly`
+or `FrontendOnly` mode. Persistent state is isolated below
+`Scraper:DataDirectory/sync/artwork/`.
+
+| Key | Default | Effect |
+|---|---:|---|
+| `Enabled` | `true` | Disable the mirror and advertise `unavailable` |
+| `MaxConcurrency` | `3` | Maximum concurrent artwork downloads |
+| `DownloadTimeout` | `00:00:30` | Per-request timeout |
+| `Interval` / `InitialDelay` | `00:30:00` / `00:00:30` | Periodic reconciliation and startup delay after readiness |
+| `OrphanGrace` / `RevalidateInterval` | `7.00:00:00` / `7.00:00:00` | Deletion grace and object revalidation window |
+| `MaxBytes` | `8388608` | Maximum streamed object size |
+| `MaxChangeEntries` / `ChangeRetention` | `5000` / `30.00:00:00` | Delta compaction bounds |
+| `BatchCommitSize` | `25` | Manifest commit interval during downloads |
+| `AllowedSourceHosts` | `cdn2.unrealengine.com` | HTTPS host allowlist |
 
 ## Worker shutdown
 

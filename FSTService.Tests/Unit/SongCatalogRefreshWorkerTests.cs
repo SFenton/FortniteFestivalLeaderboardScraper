@@ -4,6 +4,7 @@ using FortniteFestival.Core;
 using FortniteFestival.Core.Persistence;
 using FortniteFestival.Core.Services;
 using FSTService.Persistence;
+using FSTService.Sync.Artwork;
 using FSTService.Tests.Helpers;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Extensions.Logging;
@@ -32,6 +33,7 @@ public sealed class SongCatalogRefreshWorkerTests
             CreateProviderClient());
         await service.InitializePersistedStateOnlyAsync();
         var trigger = new TestAutomaticPathGenerationTrigger();
+        var artworkTrigger = new TestArtworkSyncMirrorTrigger();
         var worker = new SongCatalogRefreshWorker(
             service,
             null!,
@@ -47,12 +49,31 @@ public sealed class SongCatalogRefreshWorkerTests
             }),
             Options.Create(new JsonOptions()),
             new TestLogger<SongCatalogRefreshWorker>(),
-            trigger);
+            trigger,
+            artworkTrigger);
 
         await worker.RefreshCatalogAsync(CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Equal(1, trigger.TriggerCount);
+        Assert.Equal(1, artworkTrigger.TriggerCount);
+    }
+
+    [Fact]
+    public void Removed_only_catalog_change_wakes_artwork_mirror()
+    {
+        Assert.True(
+            SongCatalogRefreshWorker
+                .ShouldTriggerArtworkMirror(
+                    added: 0,
+                    changed: 0,
+                    removed: 1));
+        Assert.False(
+            SongCatalogRefreshWorker
+                .ShouldTriggerArtworkMirror(
+                    added: 0,
+                    changed: 0,
+                    removed: 0));
     }
 
     [Fact]
@@ -213,14 +234,16 @@ public sealed class SongCatalogRefreshWorkerTests
             },
         };
 
-    private static HttpClient CreateProviderClient() =>
-        new(new ProviderHandler())
+    private static HttpClient CreateProviderClient(
+        string? response = null) =>
+        new(new ProviderHandler(response))
         {
             BaseAddress = new Uri(
                 "https://fortnitecontent-website-prod07.ol.epicgames.com"),
         };
 
-    private sealed class ProviderHandler : HttpMessageHandler
+    private sealed class ProviderHandler(
+        string? response = null) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -228,6 +251,7 @@ public sealed class SongCatalogRefreshWorkerTests
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(
+                    response ??
                     """
                     {
                       "song-a": {
@@ -310,5 +334,13 @@ public sealed class SongCatalogRefreshWorkerTests
         public int TriggerCount { get; private set; }
 
         public void TriggerSweep() => TriggerCount++;
+    }
+
+    private sealed class TestArtworkSyncMirrorTrigger
+        : IArtworkSyncMirrorTrigger
+    {
+        public int TriggerCount { get; private set; }
+
+        public void TriggerReconcile() => TriggerCount++;
     }
 }

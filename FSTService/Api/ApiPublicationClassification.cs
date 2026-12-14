@@ -151,6 +151,8 @@ public static class ApiPublicationRouteCatalog
         Operational(HttpMethods.Get, "/api/status", "Reports protected live scrape and storage status."),
         Operational(HttpMethods.Get, "/api/version", "Reports immutable service build metadata."),
         Operational(HttpMethods.Get, "/api/songs", "Serves the live song catalog, metadata, scores, and generated path state."),
+        Operational(HttpMethods.Get, "/api/sync", "Serves version-routed client synchronization manifests."),
+        Operational(HttpMethods.Get, "/api/sync/artwork/{sha256}", "Serves immutable mirrored artwork objects."),
         Operational(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}", "Serves live generated path images with generation-specific immutable fallback."),
         Operational(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}/data", "Serves live generated path data with generation-specific immutable fallback."),
         Operational(HttpMethods.Get, "/api/songs/incoming", "Lists exact live-catalog songs ingested after the current publication; metadata only, no leaderboard data."),

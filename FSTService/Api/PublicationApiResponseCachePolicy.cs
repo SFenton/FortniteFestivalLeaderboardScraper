@@ -72,6 +72,7 @@ internal static class PublicApiResponseCachePolicy
         "/api/backfill/",
         "/api/diag/",
         "/api/paths/",
+        "/api/sync/",
     ];
 
     private static readonly string[] LiveExactPaths =
@@ -81,6 +82,7 @@ internal static class PublicApiResponseCachePolicy
         "/api/shop",
         "/api/songs",
         "/api/status",
+        "/api/sync",
         "/api/version",
     ];
 

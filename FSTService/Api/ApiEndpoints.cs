@@ -13,6 +13,7 @@ public static partial class ApiEndpoints
         app.MapFeedbackEndpoints();
         app.MapAccountEndpoints();
         app.MapSongEndpoints();
+        app.MapSyncEndpoints();
         app.MapLeaderboardEndpoints();
         app.MapPlayerEndpoints();
         app.MapExportEndpoints();

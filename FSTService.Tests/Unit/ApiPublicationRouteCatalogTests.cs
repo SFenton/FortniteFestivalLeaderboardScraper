@@ -1,0 +1,37 @@
+using FSTService.Api;
+using Microsoft.AspNetCore.Http;
+
+namespace FSTService.Tests.Unit;
+
+public sealed class ApiPublicationRouteCatalogTests
+{
+    [Theory]
+    [InlineData("/api/sync")]
+    [InlineData("/api/sync/artwork/{sha256}")]
+    public void Sync_routes_are_operational(
+        string routePattern)
+    {
+        var classification = ApiPublicationRouteCatalog.Resolve(
+            HttpMethods.Get,
+            routePattern);
+
+        Assert.IsType<OperationalLive>(classification);
+    }
+
+    [Fact]
+    public void Sync_routes_are_registered_exactly_once()
+    {
+        var routes = ApiPublicationRouteCatalog.Routes
+            .Where(route =>
+                route.RoutePattern == "/api/sync"
+                || route.RoutePattern.StartsWith(
+                    "/api/sync/",
+                    StringComparison.Ordinal))
+            .ToArray();
+
+        Assert.Equal(2, routes.Length);
+        Assert.All(
+            routes,
+            route => Assert.Single(route.HttpMethods));
+    }
+}

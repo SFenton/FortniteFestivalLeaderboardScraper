@@ -33,6 +33,8 @@ sources:
   - FSTService/Api/SelectedProfileActivityMiddleware.cs
   - FSTService/Api/PublicationChangeMonitorService.cs
   - FSTService/SongCatalogRefreshWorker.cs
+  - FSTService/Sync/
+  - FSTService/Api/SyncEndpoints.cs
   - FSTService/Persistence/MetaDatabase.cs
   - FSTService/Api/AdminEndpoints.cs
   - FSTService/FeedbackOptions.cs
@@ -113,6 +115,12 @@ changes, refreshes the live Epic catalog, and owns automatic CHOpt path
 generation/live `songs` promotion. `AutomaticPathGenerationWorker` is gated by
 startup publication readiness in `ApiOnly` and `FrontendOnly` hosting; the full
 worker does not register it.
+
+The same read-serving roles host the versioned artwork mirror after startup
+readiness. It is absent from the full worker, registration-sync worker, strict
+one-shot modes, and sticky read-only rollout. See
+[Versioned artwork sync](versioned-sync.md) for manifest ownership and object
+cache operation.
 
 The application can serve static `wwwroot` assets when an embedded web bundle
 exists. The normal split deployment uses the standalone Nginx web container.
@@ -234,7 +242,7 @@ is not a full-catalogue bulk endpoint. See
 The path route validates the eight generated solo instruments, including the
 two plastic-drums scoring modes backed by Epic's shared `pd` chart.
 
-The current source contains 84 HTTP mappings across 15 route-bearing endpoint
+The current source contains 86 HTTP mappings across 16 route-bearing endpoint
 files, plus `/api/ws`. There are 52 `PublicationBound` routes; integration
 tests classify each intentional route as:
 

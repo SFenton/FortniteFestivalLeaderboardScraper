@@ -4,6 +4,7 @@ using FortniteFestival.Core.Services;
 using FSTService.Api;
 using FSTService.Persistence;
 using FSTService.Scraping;
+using FSTService.Sync.Artwork;
 using Microsoft.Extensions.Options;
 
 namespace FSTService;
@@ -28,6 +29,7 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
     private readonly ILogger<SongCatalogRefreshWorker> _log;
     private readonly IAutomaticPathGenerationTrigger?
         _automaticPathGeneration;
+    private readonly IArtworkSyncMirrorTrigger? _artworkSyncMirror;
 
     public SongCatalogRefreshWorker(
         FestivalService festivalService,
@@ -40,7 +42,8 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
         IOptions<ScraperOptions> options,
         IOptions<Microsoft.AspNetCore.Http.Json.JsonOptions> jsonOptions,
         ILogger<SongCatalogRefreshWorker> log,
-        IAutomaticPathGenerationTrigger? automaticPathGeneration = null)
+        IAutomaticPathGenerationTrigger? automaticPathGeneration = null,
+        IArtworkSyncMirrorTrigger? artworkSyncMirror = null)
     {
         _festivalService = festivalService;
         _startup = startup;
@@ -53,6 +56,7 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
         _jsonOpts = jsonOptions.Value.SerializerOptions;
         _log = log;
         _automaticPathGeneration = automaticPathGeneration;
+        _artworkSyncMirror = artworkSyncMirror;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -61,11 +65,12 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
         {
             await _startup.WaitForReadyAsync(stoppingToken);
             _log.LogInformation(
-                "SongCatalogRefreshWorker starting. Interval={Interval}, PathGeneration={PathGenerationEnabled}. Catalog refresh only wakes the automatic path worker.",
+                "SongCatalogRefreshWorker starting. Interval={Interval}, PathGeneration={PathGenerationEnabled}. Catalog refresh wakes the automatic path and artwork mirror workers.",
                 _options.Value.SongSyncInterval,
                 _options.Value.EnablePathGeneration);
 
             PrimeSongsCache();
+            TriggerArtworkMirror();
 
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -121,6 +126,13 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
                 }
                 _songsCache.InvalidateForContentChange();
                 PrimeSongsCache();
+                if (ShouldTriggerArtworkMirror(
+                        changeSet.Added,
+                        changeSet.Changed,
+                        changeSet.Removed))
+                {
+                    TriggerArtworkMirror();
+                }
                 if (changeSet.Added > 0 || changeSet.Changed > 0)
                 {
                     try
@@ -187,6 +199,12 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
             syncResult.PersistenceToken.ContentHash,
             StringComparison.Ordinal);
 
+    internal static bool ShouldTriggerArtworkMirror(
+        int added,
+        int changed,
+        int removed) =>
+        added > 0 || changed > 0 || removed > 0;
+
     private void PrimeSongsCache()
     {
         try
@@ -203,6 +221,20 @@ public sealed class SongCatalogRefreshWorker : BackgroundService
         {
             _log.LogWarning(ex, "Failed to prime songs cache; will rebuild on next request.");
             _songsCache.InvalidateForContentChange();
+        }
+    }
+
+    private void TriggerArtworkMirror()
+    {
+        try
+        {
+            _artworkSyncMirror?.TriggerReconcile();
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(
+                ex,
+                "Song catalog changed, but artwork sync reconciliation could not be woken. The periodic fallback will retry.");
         }
     }
 

@@ -321,7 +321,7 @@ public sealed class SongsCacheService
                     tempo      = s.track.mt,
                     sig        = s.track.sig,
                     durationSeconds = s.track.dn == 0 ? (int?)null : s.track.dn,
-                    albumArt   = TrimAlbumArt(s.track.au),
+                    albumArt   = AlbumArtUrl.Trim(s.track.au),
                     genres     = s.track.ge,
                     doubleBassSupported = ms?.DoubleBassSupported,
                     // Difficulty per instrument. proDrums and proCymbals share the same
@@ -412,7 +412,7 @@ public sealed class SongsCacheService
                 tempo      = s.track.mt,
                 sig        = s.track.sig,
                 durationSeconds = s.track.dn == 0 ? (int?)null : s.track.dn,
-                albumArt   = TrimAlbumArt(s.track.au),
+                albumArt   = AlbumArtUrl.Trim(s.track.au),
                 genres     = s.track.ge,
                 difficulty = s.track.@in is null ? null : new
                 {
@@ -471,11 +471,6 @@ public sealed class SongsCacheService
         songs
             .Where(static song => song.track?.su is not null)
             .OrderBy(static song => song.track.su, StringComparer.Ordinal);
-
-    private static string? TrimAlbumArt(string? url)
-        => url is not null && url.StartsWith(ApiEndpoints.AlbumArtPrefix, StringComparison.Ordinal)
-            ? url[ApiEndpoints.AlbumArtPrefix.Length..]
-            : url;
 
     private sealed class ContentMutationLease : IDisposable
     {

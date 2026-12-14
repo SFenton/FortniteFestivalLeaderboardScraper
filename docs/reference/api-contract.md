@@ -77,9 +77,9 @@ is not a requirement of operational-live `/api/songs` or `/api/paths`.
 
 ## Current surface
 
-The service maps 84 HTTP routes across 15 route-bearing endpoint files plus
-`/api/ws`. Of those, 52 are `PublicationBound`. `/api/songs` and both path
-artifact routes are `OperationalLive`.
+The service maps 86 HTTP routes across 16 route-bearing endpoint files plus
+`/api/ws`. Of those, 52 are `PublicationBound`. `/api/songs`, both path
+artifact routes, and both versioned-sync routes are `OperationalLive`.
 
 | Group | Main responsibility |
 |---|---|
@@ -87,6 +87,7 @@ artifact routes are `OperationalLive`.
 | Features | public web feature payload |
 | Account | name refresh and search |
 | Songs | songs, shop, path metadata and path data |
+| Sync | version-routed manifests and immutable mirrored artwork |
 | Leaderboard | solo/band song leaderboards and rank offsets |
 | Player | profile, tracking, sync, stats, bands, history |
 | Export | player and band exports |
@@ -115,6 +116,24 @@ combines those live fields with the `currentSeason` and population tiers from
 the current published state. The live payload omits
 `awaitingPublication`; that marker belongs to the incoming compatibility
 response and the web merge.
+
+### Versioned sync
+
+`GET /api/sync?appVersion=<version>[&cursor=<cursor>]` is a
+public-rate-limited `OperationalLive` route. Invalid or missing app versions
+return `400 {"status":"invalid_app_version"}`. Malformed, stale, or
+epoch-mismatched cursors reset each affected domain rather than returning a
+400. The v1 `artwork` domain contains a single upsert array plus removed song
+IDs, and responses use a strong manifest ETag with a 60-second shared-cache
+policy and `Vary: Accept-Encoding`.
+
+`GET /api/sync/artwork/{sha256}` accepts only lowercase 64-hex hashes. It
+serves a current or seven-day-grace object with immutable one-year caching and
+strong SHA ETag validation; missing active objects return `404` with no-store.
+The object URL advertised in the manifest is descriptive; clients must
+construct it from the separately validated hash. See
+[Versioned artwork sync](../components/versioned-sync.md) for persistence,
+worker ownership, and the required Cloudflare extensionless-path rule.
 
 ### Band search
 

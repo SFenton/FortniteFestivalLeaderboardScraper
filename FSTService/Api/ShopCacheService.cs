@@ -74,7 +74,7 @@ public sealed class ShopCacheService
                 title = entry.track.tt,
                 artist = entry.track.an,
                 year = entry.track.ry,
-                albumArt = TrimAlbumArt(entry.track.au),
+                albumArt = AlbumArtUrl.Trim(entry.track.au),
                 shopUrl = ShopUrlHelper.ComputeShopUrl(songId, entry.track.tt ?? songId),
                 leavingTomorrow = leavingTomorrowSongIds.Contains(songId),
                 isNew = newSongIds.Contains(songId),
@@ -123,7 +123,7 @@ public sealed class ShopCacheService
                 title = entry.track.tt,
                 artist = entry.track.an,
                 year = entry.track.ry,
-                albumArt = TrimAlbumArt(entry.track.au),
+                albumArt = AlbumArtUrl.Trim(entry.track.au),
                 shopUrl = ShopUrlHelper.ComputeShopUrl(songId, entry.track.tt ?? songId),
                 leavingTomorrow = leavingTomorrowSongIds.Contains(songId),
                 isNew = newSongIds.Contains(songId),
@@ -132,8 +132,4 @@ public sealed class ShopCacheService
         return result;
     }
 
-    private static string? TrimAlbumArt(string? url)
-        => url is not null && url.StartsWith(ApiEndpoints.AlbumArtPrefix, StringComparison.Ordinal)
-            ? url[ApiEndpoints.AlbumArtPrefix.Length..]
-            : url;
 }
