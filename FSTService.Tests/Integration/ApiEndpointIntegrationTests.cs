@@ -7631,7 +7631,11 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
         [
             ($"rivals-all:{accountId}", payload, ResponseCacheService.ComputeETag(payload)),
         ]);
-        metaDb.SetPublicReadFreeze(true, reason: "scrape");
+        var failedScrapeId = metaDb.StartScrapeRun();
+        metaDb.FailScrapeRun(
+            failedScrapeId,
+            MetaDatabase.FailedCandidateReadIsolationFailurePhase,
+            "test failed-candidate isolation");
         gate.Invalidate();
 
         try
@@ -7640,7 +7644,15 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
         }
         finally
         {
-            metaDb.SetPublicReadFreeze(false);
+            var dataSource = _factory.Services.GetRequiredService<NpgsqlDataSource>();
+            await using var conn = await dataSource.OpenConnectionAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM publication_generations WHERE scrape_id = @id;
+                DELETE FROM scrape_log WHERE id = @id;
+                """;
+            cmd.Parameters.AddWithValue("id", failedScrapeId);
+            await cmd.ExecuteNonQueryAsync();
             gate.Invalidate();
         }
     }
@@ -9273,7 +9285,7 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
     }
 
     [Fact]
-    public async Task Rankings_BandSongs_ReturnsUnavailableWhenPublishedProjectionIsMissing()
+    public async Task Rankings_BandSongs_ReturnsEmptyNoStoreWhenPublishedProjectionIsMissing()
     {
         using var factory = _factory.WithWebHostBuilder(_ => { });
         using var client = factory.CreateClient();
@@ -9291,15 +9303,15 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
 
         var response = await client.GetAsync("/api/rankings/bands/Band_Duets/missing%3Aprojection/songs?limit=20");
 
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
-        Assert.Equal("30", Assert.Single(response.Headers.GetValues("Retry-After")));
         var json = await response.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal("Published band song data unavailable", json.GetProperty("title").GetString());
+        Assert.Empty(json.GetProperty("best").EnumerateArray());
+        Assert.Empty(json.GetProperty("worst").EnumerateArray());
     }
 
     [Fact]
-    public async Task Rankings_BandSongRows_ReturnsUnavailableWhenPublishedProjectionIsMissing()
+    public async Task Rankings_BandSongRows_ReturnsEmptyNoStoreWhenPublishedProjectionIsMissing()
     {
         using var factory = _factory.WithWebHostBuilder(_ => { });
         using var client = factory.CreateClient();
@@ -9336,11 +9348,11 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
         var response = await client.GetAsync(
             "/api/rankings/bands/Band_Duets/missing%3Arows%3Aprojection/song-rows");
 
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
-        Assert.Equal("30", Assert.Single(response.Headers.GetValues("Retry-After")));
         var json = await response.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal("Published band song data unavailable", json.GetProperty("title").GetString());
+        Assert.Equal(0, json.GetProperty("count").GetInt32());
+        Assert.Empty(json.GetProperty("entries").EnumerateArray());
     }
 
     [Fact]
@@ -9472,12 +9484,25 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
         Assert.Equal(baselineComboSongs.Raw, (await GetRequiredBodyAsync(client, comboSongsUrl)).Raw);
         Assert.Equal(baselineComboRows.Raw, (await GetRequiredBodyAsync(client, comboRowsUrl)).Raw);
 
-        var successfulCandidate = await projectionBuilder.RefreshScopesAsync(
+        var unpublishedCandidate = await projectionBuilder.RefreshScopesAsync(
             scopes,
-            new BandCurrentProjectionRebuildOptions { SkipUnchangedScopes = false });
-        var successfulGeneration = Assert.Single(successfulCandidate.Scopes.Select(static result => result.Generation).Distinct());
-        Assert.True(successfulCandidate.PublishResult.Published);
-        Assert.Equal(scopes.Length, successfulCandidate.PublishResult.PublishedScopes);
+            new BandCurrentProjectionRebuildOptions
+            {
+                PublishOnSuccess = false,
+                SkipUnchangedScopes = false,
+            });
+        var successfulGeneration = Assert.Single(unpublishedCandidate.Scopes.Select(static result => result.Generation).Distinct());
+        Assert.False(unpublishedCandidate.PublishResult.Published);
+
+        // An unpublished candidate generation remains invisible while readers keep seeing the published baseline.
+        Assert.Equal(baselineOverallSongs.Raw, (await GetRequiredBodyAsync(client, overallSongsUrl)).Raw);
+        Assert.Equal(baselineOverallRows.Raw, (await GetRequiredBodyAsync(client, overallRowsUrl)).Raw);
+        Assert.Equal(baselineComboSongs.Raw, (await GetRequiredBodyAsync(client, comboSongsUrl)).Raw);
+        Assert.Equal(baselineComboRows.Raw, (await GetRequiredBodyAsync(client, comboRowsUrl)).Raw);
+
+        var publishResult = await projectionBuilder.TryPublishGenerationAsync(successfulGeneration, scopes);
+        Assert.True(publishResult.Published);
+        Assert.Equal(scopes.Length, publishResult.PublishedScopes);
 
         using (var conn = dataSource.OpenConnection())
         using (var verify = conn.CreateCommand())
@@ -9499,28 +9524,8 @@ public class ApiEndpointIntegrationTests : IClassFixture<ApiEndpointIntegrationT
             Assert.Equal(successfulGeneration, reader.GetInt64(2));
         }
 
-        using (var unavailable = await client.GetAsync(overallSongsUrl))
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
-        using (var unavailable = await client.GetAsync(overallRowsUrl))
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
-        using (var unavailable = await client.GetAsync(comboSongsUrl))
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
-        using (var unavailable = await client.GetAsync(comboRowsUrl))
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
-
-        using (var conn = dataSource.OpenConnection())
-        using (var publish = conn.CreateCommand())
-        {
-            publish.CommandText = """
-                UPDATE scrape_publication_state
-                SET band_projection_generation = @generation,
-                    updated_at = now()
-                WHERE id = TRUE
-                """;
-            publish.Parameters.AddWithValue("generation", successfulGeneration);
-            publish.ExecuteNonQuery();
-        }
-
+        // Scope-pinned reads advance immediately once band_current_projection_scope.published_generation advances,
+        // without creating a transient 503 gap against scrape_publication_state.band_projection_generation.
         var publishedOverallSongs = await GetRequiredBodyAsync(client, overallSongsUrl);
         var publishedOverallRows = await GetRequiredBodyAsync(client, overallRowsUrl);
         var publishedComboSongs = await GetRequiredBodyAsync(client, comboSongsUrl);

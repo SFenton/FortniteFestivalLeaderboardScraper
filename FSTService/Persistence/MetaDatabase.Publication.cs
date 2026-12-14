@@ -46,6 +46,9 @@ public sealed partial class MetaDatabase
     internal Action?
         ActiveScrapeFailureIsolationArtifactCleanupTestHook
     { get; set; }
+    internal Action?
+        FailedPublicationBandCandidateCleanupTestHook
+    { get; set; }
 
     public void PublishScrapeRun(
         long scrapeId,
@@ -305,6 +308,12 @@ public sealed partial class MetaDatabase
                     }
                 }
             }
+        }
+
+        if (durableFailureRecorded)
+        {
+            TryPruneSupersededBandProjectionEntriesBestEffort(
+                scrapeId);
         }
     }
 
@@ -731,6 +740,14 @@ public sealed partial class MetaDatabase
         var error = succeeded
             ? null
             : "Active-scrape failure isolation did not prove the preserved published identity, the failed candidate terminal state, and zero worker/lock/maintenance blockers.";
+
+        if (succeeded
+            && (publicationMutationRequired
+                || acquisitionFailureMutationRequired))
+        {
+            TryPruneSupersededBandProjectionEntriesBestEffort(
+                scrapeId);
+        }
 
         return new ActiveScrapeFailureIsolationExecutionResult(
             Succeeded: succeeded,
@@ -1267,6 +1284,7 @@ public sealed partial class MetaDatabase
         if (commit.AlreadyPublished)
         {
             _ = SweepPublicationBandTableOrphans();
+            PruneSupersededBandProjectionEntries();
             return;
         }
 
@@ -1380,6 +1398,7 @@ public sealed partial class MetaDatabase
             commit.PublicationId,
             cleanupStopwatch.Elapsed.TotalMilliseconds);
         _ = SweepPublicationBandTableOrphans();
+        PruneSupersededBandProjectionEntries();
     }
 
     public PublicationBandOrphanSweepResult
@@ -2889,6 +2908,8 @@ public sealed partial class MetaDatabase
                     targetScrapeId.Value);
             }
             _ = SweepPublicationBandTableOrphans();
+            TryPruneSupersededBandProjectionEntriesBestEffort(
+                targetScrapeId.Value);
             return new PublicationCommitIntentReconciliationResult(
                 status,
                 targetScrapeId,
@@ -3066,6 +3087,8 @@ public sealed partial class MetaDatabase
                     publicationId);
             }
             _ = SweepPublicationBandTableOrphans();
+            TryPruneSupersededBandProjectionEntriesBestEffort(
+                scrapeId);
             return new PublicationCommitIntentReconciliationResult(
                 PublicationCommitIntentReconciliationStatus
                     .AbandonedWorkingIsolated,
@@ -3423,7 +3446,7 @@ public sealed partial class MetaDatabase
         using var command = conn.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            SELECT current_generation
+            SELECT COALESCE(candidate_generation, current_generation)
             FROM band_current_projection_state
             WHERE id = TRUE
             """;
@@ -3912,10 +3935,14 @@ public sealed partial class MetaDatabase
         if (currentBandGeneration
             != preparation.BandProjectionGeneration)
         {
-            throw new InvalidOperationException(
+            throw new PublicationCommitBusyException(
                 $"Band projection generation changed after publication preparation " +
                 $"(prepared={preparation.BandProjectionGeneration?.ToString() ?? "null"}, " +
-                $"current={currentBandGeneration?.ToString() ?? "null"}).");
+                $"current={currentBandGeneration?.ToString() ?? "null"}).",
+                TimeSpan.Zero,
+                0,
+                0,
+                requiresReprepare: true);
         }
 
         SwapPreparedPublishedBandTables(
@@ -3923,6 +3950,11 @@ public sealed partial class MetaDatabase
             tx,
             preparation.PublicationId,
             preparation.CurrentPublicationId);
+        var effectiveBandProjectionGeneration =
+            PromoteBandProjectionGeneration(
+            conn,
+            tx,
+            preparation.BandProjectionGeneration);
         MarkPreviousBandBindingRetained(
             conn,
             tx,
@@ -4110,8 +4142,8 @@ public sealed partial class MetaDatabase
         publish.Parameters.Add(
             "bandProjectionGeneration",
             NpgsqlDbType.Bigint).Value =
-            preparation.BandProjectionGeneration.HasValue
-                ? preparation.BandProjectionGeneration.Value
+            effectiveBandProjectionGeneration.HasValue
+                ? effectiveBandProjectionGeneration.Value
                 : DBNull.Value;
         publish.Parameters.AddWithValue("now", DateTime.UtcNow);
         publish.Parameters.AddWithValue(
@@ -4123,6 +4155,103 @@ public sealed partial class MetaDatabase
             preparation.ImprovementNotificationProjectionScopesJson;
         publish.ExecuteNonQuery();
         return false;
+    }
+
+    internal static long? PromoteBandProjectionGenerationForTesting(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        long? generation) =>
+        PromoteBandProjectionGeneration(conn, tx, generation);
+
+    private static long? PromoteBandProjectionGeneration(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        long? generation)
+    {
+        if (!generation.HasValue)
+            return null;
+
+        using var promote = conn.CreateCommand();
+        promote.Transaction = tx;
+        promote.CommandText = """
+            WITH promoted AS (
+                UPDATE band_current_projection_scope s
+                SET published_generation = s.projection_generation,
+                    published_row_count = s.row_count,
+                    prune_pending =
+                        s.prune_pending
+                        OR (old.published_generation IS NOT NULL),
+                    updated_at = @now
+                FROM band_current_projection_scope old
+                WHERE old.song_id = s.song_id
+                  AND old.band_type = s.band_type
+                  AND old.ranking_scope = s.ranking_scope
+                  AND old.scope_combo_id = s.scope_combo_id
+                  AND s.status = 'ready'
+                  AND s.projection_generation
+                      IS DISTINCT FROM s.published_generation
+                  AND s.projection_generation <= @generation
+                  AND NOT (
+                      s.row_count = 0
+                      AND s.published_generation IS NULL
+                  )
+                RETURNING
+                    s.row_count
+                        - (
+                            CASE
+                                WHEN old.published_generation IS NULL THEN 0
+                                ELSE old.published_row_count
+                            END
+                          ) AS row_delta,
+                    (old.published_generation IS NULL)::INT
+                        AS newly_published,
+                    s.last_rebuilt_at
+            ),
+            agg AS (
+                SELECT
+                    COALESCE(SUM(row_delta), 0)::BIGINT
+                        AS total_row_delta,
+                    COALESCE(SUM(newly_published), 0)::INT
+                        AS total_new_scopes,
+                    MAX(last_rebuilt_at) AS max_rebuilt_at
+                FROM promoted
+            )
+            UPDATE band_current_projection_state state
+            SET current_generation = GREATEST(
+                    COALESCE(state.current_generation, 0),
+                    @generation),
+                candidate_generation = CASE
+                    WHEN state.candidate_generation IS NOT NULL
+                         AND state.candidate_generation <= @generation
+                    THEN NULL
+                    ELSE state.candidate_generation
+                    END,
+                row_count = GREATEST(
+                    0,
+                    state.row_count + agg.total_row_delta),
+                scope_count = GREATEST(
+                    0,
+                    state.scope_count + agg.total_new_scopes),
+                last_scope_rebuilt_at = CASE
+                    WHEN agg.max_rebuilt_at IS NULL
+                    THEN state.last_scope_rebuilt_at
+                    WHEN state.last_scope_rebuilt_at IS NULL
+                    THEN agg.max_rebuilt_at
+                    ELSE GREATEST(
+                        state.last_scope_rebuilt_at,
+                        agg.max_rebuilt_at)
+                    END,
+                updated_at = @now
+            FROM agg
+            WHERE state.id = TRUE
+            RETURNING state.current_generation;
+            """;
+        promote.Parameters.AddWithValue("generation", generation.Value);
+        promote.Parameters.AddWithValue("now", DateTime.UtcNow);
+        var effectiveGeneration = promote.ExecuteScalar();
+        return effectiveGeneration is null or DBNull
+            ? generation.Value
+            : Convert.ToInt64(effectiveGeneration);
     }
 
     private static PublicationStateSnapshot ReadPublicationStateForCommit(
@@ -5093,7 +5222,65 @@ public sealed partial class MetaDatabase
             conn,
             tx,
             publicationId.Value);
+
+        using (var bandCandidateCleanup = conn.CreateCommand())
+        {
+            bandCandidateCleanup.Transaction = tx;
+            bandCandidateCleanup.CommandText = """
+                UPDATE band_current_projection_state
+                SET candidate_generation = NULL,
+                    updated_at = @now
+                WHERE id = TRUE;
+
+                UPDATE band_current_projection_scope
+                SET projection_generation = COALESCE(published_generation, 0),
+                    row_count = CASE
+                        WHEN published_generation IS NOT NULL
+                        THEN published_row_count
+                        ELSE 0
+                    END,
+                    status = CASE
+                        WHEN published_generation IS NOT NULL
+                        THEN 'ready'
+                        ELSE 'failed'
+                    END,
+                    error_message = CASE
+                        WHEN published_generation IS NOT NULL
+                        THEN NULL
+                        ELSE 'Abandoned failed publication candidate'
+                    END,
+                    last_rebuilt_at = NULL,
+                    prune_pending = TRUE,
+                    updated_at = @now
+                WHERE projection_generation
+                        IS DISTINCT FROM published_generation
+                  AND NOT (
+                      published_generation IS NULL
+                      AND projection_generation = 0);
+                """;
+            bandCandidateCleanup.Parameters.AddWithValue(
+                "now",
+                DateTime.UtcNow);
+            bandCandidateCleanup.ExecuteNonQuery();
+        }
         tx.Commit();
+        FailedPublicationBandCandidateCleanupTestHook?.Invoke();
+    }
+
+    private void TryPruneSupersededBandProjectionEntriesBestEffort(
+        long scrapeId)
+    {
+        try
+        {
+            _ = PruneSupersededBandProjectionEntries();
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(
+                ex,
+                "Post-failure superseded band projection pruning did not complete for scrape {ScrapeId}; remaining prune_pending scopes will retry on the next prune pass.",
+                scrapeId);
+        }
     }
 
     private static void DropPreparedBandTables(

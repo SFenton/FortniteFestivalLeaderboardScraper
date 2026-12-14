@@ -113,9 +113,9 @@ public class ScraperWorkerStatefulTests : ScraperWorkerTestBase
         var method = typeof(ScraperWorker).GetMethod(
             "CommitPreparedWithContentionRetriesAsync",
             BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var task = (Task<PublicationCommitResult>)method.Invoke(
+        var task = (Task<(PublicationPreparationResult Preparation, PublicationCommitResult Commit)>)method.Invoke(
             worker,
-            [preparation, CancellationToken.None])!;
+            [preparation, null, CancellationToken.None])!;
 
         await Assert.ThrowsAsync<
             PublicationCommitDeferredException>(
@@ -208,9 +208,9 @@ public class ScraperWorkerStatefulTests : ScraperWorkerTestBase
             "CommitPreparedWithContentionRetriesAsync",
             BindingFlags.Instance | BindingFlags.NonPublic)!;
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        var task = (Task<PublicationCommitResult>)method.Invoke(
+        var task = (Task<(PublicationPreparationResult Preparation, PublicationCommitResult Commit)>)method.Invoke(
             worker,
-            [preparation, CancellationToken.None])!;
+            [preparation, null, CancellationToken.None])!;
 
         var exception =
             await Assert.ThrowsAsync<
@@ -285,9 +285,9 @@ public class ScraperWorkerStatefulTests : ScraperWorkerTestBase
         var method = typeof(ScraperWorker).GetMethod(
             "CommitPreparedWithContentionRetriesAsync",
             BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var task = (Task<PublicationCommitResult>)method.Invoke(
+        var task = (Task<(PublicationPreparationResult Preparation, PublicationCommitResult Commit)>)method.Invoke(
             worker,
-            [preparation, cancellation.Token])!;
+            [preparation, null, cancellation.Token])!;
 
         await Assert.ThrowsAsync<
             PublicationCommitShutdownDeferredException>(
@@ -308,6 +308,112 @@ public class ScraperWorkerStatefulTests : ScraperWorkerTestBase
             candidateScrapeId,
             "test",
             "cleanup");
+    }
+
+    [Fact]
+    public async Task CommitContentionRepreparesWhenBandGenerationAdvancesAfterPreparation()
+    {
+        var worker = CreateWorker(
+            publicationCommitOptions:
+                new PublicationCommitOptions
+                {
+                    ContentionRetryAttempts = 2,
+                    ContentionRetryDelayMilliseconds = 10,
+                });
+
+        var publishedScrapeId = _metaDb.StartScrapeRun();
+        _metaDb.CompleteScrapeRun(
+            publishedScrapeId,
+            1,
+            1,
+            1,
+            1);
+        _metaDb.PublishScrapeRun(
+            publishedScrapeId,
+            promoteCachedResponses: false);
+
+        var candidateScrapeId = _metaDb.StartScrapeRun();
+        _metaDb.CompleteScrapeRun(
+            candidateScrapeId,
+            1,
+            2,
+            2,
+            2);
+        await using (var conn = await _metaFixture.DataSource.OpenConnectionAsync())
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                INSERT INTO band_current_projection_state (
+                    id,
+                    current_generation,
+                    candidate_generation,
+                    updated_at
+                )
+                VALUES (TRUE, 1, 2, now())
+                ON CONFLICT (id) DO UPDATE SET
+                    current_generation = EXCLUDED.current_generation,
+                    candidate_generation = EXCLUDED.candidate_generation,
+                    updated_at = now();
+                """;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var preparation = _metaDb.PrepareScrapePublication(
+            candidateScrapeId,
+            promoteCachedResponses: false);
+        Assert.Equal(2, preparation.BandProjectionGeneration);
+
+        // Simulate a band candidate generation bump after preparation but before commit.
+        await using (var conn = await _metaFixture.DataSource.OpenConnectionAsync())
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                UPDATE band_current_projection_state
+                SET candidate_generation = 3,
+                    updated_at = now()
+                WHERE id = TRUE;
+                """;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var reprepareCalls = 0;
+        Func<PublicationPreparationResult> reprepare = () =>
+        {
+            reprepareCalls++;
+            return _metaDb.PrepareScrapePublication(
+                candidateScrapeId,
+                promoteCachedResponses: false);
+        };
+        var method = typeof(ScraperWorker).GetMethod(
+            "CommitPreparedWithContentionRetriesAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var task = (Task<(PublicationPreparationResult Preparation, PublicationCommitResult Commit)>)method.Invoke(
+            worker,
+            [preparation, reprepare, CancellationToken.None])!;
+
+        var (effectivePreparation, commit) = await task;
+
+        Assert.Equal(1, reprepareCalls);
+        Assert.Equal(3, effectivePreparation.BandProjectionGeneration);
+        Assert.Equal(
+            effectivePreparation.PublicationId,
+            commit.PublicationId);
+        Assert.Equal(
+            effectivePreparation.PublicationId,
+            _metaDb.GetPublicationPointerState().CurrentPublicationId);
+        await using (var conn = await _metaFixture.DataSource.OpenConnectionAsync())
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT current_generation, candidate_generation
+                FROM band_current_projection_state
+                WHERE id = TRUE;
+                """;
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(3, reader.GetInt64(0));
+            Assert.True(reader.IsDBNull(1));
+        }
     }
 
     [Fact]

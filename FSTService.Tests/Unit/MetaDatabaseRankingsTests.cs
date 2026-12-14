@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using FSTService.Persistence;
@@ -2178,6 +2179,52 @@ public sealed class MetaDatabaseRankingsTests : IDisposable
     }
 
     [Fact]
+    public void GetPublishedBandSongPerformances_DoesNotReadUnpublishedCandidateAtCommittedGeneration()
+    {
+        SeedBandRankingsSource();
+        var scope = new BandCurrentProjectionScopeKey(
+            "song_0",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        var candidate = RebuildCurrentBandProjectionScope(
+            scope.SongId,
+            scope.BandType,
+            scope.RankingScope,
+            scope.ScopeComboId,
+            publishOnSuccess: false);
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                INSERT INTO scrape_publication_state (
+                    id,
+                    band_projection_generation,
+                    updated_at)
+                VALUES (
+                    TRUE,
+                    @generation,
+                    now())
+                ON CONFLICT (id) DO UPDATE SET
+                    band_projection_generation =
+                        EXCLUDED.band_projection_generation,
+                    updated_at = EXCLUDED.updated_at;
+                """;
+            cmd.Parameters.AddWithValue(
+                "generation",
+                candidate.Generation);
+            cmd.ExecuteNonQuery();
+        }
+
+        var result = Db.GetPublishedBandSongPerformances(
+            scope.BandType,
+            "p1:p2");
+
+        Assert.False(result.IsAvailable);
+        Assert.Empty(result.Entries);
+    }
+
+    [Fact]
     public void GetSongBandLeaderboard_ReadsReadyDuetsCurrentProjection()
     {
         SeedBandRankingsSource();
@@ -2330,7 +2377,7 @@ public sealed class MetaDatabaseRankingsTests : IDisposable
     }
 
     [Fact]
-    public async Task EnsureSchema_BackfillsAllExistingReadyScopesAsPublished()
+    public async Task EnsureSchema_DoesNotPromoteReadyUnpublishedCandidates()
     {
         SeedBandRankingsSource();
         var firstScope = new BandCurrentProjectionScopeKey("song_0", "Band_Duets", "overall", string.Empty);
@@ -2342,8 +2389,43 @@ public sealed class MetaDatabaseRankingsTests : IDisposable
         await CreateBandCurrentProjectionBuilder().EnsureSchemaAsync();
 
         Assert.True(second.Generation > first.Generation);
-        Assert.Equal(first.Generation, GetCurrentBandProjectionPublishedGeneration(firstScope));
-        Assert.Equal(second.Generation, GetCurrentBandProjectionPublishedGeneration(secondScope));
+        Assert.Null(GetCurrentBandProjectionPublishedGeneration(firstScope));
+        Assert.Null(GetCurrentBandProjectionPublishedGeneration(secondScope));
+    }
+
+    [Fact]
+    public async Task EnsureSchema_BackfillsLegacyReadyScopesOnceWhenPublishedGenerationColumnIsMissing()
+    {
+        SeedBandRankingsSource();
+        var scope = new BandCurrentProjectionScopeKey(
+            "song_0",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        var rebuilt = RebuildCurrentBandProjectionScope(
+            scope.SongId,
+            scope.BandType,
+            scope.RankingScope,
+            scope.ScopeComboId);
+
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                DROP INDEX ix_bcps_promote_pending;
+                DROP INDEX ix_bcps_scope_published;
+                ALTER TABLE band_current_projection_scope
+                    DROP COLUMN published_generation;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        await CreateBandCurrentProjectionBuilder()
+            .EnsureSchemaAsync();
+
+        Assert.Equal(
+            rebuilt.Generation,
+            GetCurrentBandProjectionPublishedGeneration(scope));
     }
 
     [Fact]
@@ -2461,7 +2543,7 @@ public sealed class MetaDatabaseRankingsTests : IDisposable
     }
 
     [Fact]
-    public async Task RefreshScopes_SkipUnchangedSelectsReadyCandidateThatWasNeverPublished()
+    public async Task RefreshScopes_SkipUnchangedKeepsRegisteredReadyCandidateAsCurrent()
     {
         SeedBandRankingsSource();
         var scope = new BandCurrentProjectionScopeKey("song_0", "Band_Duets", "overall", string.Empty);
@@ -2475,20 +2557,883 @@ public sealed class MetaDatabaseRankingsTests : IDisposable
 
         var refreshed = await CreateBandCurrentProjectionBuilder()
             .RefreshScopesAsync([scope], new BandCurrentProjectionRebuildOptions { SkipUnchangedScopes = true });
-        var refreshedGeneration = Assert.Single(refreshed.Scopes.Select(static result => result.Generation).Distinct());
-        var (entries, _) = Db.GetSongBandLeaderboard("song_0", "Band_Duets", limit: 10);
+        Assert.Equal(0, refreshed.ScopeCount);
+        Assert.False(refreshed.PublishResult.Published);
+        Assert.Equal(published.Generation, GetCurrentBandProjectionPublishedGeneration(scope));
+        Assert.True(CountCurrentBandProjectionRows(scope, published.Generation) > 0);
+        Assert.True(CountCurrentBandProjectionRows(scope, stagedGeneration) > 0);
+    }
 
-        Assert.Equal(1, refreshed.ScopeCount);
-        Assert.True(refreshed.PublishResult.Published);
-        Assert.Equal(refreshedGeneration, GetCurrentBandProjectionPublishedGeneration(scope));
-        Assert.Equal(0, CountCurrentBandProjectionRows(scope, published.Generation));
-        Assert.Equal(0, CountCurrentBandProjectionRows(scope, stagedGeneration));
-        Assert.Equal("p3:p4", entries[0].TeamKey);
-        Assert.Equal(9999, entries[0].Score);
+    [Fact]
+    public async Task RefreshScopes_SourceChangedRegisteredCandidateIsRebuilt()
+    {
+        SeedBandRankingsSource();
+        var scope = new BandCurrentProjectionScopeKey(
+            "song_0",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        RebuildCurrentBandProjectionScope(
+            scope.SongId,
+            scope.BandType,
+            scope.RankingScope,
+            scope.ScopeComboId);
+        await CreateBandCurrentProjectionBuilder()
+            .RefreshScopesAsync(
+                [scope],
+                new BandCurrentProjectionRebuildOptions
+                {
+                    PublishOnSuccess = false,
+                    SkipUnchangedScopes = false,
+                });
+        await Task.Delay(10);
+        UpdateBandEntryScore(
+            scope.SongId,
+            scope.BandType,
+            "p3:p4",
+            12_345);
 
-        var steady = await CreateBandCurrentProjectionBuilder()
-            .RefreshScopesAsync([scope], new BandCurrentProjectionRebuildOptions { SkipUnchangedScopes = true });
-        Assert.Equal(0, steady.ScopeCount);
+        var rebuilt =
+            await CreateBandCurrentProjectionBuilder()
+                .RefreshScopesAsync(
+                    [scope],
+                    new BandCurrentProjectionRebuildOptions
+                    {
+                        PublishOnSuccess = false,
+                        SkipUnchangedScopes = true,
+                    });
+
+        Assert.Equal(1, rebuilt.ScopeCount);
+        Assert.Single(rebuilt.Scopes);
+    }
+
+    [Fact]
+    public async Task RefreshScopes_FailedBuildDoesNotAdvanceCandidateGeneration()
+    {
+        SeedBandRankingsSource();
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE FUNCTION reject_band_projection_build()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    IF NEW.song_id = 'song_0' THEN
+                        RAISE EXCEPTION 'forced projection build failure';
+                    END IF;
+                    RETURN NEW;
+                END
+                $$;
+                CREATE TRIGGER reject_band_projection_build
+                BEFORE INSERT ON current_band_leaderboard_entries
+                FOR EACH ROW
+                EXECUTE FUNCTION reject_band_projection_build();
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var result =
+            await CreateBandCurrentProjectionBuilder()
+                .RefreshScopesAsync(
+                    [
+                        new BandCurrentProjectionScopeKey(
+                            "song_0",
+                            "Band_Duets",
+                            "overall",
+                            string.Empty),
+                    ],
+                    new BandCurrentProjectionRebuildOptions
+                    {
+                        PublishOnSuccess = false,
+                        SkipUnchangedScopes = false,
+                    });
+
+        Assert.Equal(1, result.PublishResult.FailedScopes);
+        Assert.Empty(result.Scopes);
+        using var connAfter = _fixture.DataSource.OpenConnection();
+        using var state = connAfter.CreateCommand();
+        state.CommandText = """
+            SELECT candidate_generation
+            FROM band_current_projection_state
+            WHERE id = TRUE;
+            """;
+        var candidateGeneration = state.ExecuteScalar();
+        Assert.True(candidateGeneration is null or DBNull);
+    }
+
+    [Fact]
+    public async Task PublicationCommit_PromotesBandPointersWithoutDeletingSupersededRows()
+    {
+        SeedBandRankingsSource();
+        var updatedScope = new BandCurrentProjectionScopeKey(
+            "song_0",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        var newScope = new BandCurrentProjectionScopeKey(
+            "song_1",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        var previouslyPublished =
+            RebuildCurrentBandProjectionScope(
+                updatedScope.SongId,
+                updatedScope.BandType,
+                updatedScope.RankingScope,
+                updatedScope.ScopeComboId);
+        UpdateBandEntryScore(
+            updatedScope.SongId,
+            updatedScope.BandType,
+            "p3:p4",
+            15_000);
+        var staged =
+            await CreateBandCurrentProjectionBuilder()
+                .RefreshScopesAsync(
+                    [updatedScope, newScope],
+                    new BandCurrentProjectionRebuildOptions
+                    {
+                        PublishOnSuccess = false,
+                        SkipUnchangedScopes = false,
+                    });
+        var candidateGeneration =
+            Assert.Single(
+                staged.Scopes
+                    .Select(static result => result.Generation)
+                    .Distinct());
+        var oldRows =
+            CountCurrentBandProjectionRows(
+                updatedScope,
+                previouslyPublished.Generation);
+        var scrapeId = Db.StartScrapeRun();
+        Db.CompleteScrapeRun(
+            scrapeId,
+            songsScraped: 2,
+            totalEntries: 6,
+            totalRequests: 1,
+            totalBytes: 100);
+        var preparation = Db.PrepareScrapePublication(
+            scrapeId,
+            promoteCachedResponses: false);
+
+        Db.CommitPreparedScrapePublication(preparation);
+
+        Assert.True(oldRows > 0);
+        Assert.Equal(
+            oldRows,
+            CountCurrentBandProjectionRows(
+                updatedScope,
+                previouslyPublished.Generation));
+        using var conn = _fixture.DataSource.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT
+                state.current_generation,
+                state.candidate_generation,
+                state.row_count,
+                state.scope_count,
+                state.last_scope_rebuilt_at,
+                publication.band_projection_generation,
+                updated_scope.prune_pending,
+                updated_scope.published_generation,
+                new_scope.prune_pending,
+                new_scope.published_generation
+            FROM band_current_projection_state state
+            CROSS JOIN scrape_publication_state publication
+            JOIN band_current_projection_scope updated_scope
+              ON updated_scope.song_id = 'song_0'
+             AND updated_scope.band_type = 'Band_Duets'
+             AND updated_scope.ranking_scope = 'overall'
+             AND updated_scope.scope_combo_id = ''
+            JOIN band_current_projection_scope new_scope
+              ON new_scope.song_id = 'song_1'
+             AND new_scope.band_type = 'Band_Duets'
+             AND new_scope.ranking_scope = 'overall'
+             AND new_scope.scope_combo_id = ''
+            WHERE state.id = TRUE
+              AND publication.id = TRUE;
+            """;
+        using var reader = cmd.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.Equal(
+            candidateGeneration,
+            reader.GetInt64(0));
+        Assert.True(reader.IsDBNull(1));
+        Assert.Equal(5, reader.GetInt64(2));
+        Assert.Equal(2, reader.GetInt64(3));
+        Assert.False(reader.IsDBNull(4));
+        Assert.Equal(candidateGeneration, reader.GetInt64(5));
+        Assert.True(reader.GetBoolean(6));
+        Assert.Equal(candidateGeneration, reader.GetInt64(7));
+        Assert.False(reader.GetBoolean(8));
+        Assert.Equal(candidateGeneration, reader.GetInt64(9));
+    }
+
+    [Fact]
+    public async Task PublicationCommit_SkipsZeroRowNeverPublishedScopeButPersistsEffectiveGeneration()
+    {
+        var scope = new BandCurrentProjectionScopeKey(
+            "missing-song",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        var staged =
+            await CreateBandCurrentProjectionBuilder()
+                .RefreshScopesAsync(
+                    [scope],
+                    new BandCurrentProjectionRebuildOptions
+                    {
+                        PublishOnSuccess = false,
+                        SkipUnchangedScopes = false,
+                    });
+        var candidateGeneration =
+            Assert.Single(
+                staged.Scopes
+                    .Select(static result => result.Generation)
+                    .Distinct());
+        var scrapeId = Db.StartScrapeRun();
+        Db.CompleteScrapeRun(
+            scrapeId,
+            songsScraped: 1,
+            totalEntries: 0,
+            totalRequests: 1,
+            totalBytes: 1);
+        var preparation = Db.PrepareScrapePublication(
+            scrapeId,
+            promoteCachedResponses: false);
+
+        Db.CommitPreparedScrapePublication(preparation);
+
+        Assert.Null(
+            GetCurrentBandProjectionPublishedGeneration(scope));
+        using var conn = _fixture.DataSource.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT state.current_generation,
+                   state.row_count,
+                   state.scope_count,
+                   publication.band_projection_generation
+            FROM band_current_projection_state state
+            CROSS JOIN scrape_publication_state publication
+            WHERE state.id = TRUE
+              AND publication.id = TRUE;
+            """;
+        using var reader = cmd.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.Equal(candidateGeneration, reader.GetInt64(0));
+        Assert.Equal(0, reader.GetInt64(1));
+        Assert.Equal(0, reader.GetInt64(2));
+        Assert.Equal(candidateGeneration, reader.GetInt64(3));
+    }
+
+    [Fact]
+    public async Task PublicationCommit_ThrowsRetryableBusyWhenBandGenerationChangesAfterPreparation()
+    {
+        SeedBandRankingsSource();
+        var scope = new BandCurrentProjectionScopeKey(
+            "song_0",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        var staged =
+            await CreateBandCurrentProjectionBuilder()
+                .RefreshScopesAsync(
+                    [scope],
+                    new BandCurrentProjectionRebuildOptions
+                    {
+                        PublishOnSuccess = false,
+                        SkipUnchangedScopes = false,
+                    });
+        var candidateGeneration =
+            Assert.Single(
+                staged.Scopes
+                    .Select(static result => result.Generation)
+                    .Distinct());
+        var scrapeId = Db.StartScrapeRun();
+        Db.CompleteScrapeRun(
+            scrapeId,
+            songsScraped: 1,
+            totalEntries: 1,
+            totalRequests: 1,
+            totalBytes: 1);
+        var preparation = Db.PrepareScrapePublication(
+            scrapeId,
+            promoteCachedResponses: false);
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                UPDATE band_current_projection_state
+                SET candidate_generation = @advancedGeneration,
+                    updated_at = now()
+                WHERE id = TRUE;
+                """;
+            cmd.Parameters.AddWithValue(
+                "advancedGeneration",
+                candidateGeneration + 1);
+            cmd.ExecuteNonQuery();
+        }
+
+        var busy = Assert.Throws<PublicationCommitBusyException>(
+            () => Db.CommitPreparedScrapePublication(preparation));
+        Assert.True(busy.RequiresReprepare);
+
+        var refreshedPreparation = Db.PrepareScrapePublication(
+            scrapeId,
+            promoteCachedResponses: false);
+        Assert.Equal(
+            candidateGeneration + 1,
+            refreshedPreparation.BandProjectionGeneration);
+        Db.CommitPreparedScrapePublication(refreshedPreparation);
+
+        Assert.Equal(
+            candidateGeneration + 1,
+            GetCurrentBandProjectionStateGeneration());
+    }
+
+    [Fact]
+    public async Task PromoteBandProjectionGeneration_PreservesHigherCandidateGenerationAndExactLastScopeRebuiltAt()
+    {
+        SeedBandRankingsSource();
+        var scope = new BandCurrentProjectionScopeKey(
+            "song_0",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        var staged =
+            await CreateBandCurrentProjectionBuilder()
+                .RefreshScopesAsync(
+                    [scope],
+                    new BandCurrentProjectionRebuildOptions
+                    {
+                        PublishOnSuccess = false,
+                        SkipUnchangedScopes = false,
+                    });
+        var firstGeneration =
+            Assert.Single(
+                staged.Scopes
+                    .Select(static result => result.Generation)
+                    .Distinct());
+        var firstRebuiltAt = new DateTime(
+            2026,
+            5,
+            1,
+            12,
+            0,
+            0,
+            DateTimeKind.Utc);
+        var newerRebuiltAt = firstRebuiltAt.AddHours(2);
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                UPDATE band_current_projection_scope
+                SET last_rebuilt_at = @firstRebuiltAt
+                WHERE song_id = 'song_0'
+                  AND band_type = 'Band_Duets'
+                  AND ranking_scope = 'overall'
+                  AND scope_combo_id = '';
+                UPDATE band_current_projection_state
+                SET candidate_generation = @higherCandidate
+                WHERE id = TRUE;
+                """;
+            cmd.Parameters.AddWithValue("firstRebuiltAt", firstRebuiltAt);
+            cmd.Parameters.AddWithValue(
+                "higherCandidate",
+                firstGeneration + 5);
+            cmd.ExecuteNonQuery();
+        }
+
+        // Promoting @generation = firstGeneration while candidate_generation is higher
+        // must preserve candidate_generation and set last_scope_rebuilt_at to firstRebuiltAt.
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var tx = conn.BeginTransaction())
+        {
+            var effective =
+                MetaDatabase.PromoteBandProjectionGenerationForTesting(
+                    conn,
+                    tx,
+                    firstGeneration);
+            Assert.Equal(firstGeneration, effective);
+            tx.Commit();
+        }
+
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT current_generation,
+                       candidate_generation,
+                       last_scope_rebuilt_at
+                FROM band_current_projection_state
+                WHERE id = TRUE;
+                """;
+            using var reader = cmd.ExecuteReader();
+            Assert.True(reader.Read());
+            Assert.Equal(firstGeneration, reader.GetInt64(0));
+            Assert.Equal(firstGeneration + 5, reader.GetInt64(1));
+            Assert.Equal(firstRebuiltAt, reader.GetDateTime(2));
+        }
+
+        // An empty-delta promotion must preserve last_scope_rebuilt_at unchanged.
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var tx = conn.BeginTransaction())
+        {
+            var effective =
+                MetaDatabase.PromoteBandProjectionGenerationForTesting(
+                    conn,
+                    tx,
+                    firstGeneration + 1);
+            Assert.Equal(firstGeneration + 1, effective);
+            tx.Commit();
+        }
+
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT candidate_generation,
+                       last_scope_rebuilt_at
+                FROM band_current_projection_state
+                WHERE id = TRUE;
+                """;
+            using var reader = cmd.ExecuteReader();
+            Assert.True(reader.Read());
+            Assert.Equal(firstGeneration + 5, reader.GetInt64(0));
+            Assert.Equal(firstRebuiltAt, reader.GetDateTime(1));
+        }
+
+        // Promoting a scope with a newer last_rebuilt_at advances last_scope_rebuilt_at via GREATEST.
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                UPDATE band_current_projection_scope
+                SET projection_generation = @nextGeneration,
+                    last_rebuilt_at = @newerRebuiltAt,
+                    status = 'ready'
+                WHERE song_id = 'song_0'
+                  AND band_type = 'Band_Duets'
+                  AND ranking_scope = 'overall'
+                  AND scope_combo_id = '';
+                """;
+            cmd.Parameters.AddWithValue(
+                "nextGeneration",
+                firstGeneration + 5);
+            cmd.Parameters.AddWithValue("newerRebuiltAt", newerRebuiltAt);
+            cmd.ExecuteNonQuery();
+        }
+
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var tx = conn.BeginTransaction())
+        {
+            var effective =
+                MetaDatabase.PromoteBandProjectionGenerationForTesting(
+                    conn,
+                    tx,
+                    firstGeneration + 5);
+            Assert.Equal(firstGeneration + 5, effective);
+            tx.Commit();
+        }
+
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT current_generation,
+                       candidate_generation,
+                       last_scope_rebuilt_at
+                FROM band_current_projection_state
+                WHERE id = TRUE;
+                """;
+            using var reader = cmd.ExecuteReader();
+            Assert.True(reader.Read());
+            Assert.Equal(firstGeneration + 5, reader.GetInt64(0));
+            Assert.True(reader.IsDBNull(1));
+            Assert.Equal(newerRebuiltAt, reader.GetDateTime(2));
+        }
+    }
+
+    [Fact]
+    public async Task RefreshGlobalState_DoesNotLowerCommittedGeneration()
+    {
+        SeedBandRankingsSource();
+        using (var conn = _fixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                INSERT INTO band_current_projection_state (
+                    id,
+                    current_generation,
+                    updated_at)
+                VALUES (TRUE, 999, now())
+                ON CONFLICT (id) DO UPDATE SET
+                    current_generation = 999,
+                    updated_at = now();
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        await CreateBandCurrentProjectionBuilder()
+            .RefreshScopesAsync(
+                [
+                    new BandCurrentProjectionScopeKey(
+                        "song_0",
+                        "Band_Duets",
+                        "overall",
+                        string.Empty),
+                ],
+                new BandCurrentProjectionRebuildOptions
+                {
+                    PublishOnSuccess = false,
+                    SkipUnchangedScopes = false,
+                });
+
+        Assert.Equal(999, GetCurrentBandProjectionStateGeneration());
+    }
+
+    [Fact]
+    public void PruneSupersededBandProjectionEntries_PreservesPublishedAndCandidateGenerationsAcrossBands()
+    {
+        foreach (var bandType in BandInstrumentMapping.AllBandTypes)
+        {
+            SeedPruneScope(
+                bandType,
+                $"prune-{bandType}",
+                publishedGeneration: 10,
+                projectionGeneration: 20,
+                prunePending: true);
+        }
+
+        var result =
+            Db.PruneSupersededBandProjectionEntries();
+
+        Assert.True(result.Completed);
+        Assert.Equal(3, result.DeletedRows);
+        Assert.Equal(3, result.ClearedScopes);
+        using var conn = _fixture.DataSource.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE prune_pending),
+                   (
+                       SELECT COUNT(*)
+                       FROM current_band_leaderboard_entries
+                       WHERE song_id LIKE 'prune-%'
+                   ),
+                   (
+                       SELECT COUNT(*)
+                       FROM current_band_leaderboard_entries
+                       WHERE song_id LIKE 'prune-%'
+                         AND projection_generation = 5
+                   )
+            FROM band_current_projection_scope
+            WHERE song_id LIKE 'prune-%';
+            """;
+        using var reader = cmd.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.Equal(3, reader.GetInt64(0));
+        Assert.Equal(0, reader.GetInt64(1));
+        Assert.Equal(6, reader.GetInt64(2));
+        Assert.Equal(0, reader.GetInt64(3));
+    }
+
+    [Fact]
+    public void PruneSupersededBandProjectionEntries_HonorsRowBudgetAcrossBatches()
+    {
+        for (var index = 0; index < 3; index++)
+        {
+            SeedPruneScope(
+                "Band_Duets",
+                $"budget-{index}",
+                publishedGeneration: 10,
+                projectionGeneration: 20,
+                prunePending: true,
+                rowCount: 30_000,
+                publishedRowCount: 30_000);
+        }
+
+        var batchSizes = new ConcurrentBag<int>();
+        Db.BandProjectionPruneBeforeClearTestHook =
+            (_, scopeCount) => batchSizes.Add(scopeCount);
+
+        var result =
+            Db.PruneSupersededBandProjectionEntries();
+
+        Assert.True(result.Completed);
+        Assert.Equal(3, result.ClearedScopes);
+        Assert.Equal(3, batchSizes.Count);
+        Assert.All(
+            batchSizes,
+            static scopeCount => Assert.Equal(1, scopeCount));
+    }
+
+    [Fact]
+    public void PruneSupersededBandProjectionEntries_DoesNotClearFlagAfterConcurrentScopeChange()
+    {
+        SeedPruneScope(
+            "Band_Duets",
+            "guarded-prune",
+            publishedGeneration: 10,
+            projectionGeneration: 20,
+            prunePending: true);
+        var changes = 0;
+        Db.BandProjectionPruneBeforeClearTestHook =
+            (bandType, _) =>
+            {
+                if (!string.Equals(
+                        bandType,
+                        "Band_Duets",
+                        StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                Interlocked.Increment(ref changes);
+                using var conn =
+                    _fixture.DataSource.OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE band_current_projection_scope
+                    SET projection_generation =
+                            projection_generation + 1,
+                        updated_at = now()
+                    WHERE song_id = 'guarded-prune'
+                      AND band_type = 'Band_Duets';
+                    """;
+                cmd.ExecuteNonQuery();
+            };
+
+        var result =
+            Db.PruneSupersededBandProjectionEntries();
+
+        Assert.False(result.Completed);
+        Assert.Equal(3, changes);
+        using var conn = _fixture.DataSource.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT prune_pending, projection_generation
+            FROM band_current_projection_scope
+            WHERE song_id = 'guarded-prune'
+              AND band_type = 'Band_Duets';
+            """;
+        using var reader = cmd.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.True(reader.GetBoolean(0));
+        Assert.Equal(23, reader.GetInt64(1));
+    }
+
+    [Fact]
+    public async Task FailedPublicationCleanup_ClearsBandCandidateAndMarksUnpublishedScopesForPrune()
+    {
+        SeedBandRankingsSource();
+        var scope = new BandCurrentProjectionScopeKey(
+            "song_0",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        await CreateBandCurrentProjectionBuilder()
+            .RefreshScopesAsync(
+                [scope],
+                new BandCurrentProjectionRebuildOptions
+                {
+                    PublishOnSuccess = false,
+                    SkipUnchangedScopes = false,
+                });
+        var scrapeId = Db.StartScrapeRun();
+        Db.CompleteScrapeRun(
+            scrapeId,
+            songsScraped: 1,
+            totalEntries: 1,
+            totalRequests: 1,
+            totalBytes: 1);
+        Db.PrepareScrapePublication(
+            scrapeId,
+            promoteCachedResponses: false);
+        var observed = false;
+        Db.FailedPublicationBandCandidateCleanupTestHook =
+            () =>
+            {
+                using var conn =
+                    _fixture.DataSource.OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT state.candidate_generation,
+                           scope.prune_pending,
+                           scope.projection_generation,
+                           scope.last_rebuilt_at,
+                           (
+                               SELECT COUNT(*)
+                               FROM current_band_leaderboard_entries
+                               WHERE song_id = 'song_0'
+                                 AND band_type = 'Band_Duets'
+                           )
+                    FROM band_current_projection_state state
+                    CROSS JOIN band_current_projection_scope scope
+                    WHERE state.id = TRUE
+                      AND scope.song_id = 'song_0'
+                      AND scope.band_type = 'Band_Duets'
+                      AND scope.ranking_scope = 'overall'
+                      AND scope.scope_combo_id = '';
+                    """;
+                using var reader = cmd.ExecuteReader();
+                Assert.True(reader.Read());
+                observed =
+                    reader.IsDBNull(0)
+                    && reader.GetBoolean(1)
+                    && reader.GetInt64(2) == 0
+                    && reader.IsDBNull(3)
+                    && reader.GetInt64(4) > 0;
+            };
+
+        Db.FailScrapeRun(
+            scrapeId,
+            "test",
+            "forced publication failure");
+
+        Assert.True(observed);
+        using var verifyConn = _fixture.DataSource.OpenConnection();
+        using var verifyCmd = verifyConn.CreateCommand();
+        verifyCmd.CommandText = """
+            SELECT scope.prune_pending,
+                   scope.projection_generation,
+                   scope.published_generation,
+                   scope.last_rebuilt_at,
+                   (
+                       SELECT COUNT(*)
+                       FROM current_band_leaderboard_entries
+                       WHERE song_id = 'song_0'
+                         AND band_type = 'Band_Duets'
+                   )
+            FROM band_current_projection_scope scope
+            WHERE scope.song_id = 'song_0'
+              AND scope.band_type = 'Band_Duets'
+              AND scope.ranking_scope = 'overall'
+              AND scope.scope_combo_id = '';
+            """;
+        using var verifyReader = verifyCmd.ExecuteReader();
+        Assert.True(verifyReader.Read());
+        Assert.False(verifyReader.GetBoolean(0));
+        Assert.Equal(0, verifyReader.GetInt64(1));
+        Assert.True(verifyReader.IsDBNull(2));
+        Assert.True(verifyReader.IsDBNull(3));
+        Assert.Equal(0, verifyReader.GetInt64(4));
+    }
+
+    [Fact]
+    public async Task FailedPublicationCleanup_PreservesPreviouslyPublishedBandScopeAndPrunesFailedCandidate()
+    {
+        SeedBandRankingsSource();
+        var scope = new BandCurrentProjectionScopeKey(
+            "song_0",
+            "Band_Duets",
+            "overall",
+            string.Empty);
+        var initialStage =
+            await CreateBandCurrentProjectionBuilder()
+                .RefreshScopesAsync(
+                    [scope],
+                    new BandCurrentProjectionRebuildOptions
+                    {
+                        PublishOnSuccess = false,
+                        SkipUnchangedScopes = false,
+                    });
+        var publishedGeneration =
+            Assert.Single(
+                initialStage.Scopes
+                    .Select(static result => result.Generation)
+                    .Distinct());
+        var firstScrapeId = Db.StartScrapeRun();
+        Db.CompleteScrapeRun(
+            firstScrapeId,
+            songsScraped: 1,
+            totalEntries: 1,
+            totalRequests: 1,
+            totalBytes: 1);
+        var firstPrep = Db.PrepareScrapePublication(
+            firstScrapeId,
+            promoteCachedResponses: false);
+        Db.CommitPreparedScrapePublication(firstPrep);
+
+        // Stage a second candidate on top of the published generation, then fail the scrape.
+        var failedStage =
+            await CreateBandCurrentProjectionBuilder()
+                .RefreshScopesAsync(
+                    [scope],
+                    new BandCurrentProjectionRebuildOptions
+                    {
+                        PublishOnSuccess = false,
+                        SkipUnchangedScopes = false,
+                    });
+        var failedCandidateGeneration =
+            Assert.Single(
+                failedStage.Scopes
+                    .Select(static result => result.Generation)
+                    .Distinct());
+        Assert.True(failedCandidateGeneration > publishedGeneration);
+
+        var secondScrapeId = Db.StartScrapeRun();
+        Db.CompleteScrapeRun(
+            secondScrapeId,
+            songsScraped: 1,
+            totalEntries: 1,
+            totalRequests: 1,
+            totalBytes: 1);
+        Db.PrepareScrapePublication(
+            secondScrapeId,
+            promoteCachedResponses: false);
+
+        Db.FailScrapeRun(
+            secondScrapeId,
+            "test",
+            "forced second publication failure");
+
+        using var conn = _fixture.DataSource.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT state.current_generation,
+                   state.candidate_generation,
+                   scope.published_generation,
+                   scope.projection_generation,
+                   scope.status,
+                   scope.prune_pending,
+                   scope.last_rebuilt_at,
+                   (
+                       SELECT COUNT(*)
+                       FROM current_band_leaderboard_entries
+                       WHERE song_id = 'song_0'
+                         AND band_type = 'Band_Duets'
+                         AND projection_generation = @publishedGeneration
+                   ),
+                   (
+                       SELECT COUNT(*)
+                       FROM current_band_leaderboard_entries
+                       WHERE song_id = 'song_0'
+                         AND band_type = 'Band_Duets'
+                         AND projection_generation = @failedGeneration
+                   )
+            FROM band_current_projection_state state
+            CROSS JOIN band_current_projection_scope scope
+            WHERE state.id = TRUE
+              AND scope.song_id = 'song_0'
+              AND scope.band_type = 'Band_Duets'
+              AND scope.ranking_scope = 'overall'
+              AND scope.scope_combo_id = '';
+            """;
+        cmd.Parameters.AddWithValue("publishedGeneration", publishedGeneration);
+        cmd.Parameters.AddWithValue("failedGeneration", failedCandidateGeneration);
+        using var reader = cmd.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.Equal(publishedGeneration, reader.GetInt64(0));
+        Assert.True(reader.IsDBNull(1));
+        Assert.Equal(publishedGeneration, reader.GetInt64(2));
+        Assert.Equal(publishedGeneration, reader.GetInt64(3));
+        Assert.Equal("ready", reader.GetString(4));
+        Assert.False(reader.GetBoolean(5));
+        Assert.True(reader.IsDBNull(6));
+        Assert.True(reader.GetInt64(7) > 0);
+        Assert.Equal(0, reader.GetInt64(8));
     }
 
     [Fact]
@@ -3477,6 +4422,91 @@ public sealed class MetaDatabaseRankingsTests : IDisposable
         cmd.Parameters.AddWithValue("scopeComboId", scope.ScopeComboId);
         cmd.Parameters.AddWithValue("generation", generation);
         return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
+    private void SeedPruneScope(
+        string bandType,
+        string songId,
+        long publishedGeneration,
+        long projectionGeneration,
+        bool prunePending,
+        long rowCount = 1,
+        long publishedRowCount = 1)
+    {
+        using var conn = _fixture.DataSource.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO band_current_projection_scope (
+                song_id,
+                band_type,
+                ranking_scope,
+                scope_combo_id,
+                projection_generation,
+                published_generation,
+                row_count,
+                published_row_count,
+                prune_pending,
+                status,
+                last_rebuilt_at,
+                updated_at)
+            VALUES (
+                @songId,
+                @bandType,
+                'overall',
+                '',
+                @projectionGeneration,
+                @publishedGeneration,
+                @rowCount,
+                @publishedRowCount,
+                @prunePending,
+                'ready',
+                now(),
+                now());
+
+            INSERT INTO current_band_leaderboard_entries (
+                song_id,
+                band_type,
+                ranking_scope,
+                scope_combo_id,
+                team_key,
+                team_members,
+                score,
+                first_seen_at,
+                last_updated_at,
+                projection_generation,
+                computed_at)
+            SELECT @songId,
+                   @bandType,
+                   'overall',
+                   '',
+                   'team-' || generation,
+                   ARRAY['player-a', 'player-b'],
+                   generation::INTEGER,
+                   now(),
+                   now(),
+                   generation,
+                   now()
+            FROM (
+                VALUES
+                    (5::BIGINT),
+                    (@publishedGeneration::BIGINT),
+                    (@projectionGeneration::BIGINT)
+            ) generations(generation);
+            """;
+        cmd.Parameters.AddWithValue("songId", songId);
+        cmd.Parameters.AddWithValue("bandType", bandType);
+        cmd.Parameters.AddWithValue(
+            "publishedGeneration",
+            publishedGeneration);
+        cmd.Parameters.AddWithValue(
+            "projectionGeneration",
+            projectionGeneration);
+        cmd.Parameters.AddWithValue("rowCount", rowCount);
+        cmd.Parameters.AddWithValue(
+            "publishedRowCount",
+            publishedRowCount);
+        cmd.Parameters.AddWithValue("prunePending", prunePending);
+        cmd.ExecuteNonQuery();
     }
 
     private void ClearPublishedCurrentBandProjectionScopes(long stateGeneration)

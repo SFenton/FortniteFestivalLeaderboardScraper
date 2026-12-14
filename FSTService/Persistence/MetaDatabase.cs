@@ -12306,7 +12306,9 @@ public sealed partial class MetaDatabase : IMetaDatabase
              AND scope.band_type = cble.band_type
              AND scope.ranking_scope = cble.ranking_scope
              AND scope.scope_combo_id = cble.scope_combo_id
-             AND scope.published_generation = cble.projection_generation
+             AND scope.published_generation IS NOT NULL
+             AND scope.published_generation =
+                 cble.projection_generation
             WHERE cble.band_type = @bandType
               AND cble.ranking_scope = @scope
               AND cble.scope_combo_id = @comboId

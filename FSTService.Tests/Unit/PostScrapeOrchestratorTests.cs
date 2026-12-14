@@ -286,6 +286,7 @@ public class PostScrapeOrchestratorTests : IDisposable
             rebuildOptions.UseBatchedMemberStatsAggregation);
         Assert.True(rebuildOptions.SkipUnchangedScopes);
         Assert.True(rebuildOptions.DisableSynchronousCommit);
+        Assert.False(rebuildOptions.PublishOnSuccess);
         Assert.Equal(2, rebuildOptions.MaxParallelBandTypes);
         Assert.Equal(0, rebuildOptions.MaxParallelScopes);
     }

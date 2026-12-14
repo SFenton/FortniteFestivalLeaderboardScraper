@@ -439,7 +439,6 @@ public static partial class ApiEndpoints
             IMetaDatabase metaDb,
             FestivalService festivalService,
             RivalsCalculator rivalsCalculator,
-            SoloCurrentProjectionBuilder soloCurrentProjectionBuilder,
             ScrapeTimePrecomputer precomputer,
             [FromKeyedServices("RivalsCache")] ResponseCacheService rivalsCache) =>
         {
@@ -486,39 +485,50 @@ public static partial class ApiEndpoints
 
             var allSamples = new List<RivalSongSampleRow>();
             var usedLiveComputation = false;
+            var usePublishedReadScope = rivalsCache.IsFrozen;
             if (resolvedCombo.Value.IsProDrumsFamilyScope)
             {
-                foreach (var inst in instruments)
-                    allSamples.AddRange(metaDb.GetRivalSongSamples(accountId, rivalId, inst));
+                if (!usePublishedReadScope)
+                {
+                    foreach (var inst in instruments)
+                        allSamples.AddRange(metaDb.GetRivalSongSamples(accountId, rivalId, inst));
+                }
 
                 if (allSamples.Count == 0 && liveFallbackAllowed)
                 {
-                    var unavailable = ServeProjectionUnavailableIfStale(soloCurrentProjectionBuilder, instruments);
-                    if (unavailable is not null) return unavailable;
-
-                    allSamples.AddRange(rivalsCalculator.ComputeDirectProDrumsFamilySongSamples(accountId, rivalId));
-                    usedLiveComputation = true;
+                    var direct = usePublishedReadScope
+                        ? rivalsCalculator.ComputeDirectProDrumsFamilySongSamplesFromPublished(accountId, rivalId)
+                        : rivalsCalculator.ComputeDirectProDrumsFamilySongSamples(accountId, rivalId);
+                    allSamples.AddRange(direct);
+                    usedLiveComputation = direct.Count > 0;
                 }
             }
             else
             {
                 var missingSampleInstruments = new List<string>();
-                foreach (var inst in instruments)
+                if (usePublishedReadScope)
                 {
-                    var storedSamples = metaDb.GetRivalSongSamples(accountId, rivalId, inst);
-                    if (storedSamples.Count == 0)
-                        missingSampleInstruments.Add(inst);
-                    else
-                        allSamples.AddRange(storedSamples);
+                    missingSampleInstruments.AddRange(instruments);
+                }
+                else
+                {
+                    foreach (var inst in instruments)
+                    {
+                        var storedSamples = metaDb.GetRivalSongSamples(accountId, rivalId, inst);
+                        if (storedSamples.Count == 0)
+                            missingSampleInstruments.Add(inst);
+                        else
+                            allSamples.AddRange(storedSamples);
+                    }
                 }
 
                 if (missingSampleInstruments.Count > 0 && liveFallbackAllowed)
                 {
-                    var unavailable = ServeProjectionUnavailableIfStale(soloCurrentProjectionBuilder, instruments);
-                    if (unavailable is not null) return unavailable;
-
-                    allSamples.AddRange(rivalsCalculator.ComputeDirectSongSamples(accountId, rivalId, missingSampleInstruments));
-                    usedLiveComputation = true;
+                    var direct = usePublishedReadScope
+                        ? rivalsCalculator.ComputeDirectSongSamplesFromPublished(accountId, rivalId, missingSampleInstruments)
+                        : rivalsCalculator.ComputeDirectSongSamples(accountId, rivalId, missingSampleInstruments);
+                    allSamples.AddRange(direct);
+                    usedLiveComputation = direct.Count > 0;
                 }
             }
 
@@ -532,12 +542,13 @@ public static partial class ApiEndpoints
             IReadOnlyList<object> yourExclusiveSongs = Array.Empty<object>();
             if (liveGapsRequested)
             {
-                var unavailable = ServeProjectionUnavailableIfStale(soloCurrentProjectionBuilder, instruments);
-                if (unavailable is not null) return unavailable;
-
                 var gaps = resolvedCombo.Value.IsProDrumsFamilyScope
-                    ? rivalsCalculator.ComputeProDrumsFamilySongGaps(accountId, rivalId)
-                    : rivalsCalculator.ComputeSongGaps(accountId, rivalId, instruments);
+                    ? (usePublishedReadScope
+                        ? rivalsCalculator.ComputeProDrumsFamilySongGapsFromPublished(accountId, rivalId)
+                        : rivalsCalculator.ComputeProDrumsFamilySongGaps(accountId, rivalId))
+                    : (usePublishedReadScope
+                        ? rivalsCalculator.ComputeSongGapsFromPublished(accountId, rivalId, instruments)
+                        : rivalsCalculator.ComputeSongGaps(accountId, rivalId, instruments));
 
                 songsToCompete = gaps.SongsToCompete.Select(g =>
                 {
@@ -830,22 +841,6 @@ public static partial class ApiEndpoints
             behindCount = r.BehindCount,
             avgSignedDelta = r.AvgSignedDelta,
         };
-    }
-
-    private static IResult? ServeProjectionUnavailableIfStale(
-        SoloCurrentProjectionBuilder soloCurrentProjectionBuilder,
-        IReadOnlyCollection<string> instruments)
-    {
-        if (soloCurrentProjectionBuilder.AreActiveScopesFreshForInstruments(instruments))
-            return null;
-
-        return Results.Json(
-            new
-            {
-                error = "Live rival comparison requires fresh solo current projections.",
-                reason = "projection_stale",
-            },
-            statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
     internal static ResolvedRivalCombo? TryResolveRivalCombo(string? combo)

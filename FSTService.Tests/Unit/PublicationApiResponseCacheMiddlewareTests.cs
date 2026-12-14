@@ -1226,6 +1226,223 @@ public sealed class PublicationApiResponseCacheMiddlewareTests
                 Arg.Any<string>());
     }
 
+    [Fact]
+    public async Task Frozen_single_flight_miss_continues_nonempty_response_when_cached_reads_are_not_required()
+    {
+        var metaDb = Substitute.For<IMetaDatabase>();
+        metaDb.GetPublicReadFreezeState().Returns(
+            PublicReadFreezeState.NotFrozen,
+            new PublicReadFreezeState(
+                true,
+                DateTime.UtcNow,
+                1302,
+                "scrape"),
+            new PublicReadFreezeState(
+                true,
+                DateTime.UtcNow,
+                1302,
+                "scrape"));
+        var gate = new PublicReadGateService(
+            metaDb,
+            NullLogger<PublicReadGateService>.Instance);
+        var cache =
+            new PublicationApiResponseCacheService(
+                metaDb,
+                gate,
+                () => 42,
+                NullLogger<
+                    PublicationApiResponseCacheService>.Instance);
+        var expected = Encoding.UTF8.GetBytes(
+            "{\"computed\":true}");
+        var middleware =
+            new PublicApiResponseCacheMiddleware(
+                async context =>
+                {
+                    context.Response.StatusCode =
+                        StatusCodes.Status200OK;
+                    context.Response.ContentType =
+                        "application/json";
+                    await context.Response.Body.WriteAsync(
+                        expected);
+                },
+                NullLogger<
+                    PublicApiResponseCacheMiddleware>.Instance);
+        var context = Context(
+            BandSongsTarget,
+            BandSongsPattern);
+
+        await middleware.InvokeAsync(
+            context,
+            metaDb,
+            gate,
+            new PublicApiCacheTelemetry(),
+            cacheService: cache);
+
+        Assert.Equal(
+            "{\"computed\":true}",
+            await Body(context));
+        Assert.Equal(
+            StatusCodes.Status200OK,
+            context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Frozen_single_flight_miss_blocks_when_cached_reads_are_required()
+    {
+        var metaDb = Substitute.For<IMetaDatabase>();
+        var frozen = new PublicReadFreezeState(
+            true,
+            DateTime.UtcNow,
+            1302,
+            PublicReadFreezeState.PublicationCommitDeferredReason);
+        metaDb.GetPublicReadFreezeState().Returns(
+            PublicReadFreezeState.NotFrozen,
+            frozen);
+        var gate = new PublicReadGateService(
+            metaDb,
+            NullLogger<PublicReadGateService>.Instance);
+        var cache = new PublicationApiResponseCacheService(
+            metaDb,
+            gate,
+            () => 42,
+            NullLogger<PublicationApiResponseCacheService>.Instance);
+        var nextCalled = false;
+        var middleware = new PublicApiResponseCacheMiddleware(
+            _ =>
+            {
+                nextCalled = true;
+                return Task.CompletedTask;
+            },
+            NullLogger<PublicApiResponseCacheMiddleware>.Instance);
+        var context = Context(BandSongsTarget, BandSongsPattern);
+
+        await middleware.InvokeAsync(
+            context,
+            metaDb,
+            gate,
+            new PublicApiCacheTelemetry(),
+            cacheService: cache);
+
+        Assert.False(nextCalled);
+        Assert.Equal(StatusCodes.Status503ServiceUnavailable, context.Response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("no-store")]
+    [InlineData("private")]
+    [InlineData("PrIvAtE=\"Set-Cookie\"")]
+    public async Task Cache_forbidden_response_is_not_written_to_either_cache(
+        string cacheControl)
+    {
+        var fixture =
+            Fixture(PublicReadFreezeState.NotFrozen);
+        fixture.MetaDb.TrySetCurrentCachedResponse(
+                42,
+                Arg.Any<string>(),
+                Arg.Any<byte[]>(),
+                Arg.Any<string>())
+            .Returns(Cached(PublishedBandSongsJson));
+        var calls = 0;
+        var middleware =
+            new PublicApiResponseCacheMiddleware(
+                async context =>
+                {
+                    calls++;
+                    context.Response.StatusCode =
+                        StatusCodes.Status200OK;
+                    context.Response.ContentType =
+                        "application/json";
+                    context.Response.Headers.CacheControl =
+                        cacheControl;
+                    await context.Response.Body.WriteAsync(
+                        PublishedBandSongsJson);
+                },
+                NullLogger<
+                    PublicApiResponseCacheMiddleware>.Instance);
+        var context = Context(
+            BandSongsTarget,
+            BandSongsPattern);
+
+        await middleware.InvokeAsync(
+            context,
+            fixture.MetaDb,
+            fixture.Gate,
+            fixture.Telemetry,
+            cacheService: fixture.Cache);
+
+        var secondContext = Context(
+            BandSongsTarget,
+            BandSongsPattern);
+        await middleware.InvokeAsync(
+            secondContext,
+            fixture.MetaDb,
+            fixture.Gate,
+            fixture.Telemetry,
+            cacheService: fixture.Cache);
+
+        Assert.Equal(2, calls);
+        Assert.Equal(
+            Encoding.UTF8.GetString(PublishedBandSongsJson),
+            await Body(context));
+        Assert.Equal(
+            Encoding.UTF8.GetString(PublishedBandSongsJson),
+            await Body(secondContext));
+        fixture.MetaDb.DidNotReceive()
+            .TrySetCurrentCachedResponse(
+                Arg.Any<long>(),
+                Arg.Any<string>(),
+                Arg.Any<byte[]>(),
+                Arg.Any<string>());
+    }
+
+    [Fact]
+    public async Task Frozen_rivals_miss_continues_to_endpoint_when_cached_reads_are_required()
+    {
+        var fixture = Fixture(
+            new PublicReadFreezeState(
+                true,
+                DateTime.UtcNow,
+                1302,
+                PublicReadFreezeState.PublicationCommitDeferredReason));
+        var nextCalled = false;
+        var middleware = new PublicApiResponseCacheMiddleware(
+            async ctx =>
+            {
+                nextCalled = true;
+                ctx.Response.StatusCode =
+                    StatusCodes.Status200OK;
+                await ctx.Response.WriteAsync(
+                    "{\"source\":\"precomputed\"}");
+            },
+            NullLogger<
+                PublicApiResponseCacheMiddleware>.Instance);
+        var context = ContextWithMetadata(
+            "/api/player/acct_1/rivals/03/pub_rival?limit=0",
+            "/api/player/{accountId}/rivals/{combo}/{rivalId}",
+            PublicationBound.Instance,
+            EndpointHandlesFailedCandidateRead.Instance);
+        var plan = Plan(context);
+
+        Assert.True(plan.FreezeCritical);
+        Assert.True(plan.AllowWriteThrough);
+        Assert.True(plan.EndpointHandlesFrozenMiss);
+
+        await middleware.InvokeAsync(
+            context,
+            fixture.MetaDb,
+            fixture.Gate,
+            fixture.Telemetry,
+            cacheService: fixture.Cache);
+
+        Assert.True(nextCalled);
+        Assert.Equal(
+            StatusCodes.Status200OK,
+            context.Response.StatusCode);
+        Assert.Equal(
+            "miss",
+            context.Response.Headers["X-FST-Public-Cache"]);
+    }
+
     private static CacheFixture Fixture(
         PublicReadFreezeState state)
     {

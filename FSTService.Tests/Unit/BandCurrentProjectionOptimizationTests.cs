@@ -549,6 +549,67 @@ public sealed class BandCurrentProjectionOptimizationTests(
     }
 
     [Fact]
+    public async Task PerSongPublishFailureReconciliationDoesNotLowerPrePublishCurrentGeneration()
+    {
+        using var fixture = new InMemoryMetaDatabase();
+        var scopes = Seed(fixture, 2, 4);
+        await PrimeAsync(fixture, scopes);
+
+        long publishedGeneration;
+        await using (var conn = await fixture.DataSource.OpenConnectionAsync())
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT MAX(published_generation)
+                FROM band_current_projection_scope;
+                """;
+            publishedGeneration = Convert.ToInt64(await cmd.ExecuteScalarAsync());
+        }
+
+        // Simulate an earlier empty-delta publication commit that advanced
+        // current_generation beyond MAX(published_generation).
+        var prePublishCurrentGeneration = publishedGeneration + 10;
+        await using (var conn = await fixture.DataSource.OpenConnectionAsync())
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                UPDATE band_current_projection_state
+                SET current_generation = @gen,
+                    updated_at = now()
+                WHERE id = TRUE;
+                """;
+            cmd.Parameters.AddWithValue("gen", prePublishCurrentGeneration);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await MarkSourceChangedAsync(fixture, [scopes[0].SongId]);
+        var builder = CreateBuilder(fixture);
+        builder.BeforePerSongPublishParallelLoopTestHook =
+            () => throw new OperationCanceledException(
+                "Simulated interruption after global generation bump.");
+
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            () => builder.RefreshScopesAsync(
+                [scopes[0]],
+                ProductionOptions(useCandidate: true, publishParallelism: 2)));
+
+        await using (var conn = await fixture.DataSource.OpenConnectionAsync())
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT current_generation
+                FROM band_current_projection_state
+                WHERE id = TRUE;
+                """;
+            var reconciledGeneration =
+                Convert.ToInt64(await cmd.ExecuteScalarAsync());
+            // Must undo the tentative bump (prePublishCurrentGeneration + 1)
+            // without regressing below prePublishCurrentGeneration to publishedGeneration.
+            Assert.Equal(prePublishCurrentGeneration, reconciledGeneration);
+        }
+    }
+
+    [Fact]
     public async Task PerSongPublishCleansUnsettledScopeCandidatesOnly()
     {
         using var fixture = new InMemoryMetaDatabase();
@@ -1331,6 +1392,9 @@ public sealed class BandCurrentProjectionOptimizationTests(
         command.Parameters.AddWithValue(
             "now",
             DateTime.UtcNow);
+        command.Parameters.AddWithValue(
+            "publishOnSuccess",
+            true);
         var json = Assert.IsType<string>(
             await command.ExecuteScalarAsync());
         return JsonDocument.Parse(json);

@@ -918,16 +918,6 @@ public static partial class ApiEndpoints
             var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(httpContext, publicationCache);
             if (frozenMiss is not null) return frozenMiss;
 
-            if (!metaDb.IsBandCurrentProjectionGloballyPublished())
-            {
-                httpContext.Response.Headers.CacheControl = "no-store";
-                httpContext.Response.Headers["Retry-After"] = "30";
-                return Results.Problem(
-                    title: "Published band song data unavailable",
-                    detail: "The band song projection has not been promoted with the published scrape yet. Retry shortly.",
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
-
             var extremes = metaDb.GetBandSongPerformanceExtremes(
                 bandType,
                 teamKey,
@@ -936,12 +926,17 @@ public static partial class ApiEndpoints
                 BandSongPerformanceReadMode.Published);
             if (!extremes.IsAvailable)
             {
-                httpContext.Response.Headers.CacheControl = "no-store";
-                httpContext.Response.Headers["Retry-After"] = "30";
-                return Results.Problem(
-                    title: "Published band song data unavailable",
-                    detail: "A stable published band song projection is not available for this request yet. Retry shortly.",
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
+                httpContext.Response.Headers.CacheControl =
+                    "no-store";
+                return Results.Ok(new
+                {
+                    bandType,
+                    teamKey,
+                    comboId = comboValidation.ComboId,
+                    limit = effectiveLimit,
+                    best = Array.Empty<object>(),
+                    worst = Array.Empty<object>(),
+                });
             }
 
             return Results.Ok(new
@@ -979,28 +974,22 @@ public static partial class ApiEndpoints
             var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(httpContext, publicationCache);
             if (frozenMiss is not null) return frozenMiss;
 
-            if (!metaDb.IsBandCurrentProjectionGloballyPublished())
-            {
-                httpContext.Response.Headers.CacheControl = "no-store";
-                httpContext.Response.Headers["Retry-After"] = "30";
-                return Results.Problem(
-                    title: "Published band song data unavailable",
-                    detail: "The band song projection has not been promoted with the published scrape yet. Retry shortly.",
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
-
             var published = metaDb.GetPublishedBandSongPerformances(
                 bandType,
                 teamKey,
                 comboValidation.ComboId);
             if (!published.IsAvailable)
             {
-                httpContext.Response.Headers.CacheControl = "no-store";
-                httpContext.Response.Headers["Retry-After"] = "30";
-                return Results.Problem(
-                    title: "Published band song data unavailable",
-                    detail: "A stable published band song projection is not available for this request yet. Retry shortly.",
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
+                httpContext.Response.Headers.CacheControl =
+                    "no-store";
+                return Results.Ok(new
+                {
+                    bandType,
+                    teamKey,
+                    comboId = comboValidation.ComboId,
+                    count = 0,
+                    entries = Array.Empty<object>(),
+                });
             }
 
             return Results.Ok(new

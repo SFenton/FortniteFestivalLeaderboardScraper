@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: operations
-last_verified: 2026-12-10
-last_verified_commit: 3fa637f5
+last_verified: 2026-12-13
+last_verified_commit: 6aa17a3f
 sources:
   - FSTService/Persistence/MetaDatabase.FrozenAcquisitionAbandonment.cs
   - FSTService/Persistence/MetaDatabase.StartupFrozenAcquisitionRecovery.cs
@@ -82,6 +82,15 @@ Before guarded worker recovery, apply the candidate release schema with
 requires the four acquisition-checkpoint columns and validated
 `ck_scrape_log_acquisition_checkpoint` constraint before it can select a boot
 mode or start `fstworker`.
+
+Band projection schema initialization may create
+`ix_bcps_promote_pending` and `ix_bcps_prune_pending` with ordinary
+`CREATE INDEX IF NOT EXISTS`. Both are small partial indexes over
+`band_current_projection_scope`, not the 136 GB projection-entry partitions,
+and their creation still belongs to the normal bounded startup/schema
+admission window. The one-time `published_generation` backfill runs only when
+that legacy column is absent; a normal restart must not make a ready candidate
+public.
 
 ## Offline report-only observation
 
@@ -781,6 +790,18 @@ permission to restore or rewrite production.
 During a scrape the worker freezes public reads on the prior published
 generation. Failed or incomplete candidates do not replace it. If durable
 failure isolation is uncertain, the system remains fail-closed.
+
+Band projection promotion advances pointers and aggregate deltas inside the
+exclusive publication transaction. Deleting superseded entry rows is
+deliberately post-commit: one worker per band partition, bounded to 200 scopes
+and an estimated 25,000-row budget initially, with 1-second lock timeouts and
+30-second statement timeouts. Timeout retries halve those limits, and a
+ten-minute invocation budget bounds each worker startup/publication cleanup.
+Concurrent rebuilds or promotions retain `prune_pending` for a later retry.
+Startup recovery and every successful/failed publication cleanup drain the
+backlog outside publication advisory locks; observing a backlog is therefore a
+freshness/capacity warning, not a reason to move the DELETE into commit or to
+clear flags manually.
 
 Preserve:
 

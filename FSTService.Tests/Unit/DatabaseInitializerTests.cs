@@ -62,6 +62,109 @@ public class DatabaseInitializerTests : IDisposable
     }
 
     [Fact]
+    public async Task EnsureSchemaAsync_does_not_promote_ready_unpublished_band_candidate()
+    {
+        using (var conn = _metaFixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                INSERT INTO band_current_projection_scope (
+                    song_id,
+                    band_type,
+                    ranking_scope,
+                    scope_combo_id,
+                    projection_generation,
+                    published_generation,
+                    row_count,
+                    published_row_count,
+                    status,
+                    updated_at)
+                VALUES (
+                    'initializer-candidate',
+                    'Band_Duets',
+                    'overall',
+                    '',
+                    42,
+                    NULL,
+                    3,
+                    0,
+                    'ready',
+                    now());
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        await DatabaseInitializer.EnsureSchemaAsync(
+            _metaFixture.DataSource);
+        await DatabaseInitializer.EnsureSchemaAsync(
+            _metaFixture.DataSource);
+
+        using var connection =
+            _metaFixture.DataSource.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT published_generation
+            FROM band_current_projection_scope
+            WHERE song_id = 'initializer-candidate';
+            """;
+        Assert.True(command.ExecuteScalar() is null or DBNull);
+    }
+
+    [Fact]
+    public async Task EnsureSchemaAsync_backfills_legacy_band_scope_once()
+    {
+        using (var conn = _metaFixture.DataSource.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                INSERT INTO band_current_projection_scope (
+                    song_id,
+                    band_type,
+                    ranking_scope,
+                    scope_combo_id,
+                    projection_generation,
+                    published_generation,
+                    row_count,
+                    published_row_count,
+                    status,
+                    updated_at)
+                VALUES (
+                    'initializer-legacy',
+                    'Band_Duets',
+                    'overall',
+                    '',
+                    17,
+                    NULL,
+                    4,
+                    0,
+                    'ready',
+                    now());
+                DROP INDEX ix_bcps_promote_pending;
+                DROP INDEX ix_bcps_scope_published;
+                ALTER TABLE band_current_projection_scope
+                    DROP COLUMN published_generation;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        await DatabaseInitializer.EnsureSchemaAsync(
+            _metaFixture.DataSource);
+
+        using var connection =
+            _metaFixture.DataSource.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT published_generation, published_row_count
+            FROM band_current_projection_scope
+            WHERE song_id = 'initializer-legacy';
+            """;
+        using var reader = command.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.Equal(17, reader.GetInt64(0));
+        Assert.Equal(4, reader.GetInt64(1));
+    }
+
+    [Fact]
     public async Task EnsureSchemaAsync_creates_idempotent_leaderboard_population_guard()
     {
         await DatabaseInitializer.EnsureSchemaAsync(

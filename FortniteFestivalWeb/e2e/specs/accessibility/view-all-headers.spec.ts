@@ -32,12 +32,12 @@ function sectionOf(header: Locator): Locator {
   return header.locator('xpath=..');
 }
 
+/* Polls so staggered fadeInUp transforms (which can lose 1 float32 ULP at
+ * large y-offsets, e.g. 43.99988 px) settle before the floor is enforced. */
 async function expectMinTarget(locator: Locator) {
   await expect(locator).toBeVisible();
-  const box = await locator.boundingBox();
-  expect(box, 'target has a layout box').not.toBeNull();
-  expect(box!.height).toBeGreaterThanOrEqual(MIN_TARGET_PX);
-  expect(box!.width).toBeGreaterThanOrEqual(MIN_TARGET_PX);
+  await expect.poll(async () => (await locator.boundingBox())?.height ?? 0, { message: 'target height' }).toBeGreaterThanOrEqual(MIN_TARGET_PX);
+  await expect.poll(async () => (await locator.boundingBox())?.width ?? 0, { message: 'target width' }).toBeGreaterThanOrEqual(MIN_TARGET_PX);
 }
 
 async function expectNoBlockingAxeViolations(page: Page) {

@@ -973,14 +973,20 @@ public class PublicReadGateTests
     [InlineData("?accountId=selectedAcct")]
     [InlineData("?teamKey=selectedAcct%3AselectedMate")]
     [InlineData("?selectedBandType=Band_Duets&selectedTeamKey=selectedAcct%3AselectedMate")]
-    public void PublicApiResponseCachePolicy_DoesNotCacheSelectedOverlayQueries(string query)
+    public void PublicApiResponseCachePolicy_CachesSelectedOverlayQueriesUnderDistinctKeys(string query)
     {
-        var context = new DefaultHttpContext();
-        context.Request.Method = HttpMethods.Get;
-        context.Request.Path = "/api/leaderboard/song_1/bands/all";
-        context.Request.QueryString = new QueryString(query);
+        var baseContext = new DefaultHttpContext();
+        baseContext.Request.Method = HttpMethods.Get;
+        baseContext.Request.Path = "/api/leaderboard/song_1/bands/all";
 
-        Assert.False(PublicApiResponseCachePolicy.IsCacheableRequest(context.Request, out _));
+        var overlayContext = new DefaultHttpContext();
+        overlayContext.Request.Method = HttpMethods.Get;
+        overlayContext.Request.Path = "/api/leaderboard/song_1/bands/all";
+        overlayContext.Request.QueryString = new QueryString(query);
+
+        Assert.True(PublicApiResponseCachePolicy.IsCacheableRequest(baseContext.Request, out var baseKey));
+        Assert.True(PublicApiResponseCachePolicy.IsCacheableRequest(overlayContext.Request, out var overlayKey));
+        Assert.NotEqual(baseKey, overlayKey);
     }
 
     [Fact]

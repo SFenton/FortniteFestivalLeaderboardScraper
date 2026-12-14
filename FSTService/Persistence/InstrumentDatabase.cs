@@ -43,6 +43,10 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
     /// scrape_publication_state instead of the worker's active snapshot state.
     /// </summary>
     public bool UsePublishedScopeSources { get; set; }
+    private bool UsePublishedScopeSourcesForRead =>
+        UsePublishedScopeSources || PublishedSoloReadScope.Value;
+
+    private static readonly AsyncLocal<bool> PublishedSoloReadScope = new();
 
     /// <summary>
     /// When true, worker-side current-state reads resolve finalized snapshots
@@ -64,6 +68,16 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
     /// </summary>
     internal static bool IsValidatedProjectionReadScopeActive => ValidatedProjectionReadScope.Value;
 
+    internal static IDisposable BeginPublishedSoloReadScope()
+    {
+        var previous = PublishedSoloReadScope.Value;
+        PublishedSoloReadScope.Value = true;
+        return new PublishedSoloReadScopeHandle(previous);
+    }
+
+    internal static bool IsPublishedSoloReadScopeActive =>
+        PublishedSoloReadScope.Value;
+
     /// <summary>
     /// Lets projected current-state reads issued from this async flow (and work it
     /// starts) match ready scopes against the active snapshot during the
@@ -84,6 +98,17 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
                 ValidatedProjectionReadScope.Value = previous;
+        }
+    }
+
+    private sealed class PublishedSoloReadScopeHandle(bool previous) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                PublishedSoloReadScope.Value = previous;
         }
     }
 
@@ -329,7 +354,7 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
             string songId)
     {
         var cmd = conn.CreateCommand();
-        var projectionGenerationGuard = UsePublishedScopeSources
+        var projectionGenerationGuard = UsePublishedScopeSourcesForRead
             ? $"""
                 AND (
                     scope.row_count = 0
@@ -409,7 +434,7 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
             NpgsqlConnection conn)
     {
         var cmd = conn.CreateCommand();
-        var projectionGenerationGuard = UsePublishedScopeSources
+        var projectionGenerationGuard = UsePublishedScopeSourcesForRead
             ? $"""
                 OR (
                     scope.row_count > 0
@@ -464,7 +489,7 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
         try
         {
             using var cmd = conn.CreateCommand();
-            var projectionGenerationGuard = UsePublishedScopeSources
+            var projectionGenerationGuard = UsePublishedScopeSourcesForRead
                 ? $"""
                     AND (
                         scope.row_count = 0
@@ -4015,10 +4040,10 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
         var liveAccountFilter = filterAccounts ? "AND live.account_id = ANY(@accountIds)" : string.Empty;
         var snapshotAccountFilter = filterAccounts ? "AND snapshot.account_id = ANY(@accountIds)" : string.Empty;
         var overlayAccountFilter = filterAccounts ? "AND overlay.account_id = ANY(@accountIds)" : string.Empty;
-        var allowLegacyRows = !UsePublishedScopeSources && !UseSnapshotOverlayWorkerReaders
+        var allowLegacyRows = !UsePublishedScopeSourcesForRead && !UseSnapshotOverlayWorkerReaders
             ? "TRUE"
             : "FALSE";
-        var allowUnmappedOverlayRows = UsePublishedScopeSources ? "FALSE" : "TRUE";
+        var allowUnmappedOverlayRows = UsePublishedScopeSourcesForRead ? "FALSE" : "TRUE";
 
         return $"""
             WITH {BuildSelectedSourceCtes(filterSong)},
@@ -4088,7 +4113,7 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
 
     private string BuildSelectedSourceCtes(bool filterSong)
     {
-        if (UsePublishedScopeSources)
+        if (UsePublishedScopeSourcesForRead)
         {
             var songFilter = filterSong ? "AND source.song_id = @songId" : string.Empty;
             return $"""
@@ -4117,7 +4142,7 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
 
     private string BuildProjectionSourceCtes(bool filterSong)
     {
-        if (UsePublishedScopeSources)
+        if (UsePublishedScopeSourcesForRead)
         {
             var publishedSongFilter = filterSong ? "AND source.song_id = @songId" : string.Empty;
             return $"""
@@ -4187,8 +4212,8 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
         var totalProjection = includeTotalCount ? "total_count" : "0";
         var totalComputation = includeTotalCount ? ", COUNT(*) OVER ()::INT AS total_count" : string.Empty;
         var scoreFilter = hasMaxScore ? "WHERE score <= @maxScore" : string.Empty;
-        var allowLegacyRows = !UsePublishedScopeSources && !UseSnapshotOverlayWorkerReaders ? "TRUE" : "FALSE";
-        var allowUnmappedOverlayRows = UsePublishedScopeSources ? "FALSE" : "TRUE";
+        var allowLegacyRows = !UsePublishedScopeSourcesForRead && !UseSnapshotOverlayWorkerReaders ? "TRUE" : "FALSE";
+        var allowUnmappedOverlayRows = UsePublishedScopeSourcesForRead ? "FALSE" : "TRUE";
 
         return $"""
             WITH {BuildSelectedSourceCtes(filterSong: true)},
@@ -4265,8 +4290,8 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
 
     private string BuildCurrentStateSongIdsForAccountSql()
     {
-        var allowLegacyRows = !UsePublishedScopeSources && !UseSnapshotOverlayWorkerReaders ? "TRUE" : "FALSE";
-        var allowUnmappedOverlayRows = UsePublishedScopeSources ? "FALSE" : "TRUE";
+        var allowLegacyRows = !UsePublishedScopeSourcesForRead && !UseSnapshotOverlayWorkerReaders ? "TRUE" : "FALSE";
+        var allowUnmappedOverlayRows = UsePublishedScopeSourcesForRead ? "FALSE" : "TRUE";
         return
         $"""
             WITH {BuildSelectedSourceCtes(filterSong: false)},
@@ -4328,7 +4353,7 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
 
     private string BuildCurrentStateResolvedEntriesSql()
     {
-        if (UsePublishedScopeSources)
+        if (UsePublishedScopeSourcesForRead)
         {
             return $"""
                 WITH {PublishedSoloScopeSql.CurrentResolvedEntriesCte}
@@ -4436,7 +4461,7 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
             ? "account_id = ANY(@accountIds)"
             : "account_id = @accountId";
         var accountProjection = includeAccountId ? "account_id, " : string.Empty;
-        if (UsePublishedScopeSources)
+        if (UsePublishedScopeSourcesForRead)
         {
             return $"""
                 WITH {PublishedSoloScopeSql.CurrentResolvedEntriesCte},
@@ -4475,8 +4500,8 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
                 """;
         }
 
-        var allowLegacyRows = !UsePublishedScopeSources && !UseSnapshotOverlayWorkerReaders ? "TRUE" : "FALSE";
-        var allowUnmappedOverlayRows = UsePublishedScopeSources ? "FALSE" : "TRUE";
+        var allowLegacyRows = !UsePublishedScopeSourcesForRead && !UseSnapshotOverlayWorkerReaders ? "TRUE" : "FALSE";
+        var allowUnmappedOverlayRows = UsePublishedScopeSourcesForRead ? "FALSE" : "TRUE";
         return $"""
             WITH {BuildSelectedSourceCtes(filterSong: false)},
             base_rows AS (

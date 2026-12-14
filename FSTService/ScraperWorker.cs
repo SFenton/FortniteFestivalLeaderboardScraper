@@ -325,6 +325,24 @@ public sealed class ScraperWorker : BackgroundService
         await ResumeDeferredPublicationBeforeGatesAsync(
             stoppingToken);
 
+        try
+        {
+            _persistence.Meta
+                .PruneSupersededBandProjectionEntries(
+                    stoppingToken);
+        }
+        catch (OperationCanceledException)
+            when (stoppingToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(
+                ex,
+                "Startup band projection pruning failed; pending superseded rows will be retried after the next publication or worker restart.");
+        }
+
         // --api-only mode: skip scrape work. Song catalog freshness is owned by
         // SongCatalogRefreshWorker, which is registered directly by Program.cs.
         if (opts.ApiOnly)
@@ -1750,24 +1768,29 @@ public sealed class ScraperWorker : BackgroundService
                         _workerStatus?.UpdateOperation(
                             "scrape.publication",
                             subOperation: "preparing_publication_candidate");
-                        var publicationPreparation =
+                        PublicationPreparationResult PrepareCurrentPublication() =>
                             _persistence.Meta.PrepareScrapePublication(
-                            result.ScrapeId,
-                            promoteCachedResponses:
-                                postScrapePhases.HasFlag(ScrapePhase.SoloPrecompute),
-                            expectedPublishedScopeCount: expectedPublishedScopeCount,
-                            queueImprovementNotifications: queueImprovementNotifications,
-                            improvementNotificationProjectionScopes:
-                                improvementNotificationProjectionScopes,
-                            rankingsInputCutoffUtc:
-                                ctx.RankingsInputCutoffUtc);
+                                result.ScrapeId,
+                                promoteCachedResponses:
+                                    postScrapePhases.HasFlag(ScrapePhase.SoloPrecompute),
+                                expectedPublishedScopeCount: expectedPublishedScopeCount,
+                                queueImprovementNotifications: queueImprovementNotifications,
+                                improvementNotificationProjectionScopes:
+                                    improvementNotificationProjectionScopes,
+                                rankingsInputCutoffUtc:
+                                    ctx.RankingsInputCutoffUtc);
+                        var publicationPreparation =
+                            PrepareCurrentPublication();
                         _workerStatus?.UpdateOperation(
                             "scrape.publication",
                             subOperation: "draining_publication_readers");
-                        var publicationCommit =
+                        var (effectivePublicationPreparation, publicationCommit) =
                             await CommitPreparedWithContentionRetriesAsync(
                                 publicationPreparation,
+                                PrepareCurrentPublication,
                                 ct);
+                        publicationPreparation =
+                            effectivePublicationPreparation;
                         publicationDurablyCommitted = true;
                         publishedScrapeId = result.ScrapeId;
                         publishedNewState = true;
@@ -2116,15 +2139,37 @@ public sealed class ScraperWorker : BackgroundService
         var rankingsVerified = false;
         try
         {
-            // A deferred ready candidate commits without re-preparation; repeat
+            // A deferred ready candidate commits without re-preparation unless
+            // the band projection generation advanced while deferred; repeat
             // preparation's ranking checks (outside the cutover) first.
             _persistence.Meta.VerifyPublishableRankings(
                 preparation.ScrapeId);
             rankingsVerified = true;
-            commit =
+            var deferredNotificationScopes =
+                string.IsNullOrWhiteSpace(
+                    preparation.ImprovementNotificationProjectionScopesJson)
+                    ? Array.Empty<SoloCurrentProjectionScopeKey>()
+                    : System.Text.Json.JsonSerializer.Deserialize<SoloCurrentProjectionScopeKey[]>(
+                        preparation.ImprovementNotificationProjectionScopesJson)
+                        ?? Array.Empty<SoloCurrentProjectionScopeKey>();
+            PublicationPreparationResult ReprepareDeferredPublication() =>
+                _persistence.Meta.PrepareScrapePublication(
+                    preparation.ScrapeId,
+                    promoteCachedResponses: preparation.PromoteCachedResponses,
+                    expectedPublishedScopeCount:
+                        preparation.ExpectedPublishedScopeCount,
+                    queueImprovementNotifications:
+                        preparation.QueueImprovementNotifications,
+                    improvementNotificationProjectionScopes:
+                        deferredNotificationScopes,
+                    rankingsInputCutoffUtc: preparation.RankingsInputCutoffUtc);
+            var (effectivePreparation, deferredCommit) =
                 await CommitPreparedWithContentionRetriesAsync(
                     preparation,
+                    ReprepareDeferredPublication,
                     ct);
+            preparation = effectivePreparation;
+            commit = deferredCommit;
         }
         catch (Exception ex)
             when (!rankingsVerified
@@ -2327,91 +2372,133 @@ public sealed class ScraperWorker : BackgroundService
             Detail: null);
     }
 
-    private async Task<PublicationCommitResult>
+    private async Task<(
+        PublicationPreparationResult Preparation,
+        PublicationCommitResult Commit)>
         CommitPreparedWithContentionRetriesAsync(
             PublicationPreparationResult preparation,
+            Func<PublicationPreparationResult>? reprepare,
             CancellationToken ct)
     {
+        var currentPreparation = preparation;
         Exception? lastContention = null;
         var attempts = Math.Max(
             1,
             _publicationCommitOptions
                 .ContentionRetryAttempts);
+        var retryDelay = TimeSpan.FromMilliseconds(
+            Math.Max(
+                1,
+                _publicationCommitOptions
+                    .ContentionRetryDelayMilliseconds));
         ScrapeLifecycleNotifier.PublicationCommitIntentLease?
             commitIntent = null;
-        for (var attempt = 1;
-             attempt <= attempts && commitIntent is null;
-             attempt++)
-        {
-            try
-            {
-                commitIntent =
-                    _lifecycle.PublicationCommitStarting(
-                        preparation.ScrapeId);
-            }
-            catch (PublicationCommitBusyException ex)
-            {
-                lastContention = ex;
-                if (attempt >= attempts)
-                {
-                    throw new PublicationCommitDeferredException(
-                        preparation.ScrapeId,
-                        ex);
-                }
-
-                _log.LogWarning(
-                    ex,
-                    "Publication {PublicationId} could not acquire commit-intent ownership on attempt {Attempt}/{Attempts}; retrying.",
-                    preparation.PublicationId,
-                    attempt,
-                    attempts);
-                try
-                {
-                    await Task.Delay(
-                        TimeSpan.FromMilliseconds(
-                            Math.Max(
-                                1,
-                                _publicationCommitOptions
-                                    .ContentionRetryDelayMilliseconds)),
-                        ct);
-                }
-                catch (OperationCanceledException cancellationEx)
-                    when (ct.IsCancellationRequested)
-                {
-                    throw new PublicationCommitShutdownDeferredException(
-                        preparation.ScrapeId,
-                        cancellationEx);
-                }
-            }
-        }
-
-        if (commitIntent is null)
-        {
-            throw new PublicationCommitDeferredException(
-                preparation.ScrapeId,
-                lastContention
-                ?? new InvalidOperationException(
-                    "Publication commit-intent acquisition exhausted."));
-        }
-
         var transferCommitIntent = false;
+        var needsReprepare = false;
         try
         {
             for (var attempt = 1; attempt <= attempts; attempt++)
             {
+                if (needsReprepare && reprepare is not null)
+                {
+                    try
+                    {
+                        currentPreparation = reprepare();
+                        needsReprepare = false;
+                    }
+                    catch (OperationCanceledException cancellationEx)
+                        when (ct.IsCancellationRequested)
+                    {
+                        throw new PublicationCommitShutdownDeferredException(
+                            currentPreparation.ScrapeId,
+                            cancellationEx);
+                    }
+                    catch (PublicationCommitBusyException reprepareBusyEx)
+                    {
+                        lastContention = reprepareBusyEx;
+                        if (attempt >= attempts)
+                        {
+                            throw new PublicationCommitDeferredException(
+                                currentPreparation.ScrapeId,
+                                reprepareBusyEx);
+                        }
+
+                        _log.LogWarning(
+                            reprepareBusyEx,
+                            "Publication {PublicationId} re-preparation hit contention on attempt {Attempt}/{Attempts}; retrying.",
+                            currentPreparation.PublicationId,
+                            attempt,
+                            attempts);
+                        try
+                        {
+                            await Task.Delay(retryDelay, ct);
+                        }
+                        catch (OperationCanceledException cancellationEx)
+                            when (ct.IsCancellationRequested)
+                        {
+                            throw new PublicationCommitShutdownDeferredException(
+                                currentPreparation.ScrapeId,
+                                cancellationEx);
+                        }
+
+                        continue;
+                    }
+                }
+
+                if (commitIntent is null)
+                {
+                    try
+                    {
+                        commitIntent =
+                            _lifecycle.PublicationCommitStarting(
+                                currentPreparation.ScrapeId);
+                    }
+                    catch (PublicationCommitBusyException ex)
+                    {
+                        lastContention = ex;
+                        if (attempt >= attempts)
+                        {
+                            throw new PublicationCommitDeferredException(
+                                currentPreparation.ScrapeId,
+                                ex);
+                        }
+
+                        _log.LogWarning(
+                            ex,
+                            "Publication {PublicationId} could not acquire commit-intent ownership on attempt {Attempt}/{Attempts}; retrying.",
+                            currentPreparation.PublicationId,
+                            attempt,
+                            attempts);
+                        try
+                        {
+                            await Task.Delay(retryDelay, ct);
+                        }
+                        catch (OperationCanceledException cancellationEx)
+                            when (ct.IsCancellationRequested)
+                        {
+                            throw new PublicationCommitShutdownDeferredException(
+                                currentPreparation.ScrapeId,
+                                cancellationEx);
+                        }
+
+                        continue;
+                    }
+                }
+
                 try
                 {
-                    return _persistence.Meta
+                    var commit = _persistence.Meta
                         .CommitPreparedScrapePublication(
-                            preparation,
+                            currentPreparation,
                             commitIntent.CommitIntent);
+                    return (currentPreparation, commit);
                 }
                 catch (OperationCanceledException cancellationEx)
                     when (ct.IsCancellationRequested)
                 {
                     commitIntent.Defer();
                     throw new PublicationCommitShutdownDeferredException(
-                        preparation.ScrapeId,
+                        currentPreparation.ScrapeId,
                         cancellationEx);
                 }
                 catch (PublicationCommitDeadlineExceededException ex)
@@ -2419,8 +2506,42 @@ public sealed class ScraperWorker : BackgroundService
                     lastContention = ex;
                     commitIntent.Defer();
                     throw new PublicationCommitDeferredException(
-                        preparation.ScrapeId,
+                        currentPreparation.ScrapeId,
                         ex);
+                }
+                catch (PublicationCommitBusyException ex)
+                    when (ex.RequiresReprepare && reprepare is not null)
+                {
+                    lastContention = ex;
+                    if (attempt >= attempts)
+                    {
+                        commitIntent.Defer();
+                        throw new PublicationCommitDeferredException(
+                            currentPreparation.ScrapeId,
+                            ex);
+                    }
+
+                    _log.LogWarning(
+                        ex,
+                        "Publication {PublicationId} preparation became stale on attempt {Attempt}/{Attempts}; releasing commit intent and re-preparing before retry.",
+                        currentPreparation.PublicationId,
+                        attempt,
+                        attempts);
+                    commitIntent.Dispose();
+                    commitIntent = null;
+                    needsReprepare = true;
+
+                    try
+                    {
+                        await Task.Delay(retryDelay, ct);
+                    }
+                    catch (OperationCanceledException cancellationEx)
+                        when (ct.IsCancellationRequested)
+                    {
+                        throw new PublicationCommitShutdownDeferredException(
+                            currentPreparation.ScrapeId,
+                            cancellationEx);
+                    }
                 }
                 catch (PublicationCommitBusyException ex)
                 {
@@ -2429,32 +2550,26 @@ public sealed class ScraperWorker : BackgroundService
                     {
                         commitIntent.Defer();
                         throw new PublicationCommitDeferredException(
-                            preparation.ScrapeId,
+                            currentPreparation.ScrapeId,
                             ex);
                     }
 
                     _log.LogWarning(
                         ex,
                         "Publication {PublicationId} contention attempt {Attempt}/{Attempts} failed while retaining one durable commit intent; retrying.",
-                        preparation.PublicationId,
+                        currentPreparation.PublicationId,
                         attempt,
                         attempts);
                     try
                     {
-                        await Task.Delay(
-                            TimeSpan.FromMilliseconds(
-                                Math.Max(
-                                    1,
-                                    _publicationCommitOptions
-                                        .ContentionRetryDelayMilliseconds)),
-                            ct);
+                        await Task.Delay(retryDelay, ct);
                     }
                     catch (OperationCanceledException cancellationEx)
                         when (ct.IsCancellationRequested)
                     {
                         commitIntent.Defer();
                         throw new PublicationCommitShutdownDeferredException(
-                            preparation.ScrapeId,
+                            currentPreparation.ScrapeId,
                             cancellationEx);
                     }
                 }
@@ -2462,7 +2577,7 @@ public sealed class ScraperWorker : BackgroundService
                 {
                     transferCommitIntent = true;
                     throw new PublicationCommitExecutionException(
-                        preparation.ScrapeId,
+                        currentPreparation.ScrapeId,
                         ex,
                         commitIntent);
                 }
@@ -2471,11 +2586,11 @@ public sealed class ScraperWorker : BackgroundService
         finally
         {
             if (!transferCommitIntent)
-                commitIntent.Dispose();
+                commitIntent?.Dispose();
         }
 
         throw new PublicationCommitDeferredException(
-            preparation.ScrapeId,
+            currentPreparation.ScrapeId,
             lastContention
             ?? new InvalidOperationException(
                 "Publication contention retry policy exhausted."));

@@ -46,6 +46,24 @@ public sealed class LeaderboardRivalsCalculator
     }
 
     /// <summary>
+    /// Computes an instrument's rivals from the committed publication's solo
+    /// source map, without reading the worker candidate projection.
+    /// </summary>
+    public LeaderboardInstrumentRivalsResult
+        ComputeInstrumentFromPublished(
+            string userId,
+            string instrument,
+            string rankMethod)
+    {
+        using var published = InstrumentDatabase
+            .BeginPublishedSoloReadScope();
+        return ComputeInstrument(
+            userId,
+            instrument,
+            rankMethod);
+    }
+
+    /// <summary>
     /// Compute leaderboard rivals for a single user across all instruments and rank methods.
     /// </summary>
     public LeaderboardRivalsResult ComputeForUser(
