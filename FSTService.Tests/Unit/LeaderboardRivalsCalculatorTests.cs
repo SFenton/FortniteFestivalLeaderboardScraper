@@ -638,4 +638,40 @@ public sealed class LeaderboardRivalsCalculatorTests : IDisposable
                 .ThenBy(row => row.SongId)
                 .ToArray());
     }
+
+    [Fact]
+    public void ComputeHeadToHeadFromPublished_ReturnsSharedSamplesAndGapsWithoutAccountRankings()
+    {
+        var db = _persistence.GetOrCreateInstrumentDb("Solo_Guitar");
+        SeedCurrentProjection(
+            db,
+            ("song_shared_close", [("user_a", 9500, 10), ("rival_b", 9600, 9)]),
+            ("song_shared_wide", [("user_a", 9900, 2), ("rival_b", 8100, 42)]),
+            ("song_user_only", [("user_a", 9800, 5)]),
+            ("song_rival_only", [("rival_b", 9700, 3)]));
+
+        var result = _sut.ComputeHeadToHeadFromPublished(
+            "user_a",
+            "rival_b",
+            "Solo_Guitar",
+            "totalscore");
+
+        Assert.Equal(2, result.Samples.Count);
+        Assert.Equal("song_shared_close", result.Samples[0].SongId);
+        Assert.Equal(-1, result.Samples[0].RankDelta);
+        Assert.Equal(9500, result.Samples[0].UserScore);
+        Assert.Equal(9600, result.Samples[0].RivalScore);
+        Assert.Equal("song_shared_wide", result.Samples[1].SongId);
+        Assert.Equal(40, result.Samples[1].RankDelta);
+
+        var compete = Assert.Single(result.SongsToCompete);
+        Assert.Equal("song_rival_only", compete.SongId);
+        Assert.Equal(9700, compete.Score);
+        Assert.Equal(3, compete.Rank);
+
+        var exclusive = Assert.Single(result.YourExclusives);
+        Assert.Equal("song_user_only", exclusive.SongId);
+        Assert.Equal(9800, exclusive.Score);
+        Assert.Equal(5, exclusive.Rank);
+    }
 }
