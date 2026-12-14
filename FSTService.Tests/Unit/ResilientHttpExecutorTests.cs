@@ -2001,8 +2001,11 @@ public sealed class ResilientHttpExecutorTests
         // Initial requests: both CDN blocked
         handler.EnqueueHtml403();
         handler.EnqueueHtml403();
-        // All probe retries: CDN blocked (MaxCdnRetries worth)
-        for (int i = 0; i < ResilientHttpExecutor.MaxCdnRetries + 10; i++)
+        // With zero CDN delay, call 1's probe can exhaust all MaxCdnRetries and
+        // release the probe gate before call 2 handles its 403, causing call 2 to
+        // launch a second probe. Queue enough 403s for two full probe cycles so
+        // MockHttpMessageHandler never runs dry and faults the probe unexpectedly.
+        for (int i = 0; i < ResilientHttpExecutor.MaxCdnRetries * 2; i++)
             handler.EnqueueHtml403();
 
         var task1 = executor.SendAsync(() => MakeRequest(), label: "call-1");
