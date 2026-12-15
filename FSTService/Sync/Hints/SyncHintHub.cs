@@ -55,13 +55,18 @@ public sealed class SyncHintHub
             using var socket =
                 await context.WebSockets.AcceptWebSocketAsync();
             var connection = new SyncHintConnection(socket);
-            connection.Enqueue(hello);
             if (!_connections.TryAdd(connectionId, connection))
                 throw new InvalidOperationException(
                     "Sync hint connection registration collided.");
 
-            await connection.RunAsync(cancellationToken);
-            _connections.TryRemove(connectionId, out _);
+            try
+            {
+                await connection.RunAsync(hello, cancellationToken);
+            }
+            finally
+            {
+                _connections.TryRemove(connectionId, out _);
+            }
         }
         catch (OperationCanceledException)
             when (cancellationToken.IsCancellationRequested)
@@ -72,7 +77,6 @@ public sealed class SyncHintHub
             _log.LogDebug(
                 exception,
                 "Sync hint WebSocket closed unexpectedly.");
-            _connections.TryRemove(connectionId, out _);
         }
         finally
         {
@@ -144,13 +148,18 @@ public sealed class SyncHintHub
         internal bool Enqueue(ReadOnlyMemory<byte> frame) =>
             _frames.Writer.TryWrite(frame);
 
+        internal Task RunAsync(
+            CancellationToken cancellationToken) =>
+            RunAsync(hello: null, cancellationToken);
+
         internal async Task RunAsync(
+            ReadOnlyMemory<byte>? hello,
             CancellationToken cancellationToken)
         {
             using var runCancellation =
                 CancellationTokenSource
                     .CreateLinkedTokenSource(cancellationToken);
-            var sender = SendLoopAsync(runCancellation.Token);
+            var sender = SendLoopAsync(hello, runCancellation.Token);
             var receiver = ReceiveLoopAsync(runCancellation.Token);
             await Task.WhenAny(sender, receiver);
             runCancellation.Cancel();
@@ -164,25 +173,38 @@ public sealed class SyncHintHub
         }
 
         private async Task SendLoopAsync(
+            ReadOnlyMemory<byte>? hello,
             CancellationToken cancellationToken)
         {
+            if (hello is { IsEmpty: false } initialFrame)
+            {
+                await SendFrameAsync(initialFrame, cancellationToken);
+            }
+
             await foreach (var frame in
                            _frames.Reader.ReadAllAsync(
                                cancellationToken))
             {
-                using var timeout =
-                    CancellationTokenSource
-                        .CreateLinkedTokenSource(
-                            cancellationToken);
-                timeout.CancelAfter(
-                    TimeSpan.FromSeconds(
-                        SendTimeoutSeconds));
-                await _socket.SendAsync(
-                    frame,
-                    WebSocketMessageType.Text,
-                    endOfMessage: true,
-                    timeout.Token);
+                await SendFrameAsync(frame, cancellationToken);
             }
+        }
+
+        private async Task SendFrameAsync(
+            ReadOnlyMemory<byte> frame,
+            CancellationToken cancellationToken)
+        {
+            using var timeout =
+                CancellationTokenSource
+                    .CreateLinkedTokenSource(
+                        cancellationToken);
+            timeout.CancelAfter(
+                TimeSpan.FromSeconds(
+                    SendTimeoutSeconds));
+            await _socket.SendAsync(
+                frame,
+                WebSocketMessageType.Text,
+                endOfMessage: true,
+                timeout.Token);
         }
 
         private async Task ReceiveLoopAsync(

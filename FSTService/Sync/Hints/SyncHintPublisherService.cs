@@ -92,20 +92,20 @@ public sealed class SyncHintPublisherService
                     ObserverInterval,
                     _timeProvider,
                     waitCancellation.Token);
-                var signal = _signals.Reader
-                    .ReadAsync(waitCancellation.Token)
+                var waitSignal = _signals.Reader
+                    .WaitToReadAsync(waitCancellation.Token)
                     .AsTask();
                 var completed =
-                    await Task.WhenAny(observer, signal);
+                    await Task.WhenAny(observer, waitSignal);
+                waitCancellation.Cancel();
                 if (completed == observer)
                 {
-                    waitCancellation.Cancel();
                     try
                     {
-                        await signal;
+                        await waitSignal;
                     }
                     catch (OperationCanceledException)
-                        when (waitCancellation.IsCancellationRequested)
+                        when (!stoppingToken.IsCancellationRequested)
                     {
                     }
 
@@ -124,14 +124,18 @@ public sealed class SyncHintPublisherService
                 }
                 else
                 {
-                    await signal;
-                    waitCancellation.Cancel();
                     try
                     {
                         await observer;
                     }
                     catch (OperationCanceledException)
-                        when (waitCancellation.IsCancellationRequested)
+                        when (!stoppingToken.IsCancellationRequested)
+                    {
+                    }
+
+                    if (!await waitSignal)
+                        break;
+                    while (_signals.Reader.TryRead(out _))
                     {
                     }
                 }
@@ -163,7 +167,18 @@ public sealed class SyncHintPublisherService
         }
     }
 
-    private async Task<string[]> CoalesceAsync(
+    internal async Task<bool> WaitForSignalForTestAsync(
+        CancellationToken cancellationToken)
+    {
+        if (!await _signals.Reader.WaitToReadAsync(cancellationToken))
+            return false;
+        while (_signals.Reader.TryRead(out _))
+        {
+        }
+        return true;
+    }
+
+    internal async Task<string[]> CoalesceAsync(
         CancellationToken cancellationToken)
     {
         var started = _timeProvider.GetTimestamp();
@@ -177,19 +192,49 @@ public sealed class SyncHintPublisherService
             if (remaining <= 0)
                 return TakePending();
 
+            using var waitCancellation =
+                CancellationTokenSource
+                    .CreateLinkedTokenSource(cancellationToken);
             var delay = Task.Delay(
                 TimeSpan.FromSeconds(
                     remaining
                     / (double)_timeProvider.TimestampFrequency),
                 _timeProvider,
-                cancellationToken);
-            var signal = _signals.Reader
-                .ReadAsync(cancellationToken)
+                waitCancellation.Token);
+            var waitSignal = _signals.Reader
+                .WaitToReadAsync(waitCancellation.Token)
                 .AsTask();
-            var completed = await Task.WhenAny(delay, signal);
-            if (completed != signal)
+            var completed = await Task.WhenAny(delay, waitSignal);
+            waitCancellation.Cancel();
+            if (completed != waitSignal)
+            {
+                try
+                {
+                    await waitSignal;
+                }
+                catch (OperationCanceledException)
+                    when (!cancellationToken.IsCancellationRequested)
+                {
+                }
+
                 return TakePending();
-            await signal;
+            }
+
+            try
+            {
+                await delay;
+            }
+            catch (OperationCanceledException)
+                when (!cancellationToken.IsCancellationRequested)
+            {
+            }
+
+            if (!await waitSignal)
+                return TakePending();
+            while (_signals.Reader.TryRead(out _))
+            {
+            }
+
             trailing = _timeProvider.GetTimestamp()
                        + ToTimestampTicks(TrailingWait);
         }
