@@ -61,6 +61,36 @@ public sealed class SyncVersionRouterTests
     }
 
     [Fact]
+    public void Registry_exposes_sorted_ids_and_default_inclusion()
+    {
+        var services = new ServiceCollection()
+            .AddSingleton<VersionOneHandler>()
+            .BuildServiceProvider();
+        var registry = new SyncDomainRegistry(
+            [
+                new SyncDomainRegistration(
+                    "songs",
+                    1,
+                    Parse("0"),
+                    null,
+                    typeof(VersionOneHandler),
+                    DefaultIncluded: false),
+                Registration(1),
+            ],
+            services);
+
+        Assert.Equal(
+            ["artwork", "songs"],
+            registry.RegisteredDomainIds);
+        Assert.True(
+            registry.Resolve(Parse("1"))["artwork"]
+                .Registration.DefaultIncluded);
+        Assert.False(
+            registry.Resolve(Parse("1"))["songs"]
+                .Registration.DefaultIncluded);
+    }
+
+    [Fact]
     public void Mismatched_epoch_cursor_resets_domain()
     {
         using var temp = new TemporaryDirectory();

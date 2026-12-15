@@ -138,6 +138,13 @@ public sealed class SyncCursor
             : Encode(positions);
     }
 
+    /// <summary>Gets an exact opaque position for cursor-preserving merges.</summary>
+    public bool TryGetPosition(string domain, out string position)
+    {
+        position = string.Empty;
+        return _positions.TryGetValue(domain, out position!);
+    }
+
     /// <summary>Builds a cursor containing the current position of each domain.</summary>
     public static string Create(
         IEnumerable<KeyValuePair<string, string>> positions)

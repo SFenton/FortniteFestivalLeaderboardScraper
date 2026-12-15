@@ -1,0 +1,116 @@
+using System.Security.Cryptography;
+using System.Text;
+using FSTService.Api;
+using FSTService.Sync.Songs;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace FSTService.Tests.Unit;
+
+public sealed class SongsSyncStoreTests
+{
+    [Fact]
+    public void Store_applies_one_revision_and_persists_manifest_digest()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = CreateStore(temp);
+        var first = Snapshot(
+            41,
+            Item("song-b", """{"songId":"song-b","title":"B"}"""),
+            Item("song-a", """{"songId":"song-a","title":"A"}"""));
+
+        Assert.True(Commit(store, first));
+        var view = store.GetView();
+
+        Assert.NotNull(view);
+        Assert.Equal(1, view.Revision);
+        Assert.Equal(41, view.PublicationId);
+        Assert.Equal(2, view.Items.Count);
+        var expectedDigest = Convert.ToHexStringLower(
+            SHA256.HashData(
+                Encoding.UTF8.GetBytes(
+                    $"song-a\t{first.Items[1].Sha256}\n"
+                    + $"song-b\t{first.Items[0].Sha256}\n")));
+        Assert.Equal(expectedDigest, view.ManifestDigest);
+        Assert.False(Commit(store, first));
+        Assert.Equal(1, store.GetView()!.Revision);
+    }
+
+    [Fact]
+    public void Store_guards_catalog_collapse_and_compacts_whole_revisions()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = CreateStore(
+            temp,
+            new SongsSyncOptions
+            {
+                MaxChangeEntries = 1,
+                ChangeRetention = TimeSpan.FromDays(30),
+            });
+        Assert.True(Commit(
+            store,
+            Snapshot(
+                1,
+                Item("a", """{"songId":"a"}"""),
+                Item("b", """{"songId":"b"}"""),
+                Item("c", """{"songId":"c"}"""))));
+        Assert.False(Commit(
+            store,
+            Snapshot(1, Item("a", """{"songId":"a"}"""))));
+        Assert.True(Commit(
+            store,
+            Snapshot(
+                2,
+                Item("a", """{"songId":"a","title":"A"}"""),
+                Item("b", """{"songId":"b"}"""),
+                Item("c", """{"songId":"c"}"""),
+                Item("d", """{"songId":"d"}"""))));
+
+        var view = store.GetView()!;
+        Assert.Equal(2, view.Revision);
+        Assert.Equal(view.Revision, view.MinRetainedRevision);
+        Assert.Empty(view.Changes);
+        Assert.True(File.Exists(store.StatePath));
+        Assert.True(File.Exists(store.WriterLockPath));
+    }
+
+    private static SongsSyncStore CreateStore(
+        TemporaryDirectory temp,
+        SongsSyncOptions? options = null) =>
+        new(
+            temp.Path,
+            options ?? new SongsSyncOptions(),
+            NullLogger<SongsSyncStore>.Instance,
+            new FakeTimeProvider(DateTimeOffset.UtcNow));
+
+    private static bool Commit(
+        SongsSyncStore store,
+        SongsWireSnapshot snapshot)
+    {
+        Assert.True(store.TryAcquireWriterLock(out var lease));
+        using (lease)
+        {
+            var state = store.LoadStateForWriter(lease);
+            return store.ApplySnapshot(lease, state, snapshot);
+        }
+    }
+
+    private static SongsWireSnapshot Snapshot(
+        long publicationId,
+        params SongWireItem[] items) =>
+        new(
+            10,
+            publicationId,
+            "1",
+            items);
+
+    private static SongWireItem Item(
+        string songId,
+        string json)
+    {
+        var bytes = Encoding.UTF8.GetBytes(json);
+        return new SongWireItem(
+            songId,
+            bytes,
+            Convert.ToHexStringLower(SHA256.HashData(bytes)));
+    }
+}

@@ -153,6 +153,7 @@ public static class ApiPublicationRouteCatalog
         Operational(HttpMethods.Get, "/api/songs", "Serves the live song catalog, metadata, scores, and generated path state."),
         Operational(HttpMethods.Get, "/api/sync", "Serves version-routed client synchronization manifests."),
         Operational(HttpMethods.Get, "/api/sync/artwork/{sha256}", "Serves immutable mirrored artwork objects."),
+        Operational(AnyMethod, "/api/sync/ws", "Pushes operational sync-domain invalidation hints for client delta sync."),
         Operational(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}", "Serves live generated path images with generation-specific immutable fallback."),
         Operational(HttpMethods.Get, "/api/paths/{songId}/{instrument}/{difficulty}/data", "Serves live generated path data with generation-specific immutable fallback."),
         Operational(HttpMethods.Get, "/api/songs/incoming", "Lists exact live-catalog songs ingested after the current publication; metadata only, no leaderboard data."),
@@ -199,6 +200,13 @@ public static class ApiPublicationRouteCatalog
             ApiPublicationEndpointDescriptions.CanonicalizeRoutePattern(routePattern));
         if (Classifications.TryGetValue(key, out var classification))
             return classification;
+        if (Classifications.TryGetValue(
+                new RouteKey(
+                    AnyMethod,
+                    ApiPublicationEndpointDescriptions
+                        .CanonicalizeRoutePattern(routePattern)),
+                out classification))
+            return classification;
 
         throw new InvalidOperationException(
             $"API route {httpMethod} {routePattern} has no explicit publication classification.");
@@ -212,7 +220,12 @@ public static class ApiPublicationRouteCatalog
             httpMethod.ToUpperInvariant(),
             ApiPublicationEndpointDescriptions.CanonicalizeRoutePattern(
                 routePattern));
-        return EndpointFallbacks.Contains(key);
+        return EndpointFallbacks.Contains(key)
+               || EndpointFallbacks.Contains(
+                   new RouteKey(
+                       AnyMethod,
+                       ApiPublicationEndpointDescriptions
+                           .CanonicalizeRoutePattern(routePattern)));
     }
 
     private static IReadOnlyDictionary<RouteKey, ApiPublicationClassification> BuildClassifications()

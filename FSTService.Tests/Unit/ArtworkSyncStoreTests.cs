@@ -11,6 +11,24 @@ public sealed class ArtworkSyncStoreTests
     private static readonly DateTimeOffset Now =
         new(2026, 12, 14, 12, 0, 0, TimeSpan.Zero);
 
+    [Fact]
+    public void SnapshotChanged_only_fires_for_epoch_or_revision_changes()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = temp.CreateStore();
+        var notifications = 0;
+        store.SnapshotChanged += _ => notifications++;
+        var manifest = store.CloneManifest();
+        using var lease = AcquireLease(store);
+
+        manifest.CatalogCount = 1;
+        store.CommitManifest(lease, manifest);
+        manifest.Revision++;
+        store.CommitManifest(lease, manifest);
+
+        Assert.Equal(1, notifications);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

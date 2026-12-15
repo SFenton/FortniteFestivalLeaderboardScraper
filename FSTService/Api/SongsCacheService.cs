@@ -18,6 +18,12 @@ internal enum SongsCacheWriteResult
     Blocked,
 }
 
+public enum SongsCacheChangeReason
+{
+    Invalidated,
+    Primed,
+}
+
 /// <summary>
 /// Caches the serialized /api/songs JSON response and its ETag.
 /// Primed eagerly after scrape passes, path generation, and catalog sync.
@@ -37,6 +43,9 @@ public sealed class SongsCacheService
     private Action? _refresh;
     private static readonly TimeSpan DefaultCacheTtl =
         TimeSpan.FromSeconds(30);
+
+    /// <summary>Raised after explicit cache invalidation or priming.</summary>
+    public event Action<SongsCacheChangeReason>? Changed;
 
     public SongsCacheService(
         Func<long?>? publicationIdProvider = null,
@@ -110,6 +119,7 @@ public sealed class SongsCacheService
             _etag = null;
             _publicationId = null;
         }
+        Changed?.Invoke(SongsCacheChangeReason.Invalidated);
     }
 
     public void InvalidateForContentChange() => Invalidate();
@@ -233,7 +243,8 @@ public sealed class SongsCacheService
                 metaDb,
                 persistence,
                 precomputer,
-                jsonOpts);
+                jsonOpts,
+                token);
             var result = TrySetIfBuildTokenUnchanged(
                 jsonBytes,
                 token,
@@ -241,6 +252,7 @@ public sealed class SongsCacheService
             if (result is SongsCacheWriteResult.Stored
                 or SongsCacheWriteResult.Blocked)
             {
+                Changed?.Invoke(SongsCacheChangeReason.Primed);
                 return;
             }
         }
@@ -255,7 +267,24 @@ public sealed class SongsCacheService
         IMetaDatabase metaDb,
         GlobalLeaderboardPersistence persistence,
         ScrapeTimePrecomputer precomputer,
-        JsonSerializerOptions jsonOpts)
+        JsonSerializerOptions jsonOpts) =>
+        BuildSongsJson(
+            service,
+            pathStore,
+            metaDb,
+            persistence,
+            precomputer,
+            jsonOpts,
+            null);
+
+    internal static byte[] BuildSongsJson(
+        FestivalService service,
+        IPathDataStore pathStore,
+        IMetaDatabase metaDb,
+        GlobalLeaderboardPersistence persistence,
+        ScrapeTimePrecomputer precomputer,
+        JsonSerializerOptions jsonOpts,
+        SongsCacheBuildToken? token)
     {
         var maxScoresMap = pathStore.GetLiveAllMaxScores();
         // Prefer the season_windows table (authoritative, set by events-API discovery)
@@ -267,11 +296,25 @@ public sealed class SongsCacheService
         var instrumentMax = persistence.GetMaxSeasonAcrossInstruments() ?? 0;
         var currentSeason = Math.Max(metaSeason, instrumentMax);
         var popTiers = precomputer.GetPopulationTiers();
-        return BuildSongsJson(
-            service.Songs,
-            maxScoresMap,
-            currentSeason,
-            popTiers,
+        var snapshot = token.HasValue
+            ? SongWireProjection.Project(
+                service.Songs,
+                maxScoresMap,
+                currentSeason,
+                popTiers,
+                jsonOpts,
+                token.Value.PublicationId,
+                token.Value.ContentRevision)
+            : SongWireProjection.Project(
+                service.Songs,
+                maxScoresMap,
+                currentSeason,
+                popTiers,
+                jsonOpts,
+                null,
+                0);
+        return SongWireProjection.BuildSongsJson(
+            snapshot,
             jsonOpts);
     }
 
@@ -293,66 +336,41 @@ public sealed class SongsCacheService
                 Console.Error.WriteLine($"[SongsCache] Dropped song from /api/songs: _title='{d._title}', track={(d.track is null ? "null" : "present")}, su={(d.track?.su is null ? "null" : $"'{d.track.su}'")}");
         }
         Console.Error.WriteLine($"[SongsCache] BuildSongsJson: {allSongs.Count} total songs, {droppedSongs.Count} dropped, {allSongs.Count - droppedSongs.Count} returned");
-        var songs = OrderSongsForPublicResponse(allSongs)
-            .Select(s =>
-            {
-                maxScoresMap.TryGetValue(s.track.su, out var ms);
+        return SongWireProjection.BuildSongsJson(
+            SongWireProjection.Project(
+                allSongs,
+                maxScoresMap,
+                currentSeason,
+                popTiers,
+                jsonOpts,
+                null,
+                0),
+            jsonOpts);
+    }
 
-                // Build population tiers per instrument (if precomputed)
-                Dictionary<string, PopulationTierData>? songPopTiers = null;
-                if (popTiers is not null)
-                {
-                    songPopTiers = new Dictionary<string, PopulationTierData>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var inst in FSTService.Scraping.GlobalLeaderboardScraper.AllInstruments)
-                    {
-                        if (popTiers.TryGetValue((s.track.su, inst), out var pt))
-                            songPopTiers[inst] = pt;
-                    }
-                    if (songPopTiers.Count == 0) songPopTiers = null;
-                }
-
-                return new
-                {
-                    songId     = s.track.su,
-                    title      = s.track.tt,
-                    artist     = s.track.an,
-                    album      = s.track.ab,
-                    year       = s.track.ry,
-                    tempo      = s.track.mt,
-                    sig        = s.track.sig,
-                    durationSeconds = s.track.dn == 0 ? (int?)null : s.track.dn,
-                    albumArt   = AlbumArtUrl.Trim(s.track.au),
-                    genres     = s.track.ge,
-                    doubleBassSupported = ms?.DoubleBassSupported,
-                    // Difficulty per instrument. proDrums and proCymbals share the same
-                    // spark-track value (@in.pd) — Epic stores a single plastic-drums difficulty.
-                    // proVocals is mic-mode difficulty (@in.bd); 99 means the song has no Karaoke chart.
-                    difficulty = s.track.@in is null ? null : new
-                    {
-                        guitar     = (int?)s.track.@in.gr,
-                        bass       = (int?)s.track.@in.ba,
-                        vocals     = (int?)s.track.@in.vl,
-                        drums      = (int?)s.track.@in.ds,
-                        proGuitar  = (int?)s.track.@in.pg,
-                        proBass    = (int?)s.track.@in.pb,
-                        proDrums   = (int?)s.track.@in.pd,
-                        proCymbals = (int?)s.track.@in.pd,
-                        proVocals  = Track.HasChartedDifficulty(s.track.@in.bd) ? s.track.@in.bd : (int?)null,
-                    },
-                    maxScores = BuildPublicMaxScores(ms),
-                    populationTiers = songPopTiers,
-                    pathsGeneratedAt = ms?.GeneratedAt,
-                    pathArtifactGenerationId = ms?.ArtifactGenerationId,
-                    pathExpectedInstruments = ms?.ExpectedInstruments,
-                    pathChoptVersion = ms?.CHOptVersion,
-                    pathChoptBinarySha256 = ms?.CHOptBinarySha256,
-                    pathGenerationProfile = ms?.GenerationProfile,
-                };
-            })
-            .ToList();
-
-        var payload = new { count = songs.Count, currentSeason, songs };
-        return JsonSerializer.SerializeToUtf8Bytes(payload, jsonOpts);
+    internal static SongsWireSnapshot BuildSongsSnapshot(
+        FestivalService service,
+        IPathDataStore pathStore,
+        IMetaDatabase metaDb,
+        GlobalLeaderboardPersistence persistence,
+        ScrapeTimePrecomputer precomputer,
+        JsonSerializerOptions jsonOpts,
+        SongsCacheBuildToken token)
+    {
+        var maxScoresMap = pathStore.GetLiveAllMaxScores();
+        var metaSeason = metaDb.GetCurrentSeason();
+        var instrumentMax =
+            persistence.GetMaxSeasonAcrossInstruments() ?? 0;
+        var currentSeason = Math.Max(metaSeason, instrumentMax);
+        var popTiers = precomputer.GetPopulationTiers();
+        return SongWireProjection.Project(
+            service.Songs,
+            maxScoresMap,
+            currentSeason,
+            popTiers,
+            jsonOpts,
+            token.PublicationId,
+            token.ContentRevision);
     }
 
     private readonly object _incomingLock = new();

@@ -242,7 +242,7 @@ is not a full-catalogue bulk endpoint. See
 The path route validates the eight generated solo instruments, including the
 two plastic-drums scoring modes backed by Epic's shared `pd` chart.
 
-The current source contains 86 HTTP mappings across 16 route-bearing endpoint
+The current source contains 87 HTTP mappings across 16 route-bearing endpoint
 files, plus `/api/ws`. There are 52 `PublicationBound` routes; integration
 tests classify each intentional route as:
 

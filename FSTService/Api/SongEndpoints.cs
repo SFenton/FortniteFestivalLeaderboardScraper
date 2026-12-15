@@ -48,7 +48,8 @@ public static partial class ApiEndpoints
                         metaDb,
                         persistence,
                         precomputer,
-                        jsonOpts);
+                        jsonOpts,
+                        token);
                     var writeResult = songsCache.TrySetIfBuildTokenUnchanged(
                         jsonBytes,
                         token,

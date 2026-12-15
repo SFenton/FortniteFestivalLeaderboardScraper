@@ -16,7 +16,8 @@ public sealed record SyncDomainRegistration(
     int SchemaVersion,
     AppVersion MinAppVersion,
     AppVersion? MaxAppVersion,
-    Type HandlerType);
+    Type HandlerType,
+    bool DefaultIncluded = true);
 
 /// <summary>A resolved sync domain for the current application version.</summary>
 public sealed record ResolvedSyncDomain(
@@ -29,7 +30,8 @@ public sealed record SyncDomainResponse(
     int SchemaVersion,
     string Epoch,
     long Revision,
-    object Payload);
+    object Payload,
+    bool CursorAvailable = true);
 
 /// <summary>
 /// Validates sync registrations once and routes app versions to the highest
@@ -52,7 +54,16 @@ public sealed class SyncDomainRegistry
         _registrations = registrations.ToArray();
         Validate(_registrations);
         _services = services;
+        RegisteredDomainIds = Array.AsReadOnly(
+            _registrations
+                .Select(registration => registration.DomainId)
+                .Distinct(StringComparer.Ordinal)
+                .Order(StringComparer.Ordinal)
+                .ToArray());
     }
+
+    /// <summary>All registered IDs independent of app-version eligibility.</summary>
+    public IReadOnlyCollection<string> RegisteredDomainIds { get; }
 
     /// <summary>Returns all matching domains, highest schema first per domain.</summary>
     public IReadOnlyDictionary<string, ResolvedSyncDomain> Resolve(

@@ -1,8 +1,12 @@
+using System.Text.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
+using FSTService.Sync.Hints;
+using Microsoft.AspNetCore.Http.Json;
+using Microsoft.Extensions.Options;
 
 namespace FSTService.Api;
 
@@ -15,12 +19,18 @@ namespace FSTService.Api;
 public static class SyncEndpoints
 {
     private const string SyncCacheControl =
-        "public, max-age=60, stale-while-revalidate=300";
+        "public, max-age=0, must-revalidate";
     private const string ObjectCacheControl =
         "public, max-age=31536000, immutable";
     private static readonly Regex ObjectHashPattern = new(
         "^[0-9a-f]{64}$",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly Regex DomainPattern = new(
+        "^[a-z][a-z0-9-]{0,31}$",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly SyncResponseMemo ResponseMemo = new(
+        maxEntries: 64,
+        maxBytes: 32 * 1024 * 1024);
 
     public static void MapSyncEndpoints(this WebApplication app)
     {
@@ -30,12 +40,43 @@ public static class SyncEndpoints
                     HttpContext context,
                     string? appVersion,
                     string? cursor,
+                    string? domains,
                     SyncDomainRegistry registry) =>
                     BuildSyncResult(
                         context,
                         appVersion,
                         cursor,
-                        registry))
+                        registry,
+                        domains))
+            .WithTags("Sync")
+            .RequireRateLimiting("public");
+
+        app.MapGet(
+                "/api/sync/ws",
+                async (
+                    HttpContext context,
+                    int? v,
+                    SyncHintHub hub,
+                    SyncHintPublisherService publisher) =>
+                {
+                    if (v != 1)
+                    {
+                        context.Response.Headers.CacheControl =
+                            "no-store";
+                        return Results.BadRequest(
+                            new { status = "invalid_sync_hint_version" });
+                    }
+
+                    if (!context.WebSockets.IsWebSocketRequest)
+                        return Results.StatusCode(
+                            StatusCodes.Status426UpgradeRequired);
+
+                    await hub.AcceptAsync(
+                        context,
+                        publisher.CreateHelloFrame(),
+                        context.RequestAborted);
+                    return Results.Empty;
+                })
             .WithTags("Sync")
             .RequireRateLimiting("public");
 
@@ -57,21 +98,52 @@ public static class SyncEndpoints
         HttpContext context,
         string? appVersionText,
         string? cursorText,
-        SyncDomainRegistry registry)
+        SyncDomainRegistry registry,
+        string? domainsText = null)
     {
-        context.Response.Headers.Vary = "Accept-Encoding";
         if (!AppVersion.TryParse(
                 appVersionText,
                 out var appVersion))
         {
+            context.Response.Headers.CacheControl = "no-store";
             return Results.Json(
                 new { status = "invalid_app_version" },
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
+        var domainsPresent = domainsText is not null;
+        var requestedDomains = Array.Empty<string>();
+        if (domainsPresent
+            && !TryParseDomains(
+                domainsText!,
+                out requestedDomains))
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Json(
+                new { status = "invalid_sync_domains" },
+                statusCode: StatusCodes.Status400BadRequest);
+        }
+
         var parsedCursor = SyncCursor.Parse(cursorText);
         var resolved = registry.Resolve(appVersion);
-        var domainResponses = resolved
+        var selected = domainsPresent
+            ? resolved
+                .Where(pair =>
+                    requestedDomains.Contains(
+                        pair.Key,
+                        StringComparer.Ordinal))
+                .ToDictionary(
+                    pair => pair.Key,
+                    pair => pair.Value,
+                    StringComparer.Ordinal)
+            : resolved
+                .Where(pair =>
+                    pair.Value.Registration.DefaultIncluded)
+                .ToDictionary(
+                    pair => pair.Key,
+                    pair => pair.Value,
+                    StringComparer.Ordinal);
+        var domainResponses = selected
             .OrderBy(pair => pair.Key, StringComparer.Ordinal)
             .Select(pair =>
                 pair.Value.Handler.CreateResponse(parsedCursor))
@@ -80,25 +152,43 @@ public static class SyncEndpoints
             response => response.DomainId,
             response => response.Payload,
             StringComparer.Ordinal);
-        var responseCursor = SyncCursor.Create(
-            domainResponses.Select(response =>
-                new KeyValuePair<string, string>(
-                    response.DomainId,
-                    $"{response.Epoch}.{response.Revision}")));
+        var responseCursor = domainsPresent
+            ? BuildExtendedResponseCursor(
+                parsedCursor,
+                registry.RegisteredDomainIds,
+                domainResponses)
+            : SyncCursor.Create(
+                domainResponses.Select(response =>
+                    new KeyValuePair<string, string>(
+                        response.DomainId,
+                        $"{response.Epoch}.{response.Revision}")));
         var payload = new SyncResponse(
             1,
             appVersionText!,
             responseCursor,
             domains);
-        var etagMaterial = string.Join(
-            '\n',
+        var etagLines = new List<string>
+        {
             appVersion.ToString(),
-            registry.VersionRangeKey(resolved),
+            registry.VersionRangeKey(selected),
             string.Join(
                 '|',
                 domainResponses.Select(response =>
                     $"{response.DomainId}:{response.SchemaVersion}:{response.Epoch}.{response.Revision}")),
-            parsedCursor.Normalize(resolved.Keys));
+            parsedCursor.Normalize(
+                domainsPresent
+                    ? registry.RegisteredDomainIds
+                    : selected.Keys),
+        };
+        if (domainsPresent)
+        {
+            etagLines.Add(
+                $"domains:{string.Join(',', requestedDomains)}");
+        }
+
+        var etagMaterial = string.Join(
+            '\n',
+            etagLines);
         var etag = "\"s1-"
                    + Convert.ToHexStringLower(
                        SHA256.HashData(
@@ -114,7 +204,21 @@ public static class SyncEndpoints
                 StatusCodes.Status304NotModified);
         }
 
-        return Results.Json(payload);
+        var encoding =
+            context.Response.Headers.ContentEncoding.ToString();
+        var key = new SyncResponseMemoKey(etag, encoding);
+        var json = ResponseMemo.GetOrAdd(
+            key,
+            () => JsonSerializer.SerializeToUtf8Bytes(
+                payload,
+                context.RequestServices
+                    .GetService<IOptions<JsonOptions>>()
+                    ?.Value.SerializerOptions
+                    ?? new JsonSerializerOptions(
+                        JsonSerializerDefaults.Web)));
+        return Results.Bytes(
+            json,
+            "application/json; charset=utf-8");
     }
 
     internal static IResult BuildArtworkResult(
@@ -165,6 +269,67 @@ public static class SyncEndpoints
         context.Response.Headers.CacheControl =
             SyncCacheControl;
         context.Response.Headers.ETag = etag;
+        context.Response.Headers.Vary = "Accept-Encoding";
+    }
+
+    private static bool TryParseDomains(
+        string value,
+        out string[] domains)
+    {
+        domains = Array.Empty<string>();
+        if (value.Length is 0 or > 128)
+            return false;
+        var split = value.Split(',');
+        if (split.Length is 0 or > 8
+            || split.Any(
+                token => token.Length == 0
+                         || !DomainPattern.IsMatch(token)))
+        {
+            return false;
+        }
+
+        domains = split
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        return true;
+    }
+
+    private static string BuildExtendedResponseCursor(
+        SyncCursor cursor,
+        IReadOnlyCollection<string> registeredDomainIds,
+        IReadOnlyList<SyncDomainResponse> responses)
+    {
+        var positions = responses
+            .Where(response => response.CursorAvailable)
+            .ToDictionary(
+                response => response.DomainId,
+                response =>
+                    $"{response.Epoch}.{response.Revision}",
+                StringComparer.Ordinal);
+        var echoed = 0;
+        foreach (var domain in registeredDomainIds
+                     .Order(StringComparer.Ordinal))
+        {
+            if (positions.ContainsKey(domain)
+                || !cursor.TryGetPosition(domain, out var position))
+            {
+                continue;
+            }
+
+            if (echoed >= 16)
+                continue;
+            positions[domain] = position;
+            if (SyncCursor.Create(positions).Length > 4096)
+            {
+                positions.Remove(domain);
+                continue;
+            }
+
+            echoed++;
+        }
+
+        return SyncCursor.Create(positions);
     }
 
     private static bool MatchesIfNoneMatch(
@@ -183,6 +348,65 @@ public static class SyncEndpoints
                     candidate,
                     etag,
                     StringComparison.Ordinal));
+    }
+
+    internal readonly record struct SyncResponseMemoKey(
+        string ETag,
+        string ContentEncoding);
+
+    internal sealed class SyncResponseMemo
+    {
+        private readonly object _sync = new();
+        private readonly int _maxEntries;
+        private readonly long _maxBytes;
+        private readonly Dictionary<
+            SyncResponseMemoKey,
+            LinkedListNode<SyncResponseMemoEntry>> _entries = new();
+        private readonly LinkedList<SyncResponseMemoEntry> _lru = new();
+        private long _bytes;
+
+        internal SyncResponseMemo(int maxEntries, int maxBytes)
+        {
+            _maxEntries = maxEntries;
+            _maxBytes = maxBytes;
+        }
+
+        internal byte[] GetOrAdd(
+            SyncResponseMemoKey key,
+            Func<byte[]> factory)
+        {
+            lock (_sync)
+            {
+                if (_entries.TryGetValue(key, out var cached))
+                {
+                    _lru.Remove(cached);
+                    _lru.AddFirst(cached);
+                    return cached.Value.Json;
+                }
+
+                var json = factory();
+                if (json.LongLength > _maxBytes)
+                    return json;
+                var node = _lru.AddFirst(
+                    new SyncResponseMemoEntry(key, json));
+                _entries[key] = node;
+                _bytes += json.LongLength;
+                while ((_entries.Count > _maxEntries
+                        || _bytes > _maxBytes)
+                       && _lru.Last is { } oldest)
+                {
+                    _lru.RemoveLast();
+                    _entries.Remove(oldest.Value.Key);
+                    _bytes -= oldest.Value.Json.LongLength;
+                }
+
+                return json;
+            }
+        }
+
+        private sealed record SyncResponseMemoEntry(
+            SyncResponseMemoKey Key,
+            byte[] Json);
     }
 }
 

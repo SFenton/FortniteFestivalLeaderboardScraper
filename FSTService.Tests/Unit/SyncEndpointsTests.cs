@@ -1,11 +1,15 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using FSTService.Api;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
+using FSTService.Sync.Songs;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace FSTService.Tests.Unit;
 
@@ -87,7 +91,7 @@ public sealed class SyncEndpointsTests
             item.GetProperty("url").GetString());
         Assert.Empty(artwork.GetProperty("removed").EnumerateArray());
         Assert.Equal(
-            "public, max-age=60, stale-while-revalidate=300",
+            "public, max-age=0, must-revalidate",
             context.Response.Headers.CacheControl.ToString());
         Assert.Equal(
             "Accept-Encoding",
@@ -95,6 +99,9 @@ public sealed class SyncEndpointsTests
         Assert.Matches(
             "^\"s1-[0-9a-f]{64}\"$",
             context.Response.Headers.ETag.ToString());
+        Assert.Equal(
+            $"{store.GetSnapshot().Epoch}.{store.GetSnapshot().Revision}",
+            artwork.GetProperty("position").GetString());
     }
 
     [Fact]
@@ -129,6 +136,164 @@ public sealed class SyncEndpointsTests
             conditional.Response.StatusCode);
         Assert.Equal(etag, conditional.Response.Headers.ETag.ToString());
         Assert.Empty(await ReadBodyAsync(conditional));
+    }
+
+    [Fact]
+    public async Task Sync_omitted_domains_preserves_artwork_only_etag()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = temp.CreateStore();
+        SyncVersionRouterTests.SeedItem(store, "song-a");
+        var v5Registry = CreateRegistry(
+            store,
+            enabled: true,
+            out var v5Provider);
+        await using var v5Disposable = v5Provider;
+        var first = CreateContext(v5Provider);
+        await SyncEndpoints.BuildSyncResult(
+                first,
+                "1.0",
+                null,
+                v5Registry)
+            .ExecuteAsync(first);
+
+        var songsStore = CreateSongsStore(temp);
+        SeedSongs(songsStore);
+        var registry = CreateMultiDomainRegistry(
+            store,
+            songsStore,
+            out var provider);
+        await using var disposable = provider;
+        var context = CreateContext(provider);
+        await SyncEndpoints.BuildSyncResult(
+                context,
+                "1.0",
+                null,
+                registry)
+            .ExecuteAsync(context);
+        using var json = JsonDocument.Parse(
+            await ReadBodyAsync(context));
+
+        Assert.Equal(
+            first.Response.Headers.ETag,
+            context.Response.Headers.ETag);
+        Assert.Equal(
+            ["artwork"],
+            json.RootElement
+                .GetProperty("domains")
+                .EnumerateObject()
+                .Select(property => property.Name));
+    }
+
+    [Fact]
+    public async Task Sync_present_domains_selects_canonical_registered_set()
+    {
+        using var temp = new TemporaryDirectory();
+        var artworkStore = temp.CreateStore();
+        SyncVersionRouterTests.SeedItem(artworkStore, "art-a");
+        var songsStore = CreateSongsStore(temp);
+        SeedSongs(songsStore);
+        var registry = CreateMultiDomainRegistry(
+            artworkStore,
+            songsStore,
+            out var provider);
+        await using var disposable = provider;
+        var context = CreateContext(provider);
+
+        await SyncEndpoints.BuildSyncResult(
+                context,
+                "1.0",
+                null,
+                registry,
+                "songs,unknown,artwork,songs")
+            .ExecuteAsync(context);
+        using var json = JsonDocument.Parse(
+            await ReadBodyAsync(context));
+        var domainNames = json.RootElement
+            .GetProperty("domains")
+            .EnumerateObject()
+            .Select(property => property.Name)
+            .ToArray();
+
+        Assert.Equal(["artwork", "songs"], domainNames);
+        Assert.Equal(
+            "public, max-age=0, must-revalidate",
+            context.Response.Headers.CacheControl.ToString());
+    }
+
+    [Fact]
+    public async Task Sync_present_domains_preserves_unselected_cursor_position()
+    {
+        using var temp = new TemporaryDirectory();
+        var artworkStore = temp.CreateStore();
+        var songsStore = CreateSongsStore(temp);
+        SeedSongs(songsStore);
+        var registry = CreateMultiDomainRegistry(
+            artworkStore,
+            songsStore,
+            out var provider);
+        await using var disposable = provider;
+        var context = CreateContext(provider);
+        var requestCursor = SyncCursor.Create(
+            [
+                new KeyValuePair<string, string>(
+                    "artwork",
+                    "untouched.17"),
+            ]);
+
+        await SyncEndpoints.BuildSyncResult(
+                context,
+                "1.0",
+                requestCursor,
+                registry,
+                "songs")
+            .ExecuteAsync(context);
+        using var json = JsonDocument.Parse(
+            await ReadBodyAsync(context));
+        var responseCursor = SyncCursor.Parse(
+            json.RootElement
+                .GetProperty("cursor")
+                .GetString());
+
+        Assert.True(responseCursor.TryGetPosition(
+            "artwork",
+            out var artworkPosition));
+        Assert.Equal("untouched.17", artworkPosition);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("artwork,")]
+    [InlineData(",artwork")]
+    [InlineData("ARTWORK")]
+    [InlineData("bad_domain")]
+    [InlineData("a,b,c,d,e,f,g,h,i")]
+    public async Task Sync_rejects_invalid_domain_filter(
+        string domains)
+    {
+        using var temp = new TemporaryDirectory();
+        var registry = CreateRegistry(
+            temp.CreateStore(),
+            enabled: true,
+            out var provider);
+        await using var disposable = provider;
+        var context = CreateContext(provider);
+
+        await SyncEndpoints.BuildSyncResult(
+                context,
+                "1.0",
+                null,
+                registry,
+                domains)
+            .ExecuteAsync(context);
+
+        Assert.Equal(
+            StatusCodes.Status400BadRequest,
+            context.Response.StatusCode);
+        Assert.Equal("no-store", context.Response.Headers.CacheControl);
+        Assert.Equal(
+            """{"status":"invalid_sync_domains"}""",
+            await ReadBodyAsync(context));
     }
 
     [Fact]
@@ -236,6 +401,78 @@ public sealed class SyncEndpointsTests
                     typeof(ArtworkSyncDomainHandler)),
             ],
             provider);
+    }
+
+    private static SyncDomainRegistry CreateMultiDomainRegistry(
+        ArtworkSyncStore artwork,
+        SongsSyncStore songs,
+        out ServiceProvider provider)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddOptions();
+        services.Configure<JsonOptions>(_ => { });
+        services.AddSingleton(artwork);
+        services.AddSingleton(songs);
+        services.Configure<ArtworkSyncOptions>(
+            options => options.Enabled = true);
+        services.Configure<SongsSyncOptions>(
+            options => options.Enabled = true);
+        services.AddSingleton<ArtworkSyncDomainHandler>();
+        services.AddSingleton<SongsSyncDomainHandler>();
+        provider = services.BuildServiceProvider();
+        return new SyncDomainRegistry(
+            [
+                new SyncDomainRegistration(
+                    ArtworkSyncDomainHandler.DomainId,
+                    ArtworkSyncDomainHandler.SchemaVersion,
+                    SyncVersionRouterTests.Parse("0.1.0"),
+                    null,
+                    typeof(ArtworkSyncDomainHandler),
+                    DefaultIncluded: true),
+                new SyncDomainRegistration(
+                    SongsSyncDomainHandler.DomainId,
+                    SongsSyncDomainHandler.SchemaVersion,
+                    SyncVersionRouterTests.Parse("0.1.0"),
+                    null,
+                    typeof(SongsSyncDomainHandler),
+                    DefaultIncluded: false),
+            ],
+            provider);
+    }
+
+    private static SongsSyncStore CreateSongsStore(
+        TemporaryDirectory temp) =>
+        new(
+            temp.Path,
+            new SongsSyncOptions(),
+            NullLogger<SongsSyncStore>.Instance,
+            new FakeTimeProvider(DateTimeOffset.UtcNow));
+
+    private static void SeedSongs(SongsSyncStore store)
+    {
+        var json =
+            """{"songId":"song-a","title":"Song A"}"""u8
+                .ToArray();
+        Assert.True(store.TryAcquireWriterLock(out var lease));
+        using (lease)
+        {
+            var state = store.LoadStateForWriter(lease);
+            Assert.True(store.ApplySnapshot(
+                lease,
+                state,
+                new SongsWireSnapshot(
+                    1,
+                    1,
+                    "1",
+                    [
+                        new SongWireItem(
+                            "song-a",
+                            json,
+                            Convert.ToHexStringLower(
+                                SHA256.HashData(json))),
+                    ])));
+        }
     }
 
     private static DefaultHttpContext CreateContext(

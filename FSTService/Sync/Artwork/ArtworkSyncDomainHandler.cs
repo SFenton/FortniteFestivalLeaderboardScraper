@@ -86,7 +86,8 @@ public sealed class ArtworkSyncDomainHandler
                 Math.Min(snapshot.CatalogCount, snapshot.Items.Count),
             reset,
             items,
-            removed);
+            removed,
+            $"{snapshot.Epoch}.{snapshot.Revision}");
         return new SyncDomainResponse(
             DomainId,
             SchemaVersion,
@@ -114,7 +115,8 @@ public sealed record ArtworkSyncDomainPayload(
     int ReadyCount,
     bool Reset,
     IReadOnlyList<ArtworkSyncItemResponse> Items,
-    IReadOnlyList<string> Removed);
+    IReadOnlyList<string> Removed,
+    string Position);
 
 /// <summary>One immutable artwork object advertised to a sync client.</summary>
 public sealed record ArtworkSyncItemResponse(

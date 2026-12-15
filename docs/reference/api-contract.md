@@ -77,9 +77,10 @@ is not a requirement of operational-live `/api/songs` or `/api/paths`.
 
 ## Current surface
 
-The service maps 86 HTTP routes across 16 route-bearing endpoint files plus
-`/api/ws`. Of those, 52 are `PublicationBound`. `/api/songs`, both path
-artifact routes, and both versioned-sync routes are `OperationalLive`.
+The service maps 87 HTTP routes across 16 route-bearing endpoint files plus
+`/api/ws`. Of those, 52 are `PublicationBound`.
+`/api/songs`, both path artifact routes, and the three versioned-sync routes
+are `OperationalLive`.
 
 | Group | Main responsibility |
 |---|---|
@@ -87,7 +88,7 @@ artifact routes, and both versioned-sync routes are `OperationalLive`.
 | Features | public web feature payload |
 | Account | name refresh and search |
 | Songs | songs, shop, path metadata and path data |
-| Sync | version-routed manifests and immutable mirrored artwork |
+| Sync | version-routed artwork/songs manifests, immutable artwork, and push hints |
 | Leaderboard | solo/band song leaderboards and rank offsets |
 | Player | profile, tracking, sync, stats, bands, history |
 | Export | player and band exports |
@@ -119,13 +120,24 @@ response and the web merge.
 
 ### Versioned sync
 
-`GET /api/sync?appVersion=<version>[&cursor=<cursor>]` is a
+`GET /api/sync?appVersion=<version>[&cursor=<cursor>][&domains=<csv>]` is a
 public-rate-limited `OperationalLive` route. Invalid or missing app versions
-return `400 {"status":"invalid_app_version"}`. Malformed, stale, or
-epoch-mismatched cursors reset each affected domain rather than returning a
-400. The v1 `artwork` domain contains a single upsert array plus removed song
-IDs, and responses use a strong manifest ETag with a 60-second shared-cache
-policy and `Vary: Accept-Encoding`.
+return `400 {"status":"invalid_app_version"}`. A supplied `domains` value
+accepts one to eight canonical lowercase identifiers and rejects empty,
+malformed, or overlong input with
+`400 {"status":"invalid_sync_domains"}` and `Cache-Control: no-store`.
+Unknown valid IDs and IDs not eligible for the app version are omitted.
+Omitting `domains` preserves the artwork-only v5 cursor and ETag inputs.
+
+Malformed, stale, or epoch-mismatched cursors reset each affected domain rather
+than returning a 400. The v1 `artwork` domain carries an epoch/revision
+position, a single upsert array, and removed song IDs. The opt-in v1 `songs`
+domain carries lossless `/api/songs` song objects, their SHA-256 hashes,
+publication/season metadata, a manifest digest, and either a delta or reset.
+Unavailable songs return an explicitly unavailable empty result and preserve
+the requested songs position. Manifest `200` and `304` responses use a strong
+ETag, `Cache-Control: public, max-age=0, must-revalidate`, and
+`Vary: Accept-Encoding`.
 
 `GET /api/sync/artwork/{sha256}` accepts only lowercase 64-hex hashes. It
 serves a current or seven-day-grace object with immutable one-year caching and
@@ -134,6 +146,14 @@ The object URL advertised in the manifest is descriptive; clients must
 construct it from the separately validated hash. See
 [Versioned artwork sync](../components/versioned-sync.md) for persistence,
 worker ownership, and the required Cloudflare extensionless-path rule.
+
+`GET /api/sync/ws?v=1` is a separate keyless receive-only WebSocket. It returns
+`sync_hello` on admission and coalesced full-state `sync_changed` frames for
+publication, songs, or artwork advances. It is `OperationalLive` and remains
+outside the publication-route surface contract; the standard rollout/read-only
+guard continues to reject WebSocket upgrades with `503`. Connection capacity
+is 50,000 globally and 64 per IP by default, and a capacity response uses
+`Retry-After: 60`. Client data frames close with code 1008.
 
 ### Band search
 

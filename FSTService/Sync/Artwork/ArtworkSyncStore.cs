@@ -115,6 +115,9 @@ public sealed class ArtworkSyncStore
     internal string WriterLockPath { get; }
     internal TimeSpan OrphanGrace { get; }
 
+    /// <summary>Raised only when a persisted epoch or revision changes.</summary>
+    public event Action<ArtworkSyncSnapshot>? SnapshotChanged;
+
     /// <summary>Returns the latest atomically-published in-memory snapshot.</summary>
     public ArtworkSyncSnapshot GetSnapshot()
     {
@@ -238,12 +241,7 @@ public sealed class ArtworkSyncStore
                 ManifestPath,
                 overwrite: true);
             var frozen = Freeze(manifest);
-            lock (_sync)
-            {
-                _snapshot = frozen;
-                _lastRestat = _timeProvider.GetUtcNow();
-                CaptureManifestMarker();
-            }
+            SwapSnapshot(frozen);
         }
         catch
         {
@@ -627,7 +625,7 @@ public sealed class ArtworkSyncStore
         var manifest = LoadManifest();
         if (manifest is null)
             return;
-        _snapshot = Freeze(manifest);
+        SwapSnapshot(Freeze(manifest));
     }
 
     private void CaptureManifestMarker()
@@ -661,12 +659,26 @@ public sealed class ArtworkSyncStore
     private void PublishWriterManifest(ArtworkSyncManifest manifest)
     {
         var frozen = Freeze(manifest);
+        SwapSnapshot(frozen);
+    }
+
+    private void SwapSnapshot(ArtworkSyncSnapshot frozen)
+    {
+        var changed = false;
         lock (_sync)
         {
+            changed = !string.Equals(
+                          _snapshot.Epoch,
+                          frozen.Epoch,
+                          StringComparison.Ordinal)
+                      || _snapshot.Revision != frozen.Revision;
             _snapshot = frozen;
             _lastRestat = _timeProvider.GetUtcNow();
             CaptureManifestMarker();
         }
+
+        if (changed)
+            SnapshotChanged?.Invoke(frozen);
     }
 
     private void QuarantineManifest()

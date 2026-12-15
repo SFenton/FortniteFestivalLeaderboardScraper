@@ -1,6 +1,8 @@
 using FSTService.Persistence;
 using FSTService.Scraping;
 using FSTService.Sync.Artwork;
+using FSTService.Sync.Hints;
+using FSTService.Sync.Songs;
 
 namespace FSTService.Api;
 
@@ -19,6 +21,8 @@ public sealed class PublicationChangeMonitorService : BackgroundService
         _publicationApiCache;
     private readonly ScrapeTimePrecomputer? _precomputer;
     private readonly IArtworkSyncMirrorTrigger? _artworkSyncMirror;
+    private readonly ISongsSyncTrigger? _songsSync;
+    private readonly ISyncHintPublisher? _syncHints;
 
     public PublicationChangeMonitorService(
         StartupInitializer startup,
@@ -32,7 +36,9 @@ public sealed class PublicationChangeMonitorService : BackgroundService
         PublicationApiResponseCacheService?
             publicationApiCache = null,
         ScrapeTimePrecomputer? precomputer = null,
-        IArtworkSyncMirrorTrigger? artworkSyncMirror = null)
+        IArtworkSyncMirrorTrigger? artworkSyncMirror = null,
+        ISongsSyncTrigger? songsSync = null,
+        ISyncHintPublisher? syncHints = null)
     {
         _startup = startup;
         _metaDb = metaDb;
@@ -45,6 +51,8 @@ public sealed class PublicationChangeMonitorService : BackgroundService
         _publicationApiCache = publicationApiCache;
         _precomputer = precomputer;
         _artworkSyncMirror = artworkSyncMirror;
+        _songsSync = songsSync;
+        _syncHints = syncHints;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -82,6 +90,8 @@ public sealed class PublicationChangeMonitorService : BackgroundService
                     _precomputer
                         ?.InvalidatePublishedPopulationTiersCache();
                     _publicationApiCache?.Reset();
+                    _songsSync?.Request("publication");
+                    _syncHints?.Notify("publication");
                     await _notifications.NotifyPublicationChangedAsync(
                         currentPublicationId.Value,
                         forceRefresh: true);
@@ -126,6 +136,8 @@ public sealed class PublicationChangeMonitorService : BackgroundService
                 _precomputer
                     ?.InvalidatePublishedPopulationTiersCache();
                 _publicationApiCache?.Reset();
+                _songsSync?.Request("publication");
+                _syncHints?.Notify("publication");
                 await _notifications.NotifyPublicationChangedAsync(
                     currentPublicationId.Value);
                 previousPublicationId = currentPublicationId;

@@ -9,6 +9,8 @@ using FSTService.Scraping.Capture;
 using FSTService.Scraping.Replay;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
+using FSTService.Sync.Hints;
+using FSTService.Sync.Songs;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.HttpOverrides;
 using Npgsql;
@@ -305,6 +307,11 @@ builder.Services.AddOptions<ScraperOptions>()
 builder.Services.AddOptions<ArtworkSyncOptions>()
     .Bind(builder.Configuration.GetSection(ArtworkSyncOptions.Section))
     .ValidateOnStart();
+builder.Services.AddOptions<SongsSyncOptions>()
+    .Bind(builder.Configuration.GetSection(SongsSyncOptions.Section))
+    .ValidateOnStart();
+builder.Services.AddOptions<SyncHintOptions>()
+    .Bind(builder.Configuration.GetSection(SyncHintOptions.Section));
 builder.Services.AddOptions<FeatureOptions>()
     .Bind(builder.Configuration.GetSection(FeatureOptions.Section))
     .ValidateOnStart();
@@ -334,6 +341,11 @@ var configuredArtworkSyncOptions =
         .GetSection(ArtworkSyncOptions.Section)
         .Get<ArtworkSyncOptions>()
     ?? new ArtworkSyncOptions();
+var configuredSongsSyncOptions =
+    builder.Configuration
+        .GetSection(SongsSyncOptions.Section)
+        .Get<SongsSyncOptions>()
+    ?? new SongsSyncOptions();
 builder.Services.AddHttpClient(
         ArtworkSyncMirrorService.HttpClientName,
         (sp, client) =>
@@ -702,6 +714,13 @@ builder.Services.AddSingleton(sp =>
 builder.Services.AddSingleton<FSTService.Api.ShopCacheService>();
 builder.Services.AddSingleton<ArtworkSyncStore>();
 builder.Services.AddSingleton<ArtworkSyncDomainHandler>();
+builder.Services.AddSingleton<SongsSyncStore>();
+builder.Services.AddSingleton<SongsSyncDomainHandler>();
+builder.Services.AddSingleton<SyncHintHub>();
+builder.Services.AddSingleton<SyncHintPublisherService>();
+builder.Services.AddSingleton<ISyncHintPublisher>(
+    services => services
+        .GetRequiredService<SyncHintPublisherService>());
 if (!AppVersion.TryParse(
         "0.1.0",
         out var artworkSyncMinimumAppVersion))
@@ -716,7 +735,23 @@ builder.Services.AddSingleton(
         ArtworkSyncDomainHandler.SchemaVersion,
         artworkSyncMinimumAppVersion,
         null,
-        typeof(ArtworkSyncDomainHandler)));
+        typeof(ArtworkSyncDomainHandler),
+        DefaultIncluded: true));
+if (!AppVersion.TryParse(
+        configuredSongsSyncOptions.MinAppVersion,
+        out var songsSyncMinimumAppVersion))
+{
+    throw new InvalidOperationException(
+        "The configured songs sync minimum app version is invalid.");
+}
+builder.Services.AddSingleton(
+    new SyncDomainRegistration(
+        SongsSyncDomainHandler.DomainId,
+        SongsSyncDomainHandler.SchemaVersion,
+        songsSyncMinimumAppVersion,
+        null,
+        typeof(SongsSyncDomainHandler),
+        DefaultIncluded: false));
 builder.Services.AddSingleton<SyncDomainRegistry>();
 var hostsArtworkSyncMirror =
     hostedServicePlan.RegisterArtworkSyncMirror
@@ -734,6 +769,24 @@ else
     builder.Services
         .TryAddSingleton<IArtworkSyncMirrorTrigger,
             NullArtworkSyncMirrorTrigger>();
+}
+var hostsSongsSyncProjection =
+    hostedWorkerMode is HostedWorkerMode.ApiOnly
+        or HostedWorkerMode.FrontendOnly
+    && configuredSongsSyncOptions.Enabled
+    && !strictOneShotWithoutHostedServices;
+if (hostsSongsSyncProjection)
+{
+    builder.Services.AddSingleton<SongsSyncProjectionService>();
+    builder.Services.AddSingleton<ISongsSyncTrigger>(
+        services => services
+            .GetRequiredService<SongsSyncProjectionService>());
+}
+else
+{
+    builder.Services.TryAddSingleton<
+        ISongsSyncTrigger,
+        NullSongsSyncTrigger>();
 }
 builder.Services.AddSingleton<
     FSTService.Api.PublicationRecoveryCoordinator>();
@@ -1086,6 +1139,11 @@ else
         builder.Services.AddPublicationStartupGatedHostedService<
             FSTService.Api.PublicationChangeMonitorService>();
     }
+    if (!rolloutReadOnlyStartupRequested)
+    {
+        builder.Services.AddPublicationStartupGatedHostedService<
+            SyncHintPublisherService>();
+    }
     builder.Services.AddHealthChecks()
         .AddCheck<StartupInitializer>("database", tags: ["ready"]);
     if (hostedServicePlan.RegisterFullWorkerServices)
@@ -1113,6 +1171,11 @@ else
         if (hostsArtworkSyncMirror)
         {
             builder.Services.AddPublicationStartupGatedHostedService<ArtworkSyncMirrorService>();
+        }
+        if (hostsSongsSyncProjection)
+        {
+            builder.Services.AddPublicationStartupGatedHostedService<
+                SongsSyncProjectionService>();
         }
         if (hostedServicePlan.RegisterRegistrationBackfill)
         {
