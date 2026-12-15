@@ -810,11 +810,17 @@ internal static class PublicApiResponseCachePolicy
         HttpRequest request)
     {
         var values = request.Query
-            .Where(pair => !string.Equals(
-                pair.Key,
-                PublicationReadContextMiddleware
-                    .PublicationQueryParameter,
-                StringComparison.OrdinalIgnoreCase))
+            .Where(pair =>
+                !string.Equals(
+                    pair.Key,
+                    PublicationReadContextMiddleware
+                        .PublicationQueryParameter,
+                    StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(
+                    pair.Key,
+                    ApiClientVersionMiddleware
+                        .AppVersionQueryParameter,
+                    StringComparison.OrdinalIgnoreCase))
             .SelectMany(pair => pair.Value.Select(value =>
                 new KeyValuePair<string, string?>(
                     pair.Key,
@@ -838,6 +844,9 @@ internal static class PublicApiResponseCachePolicy
         set.Add(
             PublicationReadContextMiddleware
                 .PublicationQueryParameter);
+        set.Add(
+            ApiClientVersionMiddleware
+                .AppVersionQueryParameter);
         return request.Query.Keys.All(set.Contains);
     }
 

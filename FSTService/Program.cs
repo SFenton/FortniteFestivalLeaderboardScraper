@@ -312,6 +312,9 @@ builder.Services.AddOptions<SongsSyncOptions>()
     .ValidateOnStart();
 builder.Services.AddOptions<SyncHintOptions>()
     .Bind(builder.Configuration.GetSection(SyncHintOptions.Section));
+builder.Services.AddOptions<FSTService.Api.ApiClientVersionOptions>()
+    .Bind(builder.Configuration.GetSection(FSTService.Api.ApiClientVersionOptions.Section));
+builder.Services.AddSingleton<FSTService.Api.ApiClientVersionPolicy>();
 builder.Services.AddOptions<FeatureOptions>()
     .Bind(builder.Configuration.GetSection(FeatureOptions.Section))
     .ValidateOnStart();
@@ -1188,6 +1191,7 @@ else
 
 var app = builder.Build();
 _ = app.Services.GetRequiredService<SyncDomainRegistry>();
+_ = app.Services.GetRequiredService<FSTService.Api.ApiClientVersionPolicy>();
 
 // Finish publication startup selection and release its fence before pipeline construction.
 _ = app.Services.GetRequiredService<NpgsqlDataSource>();
@@ -1698,6 +1702,7 @@ app.UseForwardedHeaders(new ForwardedHeadersOptions
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseMiddleware<FSTService.Api.ApiClientVersionMiddleware>();
 app.UseMiddleware<FSTService.Api.PublicApiResponseCacheMiddleware>();
 app.UseMiddleware<FSTService.Api.PublicationReadContextMiddleware>();
 app.UseMiddleware<FSTService.Api.PublicationBoundaryReadLeaseMiddleware>();

@@ -5,6 +5,9 @@ last_verified: 2026-12-10
 last_verified_commit: 3fa637f5
 sources:
   - FSTService/Api/ApiEndpoints.cs
+  - FSTService/Api/ApiActionError.cs
+  - FSTService/Api/ApiClientVersionOptions.cs
+  - FSTService/Api/ApiClientVersionMiddleware.cs
   - FSTService/Api/*Endpoints.cs
   - FSTService/Api/HealthEndpoints.cs
   - FSTService/StartupPublicationReadOnlyState.cs
@@ -104,6 +107,24 @@ are `OperationalLive`.
 
 Use the integration test's route arrays when an exact pattern list is needed;
 do not maintain a second hand-written 80-row table here.
+
+### Optional client version parameter and action errors
+
+Every callable `/api/*` HTTP endpoint (except immutable `/api/sync/artwork/{sha256}`
+blobs) accepts an optional `appVersion` query parameter formatted as 1–4 dotted numeric
+components (up to 32 characters, matching `GET /api/sync?appVersion=`). Existing callers
+that omit `appVersion` continue working without change, and `PublicApiResponseCachePolicy`
+strips `appVersion` from canonical cache keys and `OnlyQueryKeys` so precomputed
+scrape-freeze cache hits are unaffected.
+
+`ApiClientVersionMiddleware` validates `appVersion` when present, checks configured
+`ApiVersioning:MinSupportedAppVersion` and `ApiVersioning:RouteMinAppVersions` thresholds,
+and emits key-and-action JSON payloads (`Cache-Control: no-store`, no server display prose)
+so client app releases own user-facing copy and recovery flows:
+
+- `400 Bad Request` (`errorCode: 1001`, `errorKey: "invalid_app_version"`, `action: "show_unexpected_error"`) when `appVersion` is present but malformed.
+- `426 Upgrade Required` (`errorCode: 2001`, `errorKey: "app_update_required"`, `action: "update_app"`, `minAppVersion: "<version>"`) when `appVersion` is older than the configured minimum.
+- `500 Internal Server Error` (`errorCode: 1000`, `errorKey: "unexpected_error"`, `action: "show_unexpected_error"`) on unhandled `/api/*` exceptions before the response starts.
 
 ### Song chart support
 
