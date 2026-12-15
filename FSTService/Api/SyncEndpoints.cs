@@ -73,7 +73,7 @@ public static class SyncEndpoints
 
                     await hub.AcceptAsync(
                         context,
-                        publisher.CreateHelloFrame(),
+                        publisher.CreateHelloFrame,
                         context.RequestAborted);
                     return Results.Empty;
                 })

@@ -29,9 +29,16 @@ public sealed class SyncHintHub
     public int ConnectionCount => _connections.Count;
 
     /// <summary>Accepts one receive-only WebSocket and runs it to closure.</summary>
-    public async Task AcceptAsync(
+    public Task AcceptAsync(
         HttpContext context,
         ReadOnlyMemory<byte> hello,
+        CancellationToken cancellationToken) =>
+        AcceptAsync(context, () => hello, cancellationToken);
+
+    /// <summary>Accepts one receive-only WebSocket, building its hello frame after registration.</summary>
+    public async Task AcceptAsync(
+        HttpContext context,
+        Func<ReadOnlyMemory<byte>> createHello,
         CancellationToken cancellationToken)
     {
         var remoteIp = context.Connection.RemoteIpAddress
@@ -61,6 +68,7 @@ public sealed class SyncHintHub
 
             try
             {
+                var hello = createHello();
                 await connection.RunAsync(hello, cancellationToken);
             }
             finally
