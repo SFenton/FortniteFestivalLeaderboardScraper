@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: data
-last_verified: 2026-12-10
-last_verified_commit: 3fa637f5
+last_verified: 2026-12-13
+last_verified_commit: 6aa17a3f
 sources:
   - FSTService/Persistence/MetaDatabase.FrozenAcquisitionAbandonment.cs
   - tools/postgres-snapshot-archive-retire.py
@@ -28,6 +28,7 @@ sources:
   - FSTService/Persistence/PublishedSoloScopeSql.cs
   - FSTService/Persistence/GlobalLeaderboardPersistence.cs
   - FSTService/Persistence/BandCurrentProjectionBuilder.cs
+  - FSTService/Persistence/MetaDatabase.BandProjectionPruning.cs
   - FSTService/Persistence/PublicationPathArtifactSchema.cs
   - FSTService/Persistence/MetaDatabase.PathPromotion.cs
   - FSTService/Scraping/PathDataStore.cs
@@ -715,6 +716,35 @@ before durable-gate clear keeps the completed cache/publication coherent
 and leaves guarded mutations fail-closed. A new validated lease may replace
 the stale owner token and either resume the incomplete workflow or complete
 the post-commit release.
+
+### Current band projection scope lifecycle
+
+`band_current_projection_scope` has one row per `(song_id, band_type,
+ranking_scope, scope_combo_id)`. `projection_generation` and `row_count`
+describe the newest candidate; `published_generation` and
+`published_row_count` are the serving pointer and its aggregate. A candidate
+with `projection_generation IS DISTINCT FROM published_generation` remains
+invisible to published readers. The legacy pre-dual-generation backfill is
+guarded by the one-time absence of `published_generation`; ordinary schema
+initialization never turns a later ready candidate into published state.
+
+`prune_pending BOOLEAN NOT NULL DEFAULT FALSE` identifies scopes that may
+contain superseded `current_band_leaderboard_entries` rows. The marker also
+tracks a previously published or orphaned candidate generation overwritten by
+a new scope build. Partial indexes support the two bounded paths:
+
+- `ix_bcps_promote_pending (projection_generation)` includes only ready
+  scopes whose candidate differs from the published generation;
+- `ix_bcps_prune_pending (band_type, song_id, ranking_scope, scope_combo_id)`
+  includes only `prune_pending = TRUE` scopes and orders each single-partition
+  cleanup batch.
+
+Publication promotion only advances pointers and exact aggregate deltas.
+Pruning runs after commit (and after failed-publication unfreeze/isolation),
+outside the publication advisory lock, deletes rows whose generation is
+neither `published_generation` nor `projection_generation`, and clears a
+marker only when the scope still has the exact published/candidate generations
+that its row-bounded DELETE observed.
 
 ### Band entry indexes
 

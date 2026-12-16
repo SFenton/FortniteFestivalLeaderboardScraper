@@ -56,7 +56,7 @@ public static partial class ApiEndpoints
             var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(httpContext, cache);
             if (frozenMiss is not null) return frozenMiss;
 
-            var live = leaderboardRivalsCalculator.ComputeInstrument(accountId, instrument, effectiveRankBy);
+            var live = leaderboardRivalsCalculator.ComputeInstrumentFromPublished(accountId, instrument, effectiveRankBy);
             var rivals = live.Rivals;
             var names = metaDb.GetDisplayNames(rivals.Select(r => r.RivalAccountId));
             var userRank = live.GetUserRank(effectiveRankBy);
@@ -96,9 +96,8 @@ public static partial class ApiEndpoints
             string? sort,
             IMetaDatabase metaDb,
             FestivalService festivalService,
-            RivalsCalculator rivalsCalculator,
             LeaderboardRivalsCalculator leaderboardRivalsCalculator,
-            [FromKeyedServices("LeaderboardRivalsCache")] ResponseCacheService cache) =>
+            [FromKeyedServices("RivalsCache")] ResponseCacheService cache) =>
         {
             if (!GlobalLeaderboardPersistence.TryGetCanonicalInstrument(
                     instrument,
@@ -128,8 +127,14 @@ public static partial class ApiEndpoints
                 if (frozenMiss is not null) return frozenMiss;
             }
 
-            var live = leaderboardRivalsCalculator.ComputeInstrument(accountId, instrument, effectiveRankBy);
-            var samples = live.Samples.Where(s => s.RivalAccountId.Equals(rivalId, StringComparison.OrdinalIgnoreCase)).ToList();
+            var headToHead = leaderboardRivalsCalculator.ComputeHeadToHead(
+                accountId,
+                rivalId,
+                instrument,
+                effectiveRankBy,
+                usePublishedReadScope:
+                    ShouldUsePublishedLeaderboardRivalReadScope(cache));
+            var samples = headToHead.Samples;
             var rivalName = metaDb.GetDisplayName(rivalId);
 
             // Sort based on preference
@@ -144,9 +149,6 @@ public static partial class ApiEndpoints
             var songLookup = festivalService.Songs
                 .Where(s => s.track?.su is not null)
                 .ToDictionary(s => s.track.su, StringComparer.OrdinalIgnoreCase);
-
-            // Compute song gaps (reuse existing method)
-            var songGaps = rivalsCalculator.ComputeSongGaps(accountId, rivalId, new[] { instrument });
 
             var payload = new
             {
@@ -171,14 +173,14 @@ public static partial class ApiEndpoints
                         rivalScore = s.RivalScore,
                     };
                 }).ToList(),
-                songsToCompete = songGaps.SongsToCompete.Where(g => g.Instrument == instrument).Select(g => new
+                songsToCompete = headToHead.SongsToCompete.Select(g => new
                 {
                     songId = g.SongId,
                     instrument = g.Instrument,
                     score = g.Score,
                     rank = g.Rank,
                 }).ToList(),
-                yourExclusiveSongs = songGaps.YourExclusives.Where(g => g.Instrument == instrument).Select(g => new
+                yourExclusiveSongs = headToHead.YourExclusives.Select(g => new
                 {
                     songId = g.SongId,
                     instrument = g.Instrument,
@@ -212,6 +214,9 @@ public static partial class ApiEndpoints
         .RequireRateLimiting("protected")
         .RequireAuthorization();
     }
+
+    internal static bool ShouldUsePublishedLeaderboardRivalReadScope(
+        ResponseCacheService cache) => cache.IsFrozen;
 
     private static object MapRival(LeaderboardRivalRow r, Dictionary<string, string> names)
     {

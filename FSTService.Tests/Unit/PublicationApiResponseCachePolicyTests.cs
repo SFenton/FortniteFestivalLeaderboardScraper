@@ -356,7 +356,7 @@ public sealed class PublicationApiResponseCachePolicyTests
     }
 
     [Fact]
-    public void Band_history_key_still_varies_by_selected_profile()
+    public void Band_history_key_ignores_selected_profile_headers()
     {
         var plain = Context(
             "/api/rankings/bands/Band_Duets/a:b/history");
@@ -366,7 +366,7 @@ public sealed class PublicationApiResponseCachePolicyTests
             SelectedProfileHeaders
                 .SelectedProfileIdHeader] = "account-1";
 
-        Assert.NotEqual(
+        Assert.Equal(
             PublicApiResponseCachePolicy.BuildCacheKey(
                 plain.Request),
             PublicApiResponseCachePolicy.BuildCacheKey(

@@ -75,6 +75,8 @@ public interface IMetaDatabase : IDisposable
     void CleanupPublishedScrapePublication(
         PublicationPreparationResult preparation,
         PublicationCommitResult commit);
+    BandProjectionPruneResult PruneSupersededBandProjectionEntries(
+        CancellationToken ct = default);
     PublicationCommitIntentHandle BeginPublicationCommitIntent(
         long scrapeId);
     void HeartbeatPublicationCommitIntent(

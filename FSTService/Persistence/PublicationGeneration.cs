@@ -67,6 +67,11 @@ public sealed record PublicationBandOrphanSweepResult(
     int ExaminedTableCount,
     IReadOnlyList<string> DroppedTables);
 
+public sealed record BandProjectionPruneResult(
+    long DeletedRows,
+    int ClearedScopes,
+    bool Completed);
+
 public sealed class DeferredPublicationMetadataException
     : InvalidOperationException
 {
@@ -84,17 +89,20 @@ public sealed class PublicationCommitBusyException : InvalidOperationException
         string message,
         TimeSpan drainDuration,
         int lockRejections,
-        int relationLockRetries)
+        int relationLockRetries,
+        bool requiresReprepare = false)
         : base(message)
     {
         DrainDuration = drainDuration;
         LockRejections = lockRejections;
         RelationLockRetries = relationLockRetries;
+        RequiresReprepare = requiresReprepare;
     }
 
     public TimeSpan DrainDuration { get; }
     public int LockRejections { get; }
     public int RelationLockRetries { get; }
+    public bool RequiresReprepare { get; }
 }
 
 public sealed class PublicationCommitDeadlineExceededException

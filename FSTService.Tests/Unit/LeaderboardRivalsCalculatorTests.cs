@@ -71,6 +71,12 @@ public sealed class LeaderboardRivalsCalculatorTests : IDisposable
     }
 
     private static void SeedCurrentProjection(IInstrumentDatabase db,
+        params (string SongId, (string AccountId, int Score, int Rank)[] Entries)[] songs) =>
+        SeedCurrentProjection(db, sourceSnapshotId: null, songs);
+
+    private static void SeedCurrentProjection(
+        IInstrumentDatabase db,
+        long? sourceSnapshotId,
         params (string SongId, (string AccountId, int Score, int Rank)[] Entries)[] songs)
     {
         var pgDb = (InstrumentDatabase)db;
@@ -85,7 +91,7 @@ public sealed class LeaderboardRivalsCalculatorTests : IDisposable
                 scopeCmd.CommandText = """
                     INSERT INTO solo_current_projection_scope
                     (song_id, instrument, projection_generation, row_count, source_snapshot_id, status, error_message, last_rebuilt_at, updated_at)
-                    VALUES (@songId, @instrument, 1, @rowCount, NULL, 'ready', NULL, @now, @now)
+                    VALUES (@songId, @instrument, 1, @rowCount, @sourceSnapshotId, 'ready', NULL, @now, @now)
                     ON CONFLICT (song_id, instrument) DO UPDATE SET
                         projection_generation = EXCLUDED.projection_generation,
                         row_count = EXCLUDED.row_count,
@@ -98,6 +104,10 @@ public sealed class LeaderboardRivalsCalculatorTests : IDisposable
                 scopeCmd.Parameters.AddWithValue("songId", songId);
                 scopeCmd.Parameters.AddWithValue("instrument", db.Instrument);
                 scopeCmd.Parameters.AddWithValue("rowCount", entries.Length);
+                scopeCmd.Parameters.AddWithValue(
+                    "sourceSnapshotId",
+                    NpgsqlTypes.NpgsqlDbType.Bigint,
+                    sourceSnapshotId.HasValue ? sourceSnapshotId.Value : DBNull.Value);
                 scopeCmd.Parameters.AddWithValue("now", DateTime.UtcNow);
                 scopeCmd.ExecuteNonQuery();
             }
@@ -637,5 +647,102 @@ public sealed class LeaderboardRivalsCalculatorTests : IDisposable
                 .ThenBy(row => row.RivalAccountId)
                 .ThenBy(row => row.SongId)
                 .ToArray());
+    }
+
+    private void SeedPublishedCurrentProjection(
+        IInstrumentDatabase db,
+        params (string SongId, (string AccountId, int Score, int Rank)[] Entries)[] songs)
+    {
+        var publishedScrapeId = _metaFixture.Db.StartScrapeRun();
+        _metaFixture.Db.CompleteScrapeRun(
+            publishedScrapeId,
+            songsScraped: songs.Length,
+            totalEntries: songs.Sum(s => s.Entries.Length),
+            totalRequests: songs.Length,
+            totalBytes: 1024);
+
+        SeedCurrentProjection(db, sourceSnapshotId: publishedScrapeId, songs);
+
+        using var conn = _metaFixture.DataSource.OpenConnection();
+        using (var pubCmd = conn.CreateCommand())
+        {
+            pubCmd.CommandText = """
+                INSERT INTO scrape_publication_state (id, published_scrape_id, published_at, updated_at)
+                VALUES (TRUE, @scrapeId, now(), now())
+                ON CONFLICT (id) DO UPDATE SET
+                    published_scrape_id = EXCLUDED.published_scrape_id,
+                    published_at = EXCLUDED.published_at,
+                    updated_at = EXCLUDED.updated_at
+                """;
+            pubCmd.Parameters.AddWithValue("scrapeId", (int)publishedScrapeId);
+            pubCmd.ExecuteNonQuery();
+        }
+
+        foreach (var (songId, entries) in songs)
+        {
+            using var srcCmd = conn.CreateCommand();
+            srcCmd.CommandText = """
+                INSERT INTO leaderboard_published_scope_source (
+                    published_scrape_id, song_id, instrument, scope_kind, source_kind,
+                    source_snapshot_id, source_scrape_id, row_count, content_fingerprint,
+                    coverage_fingerprint, reported_total_entries, reported_total_pages,
+                    is_complete, created_at, validated_at)
+                VALUES (
+                    @publishedScrapeId, @songId, @instrument, 'alltime', 'snapshot',
+                    @publishedScrapeId, @publishedScrapeId, @rowCount, md5(@songId),
+                    md5(@songId || ':coverage'), @rowCount, 1,
+                    TRUE, now(), now())
+                ON CONFLICT (published_scrape_id, instrument, song_id, scope_kind) DO UPDATE SET
+                    source_kind = EXCLUDED.source_kind,
+                    source_snapshot_id = EXCLUDED.source_snapshot_id,
+                    source_scrape_id = EXCLUDED.source_scrape_id,
+                    row_count = EXCLUDED.row_count,
+                    reported_total_entries = EXCLUDED.reported_total_entries,
+                    reported_total_pages = EXCLUDED.reported_total_pages,
+                    is_complete = EXCLUDED.is_complete,
+                    validated_at = EXCLUDED.validated_at
+                """;
+            srcCmd.Parameters.AddWithValue("publishedScrapeId", (long)publishedScrapeId);
+            srcCmd.Parameters.AddWithValue("songId", songId);
+            srcCmd.Parameters.AddWithValue("instrument", db.Instrument);
+            srcCmd.Parameters.AddWithValue("rowCount", (long)entries.Length);
+            srcCmd.ExecuteNonQuery();
+        }
+    }
+
+    [Fact]
+    public void ComputeHeadToHeadFromPublished_ReturnsSharedSamplesAndGapsWithoutAccountRankings()
+    {
+        var db = _persistence.GetOrCreateInstrumentDb("Solo_Guitar");
+        SeedPublishedCurrentProjection(
+            db,
+            ("song_shared_close", [("user_a", 9500, 10), ("rival_b", 9600, 9)]),
+            ("song_shared_wide", [("user_a", 9900, 2), ("rival_b", 8100, 42)]),
+            ("song_user_only", [("user_a", 9800, 5)]),
+            ("song_rival_only", [("rival_b", 9700, 3)]));
+
+        var result = _sut.ComputeHeadToHeadFromPublished(
+            "user_a",
+            "rival_b",
+            "Solo_Guitar",
+            "totalscore");
+
+        Assert.Equal(2, result.Samples.Count);
+        Assert.Equal("song_shared_close", result.Samples[0].SongId);
+        Assert.Equal(-1, result.Samples[0].RankDelta);
+        Assert.Equal(9500, result.Samples[0].UserScore);
+        Assert.Equal(9600, result.Samples[0].RivalScore);
+        Assert.Equal("song_shared_wide", result.Samples[1].SongId);
+        Assert.Equal(40, result.Samples[1].RankDelta);
+
+        var compete = Assert.Single(result.SongsToCompete);
+        Assert.Equal("song_rival_only", compete.SongId);
+        Assert.Equal(9700, compete.Score);
+        Assert.Equal(3, compete.Rank);
+
+        var exclusive = Assert.Single(result.YourExclusives);
+        Assert.Equal("song_user_only", exclusive.SongId);
+        Assert.Equal(9800, exclusive.Score);
+        Assert.Equal(5, exclusive.Rank);
     }
 }

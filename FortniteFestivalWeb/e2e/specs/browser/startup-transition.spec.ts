@@ -1,7 +1,12 @@
 import type { Locator, Page } from '@playwright/test';
 import { test, expect } from '../../fixtures/test';
 import { createPopulatedScenario } from '../../fixtures/scenarios';
-import { readStartupSplashNodes, recordStartupSplashNodes } from '../../support/startupSplash';
+import {
+  observeStartupReveal,
+  readStartupReveal,
+  readStartupSplashNodes,
+  recordStartupSplashNodes,
+} from '../../support/startupSplash';
 
 test.use({ scenario: createPopulatedScenario() });
 
@@ -87,13 +92,17 @@ test('keeps one persistent centered purple spinner through availability and app 
   expect(await visibleSpinnerCount(page)).toBe(1);
   expect(await readStartupSplashNodes(page)).toEqual({ splashes: 1, spinners: 1, currentIsFirst: true });
 
+  await observeStartupReveal(page);
   songsGate.release();
-  await expect(splash).toHaveAttribute('data-phase', 'revealing', { timeout: 5_000 });
-  expect(await readStartupSplashNodes(page)).toEqual({ splashes: 1, spinners: 1, currentIsFirst: true });
-  await expect(splash).toHaveCSS('pointer-events', 'auto');
-  await expect(shell).toHaveCSS('opacity', '1');
-  await expect(shell).toHaveAttribute('inert', '');
-  await expect(shell).toHaveAttribute('aria-hidden', 'true');
+  await expect.poll(() => readStartupReveal(page), { timeout: 5_000 }).toEqual({
+    splashPhase: 'revealing',
+    splashPointerEvents: 'auto',
+    shellPhase: 'revealing',
+    shellOpacity: '1',
+    shellInert: true,
+    shellAriaHidden: 'true',
+    nodes: { splashes: 1, spinners: 1, currentIsFirst: true },
+  });
 
   await expect(splash).toHaveCount(0);
   await expect(shell).not.toHaveAttribute('inert');

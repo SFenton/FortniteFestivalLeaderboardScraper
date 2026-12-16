@@ -1,8 +1,8 @@
 ---
 status: canonical
 owner: service
-last_verified: 2026-12-10
-last_verified_commit: 3fa637f5
+last_verified: 2026-12-13
+last_verified_commit: 6aa17a3f
 sources:
   - FSTService/Api/ApiEndpoints.cs
   - FSTService/Api/ApiActionError.cs
@@ -381,22 +381,31 @@ replace their lanes without carry-forward.
   preserve the endpoint family's `Cache-Control` and content type. Direct,
   precomputed, and projected JSON use the same explicit relaxed Unicode
   encoder so non-ASCII strings preserve exact UTF-8 bytes and ETags.
-- Only overview `pageSize=25|50` for the five canonical ranking metrics, plus
-  the band best/worst songs (`/api/rankings/bands/{bandType}/{teamKey}/songs`
-  with optional `combo` and `limit` 1-20) and band song rows (`.../song-rows`
-  with optional `combo`), may lazily compute and write through while
+- Overview `pageSize=25|50`, band best/worst songs, band song rows, rivals,
+  explicit profile overlays, player-band reads, and band history may lazily
+  compute and write through while
   unfrozen. One process-local
   single-flight owns each publication/key build. Case, query order, and
   equivalent integer spellings normalize to one semantic key. Responses at or above one
-  second, over 2 MiB, non-200, non-JSON, failed, or raced by a freeze are served
-  if otherwise valid but are not cached.
-- The two band song routes return the same bytes for every selected profile,
-  so their route key ignores `X-FST-Selected-*` headers: a web read (with
-  headers) and a native read (without) share one row. During any freeze, and
-  while the band song projection gate is closed mid-scrape (unpublished
-  generation), a team read since the current publication is served from that
-  row. A team never read since the publication still gets the endpoint's
-  distinct `503` "Published band song data unavailable", never an empty list.
+  second, over 2 MiB, non-200, non-JSON, `private`, `no-store`, failed, or
+  raced by a freeze are served if otherwise valid but are not cached. A
+  single-flight miss that observes a normal scrape freeze after taking its
+  lease still executes the endpoint when cache-only reads are not required;
+  it never emits an empty `200`.
+- Profile-invariant reads ignore `X-FST-Selected-*` headers and retain only
+  explicit route/query identity (`accountId`, `teamKey`, band type, and combo).
+  Keyless native and selected-profile web requests therefore share one cache
+  row without registration side effects. Band song routes always read each
+  scope's committed `published_generation`; a candidate generation built during
+  a normal scrape remains invisible and a genuinely absent team is represented
+  by a `200` empty result, not a publication `503`; that fallback carries
+  `Cache-Control: no-store` so neither the publication cache nor an
+  intermediary/browser can retain it as a stable published payload.
+- Every `/api/` response has `X-FST-Read-Class: publication` for
+  `PublicationBound` endpoints or `operational` otherwise, including cache
+  hits. `/api/paths` remains operational. Its immutable generation-specific
+  responses retain `Cache-Control: public, max-age=31536000, immutable` and do
+  not receive mutable `X-FST-Publication-Id`.
 - During a `max-score-maintenance:v1:<manifest-sha256>` freeze, a
   covered publication-bound route may serve only an existing L1/L2 published
   cache hit; the cache never builds or writes while frozen. Operational-live
@@ -423,21 +432,29 @@ replace their lanes without carry-forward.
   band/member set until maintenance releases the gate/freeze.
 - Freeze release invalidates path-maxima, song, and response caches and forces
   a WebSocket same-publication refresh.
-- During any public-read freeze, the rivals and leaderboard-rivals endpoint
-  caches serve only entries cached before the freeze and never compute from
-  live rival tables, which post-processing may be rebuilding. Rival lists and
-  `rivals/all` read their published precomputed rows. Player rival detail
-  (`GET /api/player/{accountId}/rivals/{combo}/{rivalId}`) has no precomputed
-  row of its own. On a cache miss it projects the requested rival's samples
-  from the published `rivals-all:{accountId}` row: it filters them to the combo's
-  instruments, uses `rankDelta = rivalRank - userRank`, applies the normal
-  sort/offset/limit, sets `source: "precomputed"`, and returns empty gap
-  lists. A listed rival with no samples for the combo returns `404`
-  `not_precomputed`. The request returns `503` "Published data unavailable" instead
-  when the row is missing, the rival is not listed, `includeGaps=true` is
-  requested, or `allowLiveFallback=true` would need live computation.
-  Leaderboard-rival detail has no published source and still returns that `503` on
-  a frozen cache miss, so clients must offer retry.
+- Normal `scrape`, `post-process`, and `publish` freezes do not make
+  `/api/player/.../rivals` cache-only. Precomputed rival tables
+  (`user_rivals`, `rival_song_samples`, `rivals_status`) are replaced in a
+  single PostgreSQL transaction and remain readable on cold misses with their
+  persisted `computedAt` timestamp. Explicit live fallback
+  (`allowLiveFallback=true`) and live gap computation (`includeGaps=true`) read
+  published solo source scopes and return `200` or the genuine `404` without
+  stale-projection `503`s. Strict freezes (`PublicationFailureIsolationPendingReason`,
+  `PublicationCommitDeferredReason`, `PublicationCommitPendingReason`, or
+  max-score maintenance freezes) keep `RivalsCache` cache-only, serving
+  published `rivals-all` detail snapshots where available and failing closed
+  with `503` on cold misses or live-only queries.
+- Leaderboard-rivals list reads (`/api/player/{accountId}/leaderboard-rivals/{instrument}`)
+  depend on live `account_rankings`, so `LeaderboardRivalsCache` remains
+  cache-only during a normal scrape freeze: a warm or precomputed `lb-rivals:`
+  hit remains available, while a cold miss returns `503` with `Retry-After: 30`
+  rather than blocking on the unpublished ranking replacement or caching it
+  under the prior publication ID. Leaderboard-rivals head-to-head detail reads
+  (`/api/player/{accountId}/leaderboard-rivals/{instrument}/{rivalId}`) query
+  only the two players' committed published solo scores via
+  `ComputeHeadToHeadFromPublished` on `RivalsCache` (without `account_rankings`
+  or unrelated neighbors), so normal scrape/post-process/publish freezes serve
+  `200` while strict isolation and commit hazards still fail closed with `503`.
 - Operational-live endpoints expose current process/coordination state.
 - Admin/private endpoints must not be reclassified as public data accidentally.
 

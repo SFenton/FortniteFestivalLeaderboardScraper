@@ -427,6 +427,20 @@ public sealed class RivalsCalculator
         };
     }
 
+    /// <summary>
+    /// Computes a rival snapshot strictly from committed solo scopes.
+    /// </summary>
+    public RivalsResult ComputeRivalsFromPublished(
+        string userId,
+        CancellationToken ct = default)
+    {
+        using var published = InstrumentDatabase
+            .BeginPublishedSoloReadScope();
+        return ComputeRivals(
+            userId,
+            ct: ct);
+    }
+
     public IReadOnlyList<RivalSongSampleRow> ComputeDirectSongSamples(
         string userId,
         string rivalId,
@@ -472,6 +486,40 @@ public sealed class RivalsCalculator
         }
 
         return sampleRows;
+    }
+
+    /// <summary>
+    /// Builds direct rival samples strictly from committed solo scopes.
+    /// </summary>
+    public IReadOnlyList<RivalSongSampleRow>
+        ComputeDirectSongSamplesFromPublished(
+            string userId,
+            string rivalId,
+            IReadOnlyCollection<string> instruments)
+    {
+        using var published = InstrumentDatabase
+            .BeginPublishedSoloReadScope();
+        return ComputeDirectSongSamples(
+            userId,
+            rivalId,
+            instruments.ToArray());
+    }
+
+    /// <summary>
+    /// Builds direct pro-drums-family rival samples strictly from committed solo scopes.
+    /// </summary>
+    public IReadOnlyList<RivalSongSampleRow>
+        ComputeDirectProDrumsFamilySongSamplesFromPublished(
+            string userId,
+            string rivalId,
+            CancellationToken ct = default)
+    {
+        using var published = InstrumentDatabase
+            .BeginPublishedSoloReadScope();
+        return ComputeDirectProDrumsFamilySongSamples(
+            userId,
+            rivalId,
+            ct: ct);
     }
 
     public IReadOnlyList<RivalSongSampleRow> ComputeDirectProDrumsFamilySongSamples(
@@ -1029,7 +1077,8 @@ public sealed class RivalsCalculator
         string rivalId,
         int cap = MaxSongGapsPerDirection)
     {
-        var cacheKey = $"{userId}:{rivalId}:{ComboIds.ProDrumsFamilyScope}";
+        var cacheKey =
+            $"{PublishedCachePrefix()}{userId}:{rivalId}:{ComboIds.ProDrumsFamilyScope}";
 
         if (_songGapsCache.TryGetValue(cacheKey, out var cached) &&
             DateTime.UtcNow - cached.CachedAt < SongGapsCacheTtl)
@@ -1071,6 +1120,20 @@ public sealed class RivalsCalculator
         };
     }
 
+    /// <summary>
+    /// Computes pro-drums-family song gaps from committed solo scopes.
+    /// </summary>
+    public SongGapsResult ComputeProDrumsFamilySongGapsFromPublished(
+        string userId,
+        string rivalId)
+    {
+        using var published = InstrumentDatabase
+            .BeginPublishedSoloReadScope();
+        return ComputeProDrumsFamilySongGaps(
+            userId,
+            rivalId);
+    }
+
     public SongGapsResult ComputeSongGaps(
         string userId,
         string rivalId,
@@ -1078,7 +1141,8 @@ public sealed class RivalsCalculator
         int cap = MaxSongGapsPerDirection)
     {
         var sortedInsts = instruments.OrderBy(i => i, StringComparer.Ordinal).ToList();
-        var cacheKey = $"{userId}:{rivalId}:{string.Join('+', sortedInsts)}";
+        var cacheKey =
+            $"{PublishedCachePrefix()}{userId}:{rivalId}:{string.Join('+', sortedInsts)}";
 
         if (_songGapsCache.TryGetValue(cacheKey, out var cached) &&
             DateTime.UtcNow - cached.CachedAt < SongGapsCacheTtl)
@@ -1089,6 +1153,7 @@ public sealed class RivalsCalculator
                 SongsToCompete = cached.Result.SongsToCompete.Take(cap).ToList(),
                 YourExclusives = cached.Result.YourExclusives.Take(cap).ToList(),
             };
+
         }
 
         var songsToCompete = new List<SongGapEntry>();
@@ -1167,6 +1232,27 @@ public sealed class RivalsCalculator
             YourExclusives = fullResult.YourExclusives.Take(cap).ToList(),
         };
     }
+
+    /// <summary>
+    /// Computes song gaps strictly from committed solo scopes.
+    /// </summary>
+    public SongGapsResult ComputeSongGapsFromPublished(
+        string userId,
+        string rivalId,
+        IReadOnlyCollection<string> instruments)
+    {
+        using var published = InstrumentDatabase
+            .BeginPublishedSoloReadScope();
+        return ComputeSongGaps(
+            userId,
+            rivalId,
+            instruments.ToArray());
+    }
+
+    private static string PublishedCachePrefix() =>
+        InstrumentDatabase.IsPublishedSoloReadScopeActive
+            ? "published:"
+            : "candidate:";
 
     private static SongGapEntry ToBestGapEntry(string songId, IReadOnlyList<PlayerScoreDto> scores)
     {
