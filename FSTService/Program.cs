@@ -963,8 +963,7 @@ builder.Services.AddSingleton<ItemShopService>(sp =>
             sp.GetRequiredService<FestivalService>(),
             sp.GetRequiredService<IMetaDatabase>(),
             sp.GetRequiredService<ImprovementNotificationService>(),
-            sp.GetRequiredService<ILogger<ItemShopService>>(),
-            sp.GetService<IArtworkSyncMirrorTrigger>())
+            sp.GetRequiredService<ILogger<ItemShopService>>())
         : throw new InvalidOperationException());
 
 
@@ -1653,6 +1652,8 @@ var jsonOpts = app.Services.GetRequiredService<IOptions<Microsoft.AspNetCore.Htt
 shopService.SetNotificationService(notificationService);
 shopService.SetShopCacheService(shopCacheService);
 shopService.SetJsonSerializerOptions(jsonOpts);
+shopService.SetArtworkSyncMirrorTrigger(
+    app.Services.GetService<IArtworkSyncMirrorTrigger>());
 notificationService.SetShopProvider(shopService);
 notificationService.SetFestivalService(festivalService);
 notificationService.SetSyncTracker(app.Services.GetRequiredService<UserSyncProgressTracker>());

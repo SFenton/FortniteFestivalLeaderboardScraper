@@ -69,8 +69,8 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
     private readonly FestivalService _festivalService;
     private readonly IMetaDatabase _metaDb;
     private readonly ImprovementNotificationService? _improvementNotifications;
-    private readonly IArtworkSyncMirrorTrigger? _artworkSyncMirror;
     private readonly ILogger<ItemShopService> _log;
+    private IArtworkSyncMirrorTrigger? _artworkSyncMirror;
     private NotificationService? _notifications;
     private FSTService.Api.ShopCacheService? _shopCache;
     private System.Text.Json.JsonSerializerOptions? _jsonOpts;
@@ -145,6 +145,7 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
     public void SetNotificationService(NotificationService notifications) => _notifications = notifications;
     public void SetShopCacheService(FSTService.Api.ShopCacheService shopCache) => _shopCache = shopCache;
     public void SetJsonSerializerOptions(System.Text.Json.JsonSerializerOptions jsonOpts) => _jsonOpts = jsonOpts;
+    public void SetArtworkSyncMirrorTrigger(IArtworkSyncMirrorTrigger? artworkSyncMirror) => _artworkSyncMirror = artworkSyncMirror;
 
     // ─── Initialization ─────────────────────────────────────────
 

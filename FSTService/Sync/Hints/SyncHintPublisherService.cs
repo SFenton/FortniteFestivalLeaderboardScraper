@@ -38,6 +38,7 @@ public sealed class SyncHintPublisherService
     private readonly SongsSyncOptions _songsOptions;
     private readonly SyncHintOptions _options;
     private readonly PublicationReadContextService _readContext;
+    private readonly StartupInitializer? _startup;
     private readonly TimeProvider _timeProvider;
     private long _sequence;
 
@@ -49,7 +50,8 @@ public sealed class SyncHintPublisherService
         IOptions<SongsSyncOptions> songsOptions,
         IOptions<SyncHintOptions> options,
         PublicationReadContextService readContext,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        StartupInitializer? startup = null)
     {
         _hub = hub;
         _songs = songs;
@@ -58,6 +60,7 @@ public sealed class SyncHintPublisherService
         _songsOptions = songsOptions.Value;
         _options = options.Value;
         _readContext = readContext;
+        _startup = startup;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
@@ -79,10 +82,17 @@ public sealed class SyncHintPublisherService
     protected override async Task ExecuteAsync(
         CancellationToken stoppingToken)
     {
-        _artwork.SnapshotChanged += OnArtworkSnapshotChanged;
-        var observerState = GetObserverState();
+        var subscribed = false;
         try
         {
+            if (_startup is not null)
+            {
+                await _startup.WaitForReadyAsync(stoppingToken);
+            }
+
+            _artwork.SnapshotChanged += OnArtworkSnapshotChanged;
+            subscribed = true;
+            var observerState = GetObserverState();
             while (!stoppingToken.IsCancellationRequested)
             {
                 using var waitCancellation =
@@ -163,7 +173,8 @@ public sealed class SyncHintPublisherService
         }
         finally
         {
-            _artwork.SnapshotChanged -= OnArtworkSnapshotChanged;
+            if (subscribed)
+                _artwork.SnapshotChanged -= OnArtworkSnapshotChanged;
         }
     }
 
