@@ -9,6 +9,41 @@ namespace FSTService.Tests.Unit;
 public sealed class SongsSyncStoreTests
 {
     [Fact]
+    public void Reader_reloads_changed_state_and_retains_last_valid_view_for_corruption()
+    {
+        using var temp = new TemporaryDirectory();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var writer = CreateStore(temp);
+        Assert.True(Commit(writer, Snapshot(1, Item("a", """{"songId":"a"}"""))));
+        var reader = new SongsSyncStore(
+            temp.Path, new SongsSyncOptions(), NullLogger<SongsSyncStore>.Instance, clock);
+        Assert.Equal(1, reader.GetView()!.Revision);
+
+        Assert.True(Commit(writer, Snapshot(2, Item("a", """{"songId":"a","title":"new"}"""))));
+        clock.Advance(TimeSpan.FromSeconds(6));
+        Assert.Equal(2, reader.GetView()!.Revision);
+        File.WriteAllText(writer.StatePath, "{invalid");
+        clock.Advance(TimeSpan.FromSeconds(6));
+        Assert.Equal(2, reader.GetView()!.Revision);
+        var newReader = new SongsSyncStore(
+            temp.Path, new SongsSyncOptions(), NullLogger<SongsSyncStore>.Instance, clock);
+        Assert.Null(newReader.GetView());
+    }
+
+    [Fact]
+    public void Store_rejects_foreign_or_disposed_writer_leases()
+    {
+        using var firstTemp = new TemporaryDirectory();
+        using var secondTemp = new TemporaryDirectory();
+        var first = CreateStore(firstTemp);
+        var second = CreateStore(secondTemp);
+        Assert.True(first.TryAcquireWriterLock(out var lease));
+        Assert.Throws<InvalidOperationException>(() => second.LoadStateForWriter(lease));
+        lease.Dispose();
+        Assert.Throws<InvalidOperationException>(() => first.LoadStateForWriter(lease));
+    }
+
+    [Fact]
     public void Store_applies_one_revision_and_persists_manifest_digest()
     {
         using var temp = new TemporaryDirectory();

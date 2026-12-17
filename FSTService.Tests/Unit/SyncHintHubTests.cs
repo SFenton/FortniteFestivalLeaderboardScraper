@@ -1,17 +1,105 @@
 using System.Net;
 using System.Net.WebSockets;
+using System.Text.Json;
 using FSTService.Api;
+using FSTService.Persistence;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
 using FSTService.Sync.Hints;
 using FSTService.Sync.Songs;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using NSubstitute;
+using Npgsql;
 
 namespace FSTService.Tests.Unit;
 
 public sealed class SyncHintHubTests
 {
+    [Fact]
+    public async Task Publisher_sends_coalesced_reasons_and_hello_with_current_positions()
+    {
+        using var temp = new TemporaryDirectory();
+        var artworkOptions = new ArtworkSyncOptions { Enabled = true };
+        var songsOptions = new SongsSyncOptions { Enabled = true };
+        var options = new SyncHintOptions();
+        var hub = new SyncHintHub(
+            Options.Create(options),
+            NullLogger<SyncHintHub>.Instance);
+        var artwork = temp.CreateStore(artworkOptions);
+        var songs = new SongsSyncStore(
+            temp.Path,
+            songsOptions,
+            NullLogger<SongsSyncStore>.Instance,
+            TimeProvider.System);
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(
+            new PublicationPointerState(42, null, null, null, null));
+        var readContext = new PublicationReadContextService(
+            meta, (NpgsqlDataSource)null!, Options.Create(new FeatureOptions()));
+        var publisher = new SyncHintPublisherService(
+            hub, songs, artwork, Options.Create(artworkOptions),
+            Options.Create(songsOptions), Options.Create(options), readContext);
+        var socket = new RecordingWebSocket(expectedFrames: 2);
+        var feature = Substitute.For<IHttpWebSocketFeature>();
+        feature.IsWebSocketRequest.Returns(true);
+        feature.AcceptAsync(Arg.Any<WebSocketAcceptContext>())
+            .Returns(Task.FromResult<WebSocket>(socket));
+        var context = new DefaultHttpContext();
+        context.Features.Set(feature);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        var connection = hub.AcceptAsync(context, publisher.CreateHelloFrame, cancellation.Token);
+        await socket.FirstFrame.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await publisher.StartAsync(cancellation.Token);
+        try
+        {
+            publisher.Notify("songs");
+            publisher.Notify("artwork");
+            publisher.Notify("songs");
+            await socket.AllFrames.Task.WaitAsync(TimeSpan.FromSeconds(6));
+
+            using var hello = JsonDocument.Parse(socket.SentFrames[0]);
+            Assert.Equal("sync_hello", hello.RootElement.GetProperty("type").GetString());
+            Assert.Equal(42, hello.RootElement.GetProperty("publicationId").GetInt64());
+            Assert.True(hello.RootElement.GetProperty("domains").TryGetProperty("artwork", out _));
+            Assert.False(hello.RootElement.GetProperty("domains").TryGetProperty("songs", out _));
+            using var changed = JsonDocument.Parse(socket.SentFrames[1]);
+            Assert.Equal("sync_changed", changed.RootElement.GetProperty("type").GetString());
+            Assert.Equal(2, changed.RootElement.GetProperty("seq").GetInt64());
+            Assert.Equal(
+                new[] { "artwork", "songs" },
+                changed.RootElement.GetProperty("changed").EnumerateArray()
+                    .Select(item => item.GetString()).ToArray());
+            Assert.InRange(changed.RootElement.GetProperty("spreadMs").GetInt32(), 1, 30000);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await publisher.StopAsync(CancellationToken.None);
+            await connection;
+            publisher.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task Hub_rejects_excess_connections_without_accepting_socket()
+    {
+        var hub = new SyncHintHub(
+            Options.Create(new SyncHintOptions { MaxConnections = 1 }),
+            NullLogger<SyncHintHub>.Instance);
+        Assert.True(hub.TryReserve(IPAddress.Loopback, out _, out _));
+        var context = new DefaultHttpContext();
+
+        await hub.AcceptAsync(context, ReadOnlyMemory<byte>.Empty, CancellationToken.None);
+
+        Assert.Equal(StatusCodes.Status503ServiceUnavailable, context.Response.StatusCode);
+        Assert.Equal("no-store", context.Response.Headers.CacheControl);
+        Assert.Equal("60", context.Response.Headers.RetryAfter);
+    }
+
     [Fact]
     public async Task Per_connection_queue_keeps_only_latest_pending_frame()
     {

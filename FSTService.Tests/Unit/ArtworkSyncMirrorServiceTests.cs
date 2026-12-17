@@ -15,6 +15,68 @@ public sealed class ArtworkSyncMirrorServiceTests
         new(2026, 12, 13, 18, 0, 0, TimeSpan.Zero);
 
     [Fact]
+    public async Task Revalidation_sends_etag_and_keeps_object_on_not_modified()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var options = new ArtworkSyncOptions { RevalidateInterval = TimeSpan.FromDays(1) };
+        var store = temp.CreateStore(options, time);
+        var requests = 0;
+        var conditional = false;
+        var handler = new InspectingHandler(request =>
+        {
+            if (++requests == 1)
+            {
+                var response = Response(HttpStatusCode.OK, Png(5));
+                response.Headers.ETag = new EntityTagHeaderValue("\"v1\"");
+                return response;
+            }
+
+            conditional = request.Headers.IfNoneMatch.Any(tag => tag.Tag == "\"v1\"");
+            return Response(HttpStatusCode.NotModified, []);
+        });
+        var mirror = CreateMirror(
+            [Song("song-a", AlbumUrl("song-a.png"), Now.UtcDateTime)],
+            store, handler, time, options);
+        await mirror.ReconcileOnceAsync(CancellationToken.None);
+        var initial = store.GetSnapshot();
+        var item = initial.Items["song-a"];
+        time.Advance(TimeSpan.FromDays(2));
+
+        await mirror.ReconcileOnceAsync(CancellationToken.None);
+
+        var current = store.GetSnapshot();
+        Assert.True(conditional);
+        Assert.Equal(2, requests);
+        Assert.Equal(initial.Revision, current.Revision);
+        Assert.Equal(item.Sha256, current.Items["song-a"].Sha256);
+        Assert.Equal(time.GetUtcNow(), current.Items["song-a"].VerifiedAt);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Oversized_or_invalid_payload_is_recorded_as_failure(bool oversized)
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var options = new ArtworkSyncOptions { MaxBytes = oversized ? 4 : 100 };
+        var store = temp.CreateStore(options, time);
+        var handler = new RecordingHandler(() => Response(
+            HttpStatusCode.OK, oversized ? Png(1) : "not an image"u8.ToArray()));
+        var mirror = CreateMirror(
+            [Song("song-a", AlbumUrl("song-a.png"), Now.UtcDateTime)],
+            store, handler, time, options);
+
+        await mirror.ReconcileOnceAsync(CancellationToken.None);
+
+        var snapshot = store.GetSnapshot();
+        Assert.Empty(snapshot.Items);
+        Assert.True(snapshot.Failures["song-a"].NextRetryAt > Now);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
     public async Task Reconcile_downloads_sniffs_hashes_and_marks_ready()
     {
         using var temp = new TemporaryDirectory();
@@ -728,5 +790,15 @@ public sealed class ArtworkSyncMirrorServiceTests
             RequestCount++;
             return Task.FromResult(responseFactory());
         }
+    }
+
+    private sealed class InspectingHandler(
+        Func<HttpRequestMessage, HttpResponseMessage> responseFactory)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(responseFactory(request));
     }
 }

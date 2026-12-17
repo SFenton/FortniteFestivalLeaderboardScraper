@@ -11,6 +11,27 @@ namespace FSTService.Tests.Unit;
 public sealed class SongsSyncDomainHandlerTests
 {
     [Fact]
+    public void Delta_coalesces_updates_and_removals_since_cursor()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = CreateStore(temp);
+        Seed(store, 7, Item("a", "A"), Item("b", "B"), Item("c", "C"));
+        var first = store.GetView()!;
+        var cursor = SyncCursor.Parse(SyncCursor.Create(
+            [new KeyValuePair<string, string>("songs", $"{first.Epoch}.{first.Revision}")]));
+        Seed(store, 7, Item("a", "A2"), Item("c", "C"), Item("d", "D"));
+        var handler = new SongsSyncDomainHandler(
+            store, Options.Create(new SongsSyncOptions { MaxResetRatio = 2 }));
+
+        var payload = Assert.IsType<SongsSyncDomainPayload>(handler.CreateResponse(cursor).Payload);
+
+        Assert.False(payload.Reset);
+        Assert.Equal(new[] { "a", "d" }, payload.Items.Select(item => item.SongId));
+        Assert.Equal(new[] { "b" }, payload.Removed);
+        Assert.Equal(3, payload.TotalCount);
+    }
+
+    [Fact]
     public void Missing_ledger_returns_exact_unavailable_shape()
     {
         using var temp = new TemporaryDirectory();

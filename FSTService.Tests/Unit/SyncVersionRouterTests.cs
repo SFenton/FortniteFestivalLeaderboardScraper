@@ -8,6 +8,35 @@ namespace FSTService.Tests.Unit;
 public sealed class SyncVersionRouterTests
 {
     [Fact]
+    public void Artwork_delta_returns_latest_changes_instead_of_full_snapshot()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = temp.CreateStore();
+        SeedItem(store, "old");
+        var first = store.GetSnapshot();
+        var cursor = SyncCursor.Parse(SyncCursor.Create(
+            [new KeyValuePair<string, string>("artwork", $"{first.Epoch}.{first.Revision}")]));
+        var manifest = store.CloneManifest();
+        var item = manifest.Items["old"] with { SongId = "new", Raw = "new.png" };
+        manifest.Items.Remove("old");
+        manifest.Items["new"] = item;
+        manifest.Revision = 2;
+        manifest.Changes.Add(new ArtworkSyncChange(2, "remove", "old", DateTimeOffset.UnixEpoch));
+        manifest.Changes.Add(new ArtworkSyncChange(2, "upsert", "new", DateTimeOffset.UnixEpoch));
+        using (var lease = TemporaryDirectory.AcquireLease(store))
+            store.CommitManifest(lease, manifest);
+        var handler = new ArtworkSyncDomainHandler(
+            store, Microsoft.Extensions.Options.Options.Create(new ArtworkSyncOptions()));
+
+        var payload = Assert.IsType<ArtworkSyncDomainPayload>(handler.CreateResponse(cursor).Payload);
+
+        Assert.False(payload.Reset);
+        Assert.Equal("new", Assert.Single(payload.Items).SongId);
+        Assert.Equal(new[] { "old" }, payload.Removed);
+        Assert.Equal("ready", payload.Status);
+    }
+
+    [Fact]
     public void Resolve_selects_highest_matching_schema_per_domain()
     {
         var minimum = Parse("0.1.0");
