@@ -73,6 +73,7 @@ internal static class PublicApiResponseCachePolicy
         "/api/backfill/",
         "/api/diag/",
         "/api/paths/",
+        "/api/sync/",
     ];
 
     private static readonly string[] LiveExactPaths =
@@ -82,6 +83,7 @@ internal static class PublicApiResponseCachePolicy
         "/api/shop",
         "/api/songs",
         "/api/status",
+        "/api/sync",
         "/api/version",
     ];
 
@@ -843,11 +845,17 @@ internal static class PublicApiResponseCachePolicy
         HttpRequest request)
     {
         var values = request.Query
-            .Where(pair => !string.Equals(
-                pair.Key,
-                PublicationReadContextMiddleware
-                    .PublicationQueryParameter,
-                StringComparison.OrdinalIgnoreCase))
+            .Where(pair =>
+                !string.Equals(
+                    pair.Key,
+                    PublicationReadContextMiddleware
+                        .PublicationQueryParameter,
+                    StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(
+                    pair.Key,
+                    ApiClientVersionMiddleware
+                        .AppVersionQueryParameter,
+                    StringComparison.OrdinalIgnoreCase))
             .SelectMany(pair => pair.Value.Select(value =>
                 new KeyValuePair<string, string?>(
                     pair.Key,
@@ -871,6 +879,9 @@ internal static class PublicApiResponseCachePolicy
         set.Add(
             PublicationReadContextMiddleware
                 .PublicationQueryParameter);
+        set.Add(
+            ApiClientVersionMiddleware
+                .AppVersionQueryParameter);
         return request.Query.Keys.All(set.Contains);
     }
 

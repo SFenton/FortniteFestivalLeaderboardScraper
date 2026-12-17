@@ -8,12 +8,8 @@ namespace FSTService.Api;
 
 public static partial class ApiEndpoints
 {
-    internal const string AlbumArtPrefix = "https://cdn2.unrealengine.com/";
-
-    private static string? TrimAlbumArt(string? url)
-        => url is not null && url.StartsWith(AlbumArtPrefix, StringComparison.Ordinal)
-            ? url[AlbumArtPrefix.Length..]
-            : url;
+    internal const string AlbumArtPrefix =
+        AlbumArtUrl.SourcePrefix;
 
     public static void MapSongEndpoints(this WebApplication app)
     {
@@ -52,7 +48,8 @@ public static partial class ApiEndpoints
                         metaDb,
                         persistence,
                         precomputer,
-                        jsonOpts);
+                        jsonOpts,
+                        token);
                     var writeResult = songsCache.TrySetIfBuildTokenUnchanged(
                         jsonBytes,
                         token,

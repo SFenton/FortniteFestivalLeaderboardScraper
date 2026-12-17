@@ -62,6 +62,9 @@ internal static class HostedWorkerModeResolver
             RegisterAutomaticPathGeneration:
                 mode is HostedWorkerMode.ApiOnly
                     or HostedWorkerMode.FrontendOnly,
+            RegisterArtworkSyncMirror:
+                mode is HostedWorkerMode.ApiOnly
+                    or HostedWorkerMode.FrontendOnly,
             RegisterRegistrationBackfill: ShouldRunRegistrationBackfillWorker(
                 mode,
                 runOnceRequested,
@@ -75,6 +78,7 @@ internal sealed record HostedServiceRegistrationPlan(
     bool RegisterPublicationChangeMonitor,
     bool RegisterSongCatalogRefresh,
     bool RegisterAutomaticPathGeneration,
+    bool RegisterArtworkSyncMirror,
     bool RegisterRegistrationBackfill,
     bool RegisterFullWorkerServices)
 {
@@ -83,6 +87,7 @@ internal sealed record HostedServiceRegistrationPlan(
         RegisterPublicationChangeMonitor: false,
         RegisterSongCatalogRefresh: false,
         RegisterAutomaticPathGeneration: false,
+        RegisterArtworkSyncMirror: false,
         RegisterRegistrationBackfill: false,
         RegisterFullWorkerServices: false);
 }

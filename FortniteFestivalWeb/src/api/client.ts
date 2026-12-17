@@ -1,5 +1,6 @@
 import type {
   SongsResponse,
+  SyncResponse,
   IncomingSongsResponse,
   MemberScoreFilterResponse,
   LeaderboardResponse,
@@ -301,6 +302,22 @@ export const api = {
 
   getFeedbackStatus: (id: string, options?: ApiRequestOptions): Promise<FeedbackStatusResponse> =>
     get<FeedbackStatusResponse>(`/api/feedback/${encodeURIComponent(id)}`, options),
+
+  getSync: async (
+    appVersion: string,
+    cursor?: string,
+    options?: ApiRequestOptions,
+  ): Promise<SyncResponse> => {
+    const query = new URLSearchParams({ appVersion });
+    if (cursor) query.set('cursor', cursor);
+    const res = await fetch(`${BASE}/api/sync?${query.toString()}`, {
+      signal: options?.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`API ${res.status}: ${res.statusText}`);
+    }
+    return res.json() as Promise<SyncResponse>;
+  },
 
   getSongs: async (options?: ApiRequestOptions): Promise<SongsResponse> => {
     const cached = readSongsCache();

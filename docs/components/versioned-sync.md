@@ -1,0 +1,107 @@
+---
+status: canonical
+owner: service
+last_verified: 2026-12-13
+last_verified_commit: b8112bcc
+sources:
+  - FSTService/Sync/
+  - FSTService/Api/SyncEndpoints.cs
+  - FSTService/Api/PublicationChangeMonitorService.cs
+  - FSTService/Scraping/ItemShopService.cs
+  - FSTService/SongCatalogRefreshWorker.cs
+  - FSTService/HostedWorkerMode.cs
+  - FSTService/Program.cs
+update_triggers:
+  - A sync domain, cursor, wire payload, mirror algorithm, worker role, storage path, or CDN rule changes.
+---
+
+# Versioned sync
+
+The API service owns `GET /api/sync`, `GET /api/sync/artwork/{sha256}`, and
+the independent receive-only `GET /api/sync/ws?v=1` hint channel. The version
+router selects the highest schema supported by the requesting app version; a
+sync cursor names each domain's independent epoch and revision. Invalid cursors
+cause a clean reset instead of a client-visible parse error.
+
+The `artwork` domain is included when the optional `domains` query is omitted,
+preserving the released v5 cursor and ETag inputs. Explicit domain CSV values
+select the intersection of canonical registered domains and the requesting app
+version's eligible schemas. Tokens are validated, deduplicated, and sorted;
+unknown but valid IDs are omitted. Explicit selection preserves positions for
+registered non-selected domains and adds the canonical domain list to ETag
+material. Manifest responses use `Cache-Control:
+public, max-age=0, must-revalidate` and `Vary: Accept-Encoding`. A bounded
+in-process LRU memo retains serialized responses by ETag and content encoding.
+
+The `songs` domain reuses the lossless per-song projection behind `/api/songs`.
+Its writer is hosted only in `ApiOnly` and `FrontendOnly`, never builds inside
+`GET /api/sync`, and writes one atomic `<DataDirectory>/sync/songs/state.json`
+under an exclusive `.writer.lock`. The ledger contains the current
+publication and season, a digest over sorted song ID and raw-item SHA-256
+pairs, inline song JSON, and bounded whole-revision changes. Reader processes
+restat the file at five-second intervals. A previous non-empty catalog refuses
+an empty or less-than-half replacement, and a delta requests a full reset when
+its cursor is stale or the changed-item ratio exceeds 60%.
+
+The artwork mirror is hosted only in `ApiOnly` and `FrontendOnly` roles and
+starts after persisted catalog initialization. Catalog refresh
+(`SongCatalogRefreshWorker`), unmatched-track shop catalog refreshes
+(`ItemShopService`), and publication advances
+(`PublicationChangeMonitorService`) all wake the mirror non-blockingly, while
+the periodic loop remains the recovery path. Full-worker, registration-worker,
+strict one-shot, and sticky read-only roles register no mirror.
+
+State is filesystem-only under
+`Scraper:DataDirectory/sync/artwork/`: an atomic `manifest.json`, immutable
+`objects/<sha256>.img` files, temporary writes, and an exclusive
+`.writer.lock`. Revision changes and delta retention are bounded by
+`Scraper:ArtworkSync`; removed objects remain downloadable for seven days
+before garbage collection. Every mutating pass owns the writer lease, reloads
+the manifest from disk, sweeps abandoned temporary entries, and runs garbage
+collection even when a provider pass is rate-limited. Corrupt manifests are
+quarantined as `manifest.corrupt.json`; transient I/O failures abort that pass
+without committing a replacement epoch. Pending deletes survive a failed
+unlink for the next cleanup pass, and live item hashes are never deleted.
+A catalog collapse below 50% suppresses removals.
+
+## Sync hint WebSocket
+
+`GET /api/sync/ws?v=1` is keyless, anonymous, rate-limited, and operational
+live rather than publication-bound. It is not part of the
+publication-route surface contract. A connection receives a full-state
+`sync_hello`, followed by coalesced full-state `sync_changed` frames containing
+the current publication, available artwork and songs positions, changed-domain
+reasons, and a client spread delay derived from the connected population.
+Frames are at most 1 KiB. Each connection has a one-frame drop-oldest queue and
+a ten-second send timeout. Incoming text or binary data closes with WebSocket
+policy violation.
+
+Connections are capped at 50,000 globally and 64 per IP by default; capacity
+rejections return `503` with `Retry-After: 60`. Publishers trail-debounce for
+two seconds with a ten-second maximum wait and observe replica state every
+five seconds. Publication hints wait up to three seconds for the songs ledger
+to align. Startup/read-only request guarding remains unchanged, so WebSocket
+upgrades in sticky or rollout read-only states continue to receive `503`.
+
+The mirror pauses downloads when available filesystem space falls below
+`Scraper:ArtworkSync:MinFreeBytes`, while retaining cleanup and manifest
+maintenance. Existing image files are verified by length and SHA-256 and are
+rewritten atomically when truncated or mismatched. Unexpected pass exceptions
+are logged and retried with capped exponential backoff without terminating the
+hosted mirror.
+
+Downloads are HTTPS-only and host-allowlisted, never follow redirects, reject
+unsupported magic bytes and objects larger than 8 MiB, and use the hash of the
+actual validated bytes. `429`/`503` Retry-After values are capped at ten
+minutes and abort the pass. Other item failures use bounded exponential
+backoff while retaining the previous valid object.
+
+## Cloudflare cache requirement
+
+Extensionless `/api/sync/artwork/*` paths are not cached by Cloudflare defaults
+(`DYNAMIC`). Before enabling production artwork sync, configure a Cloudflare
+Cache Rule matching URI paths beginning with `/api/sync/artwork/` to be
+**Eligible for cache** while respecting the origin `Cache-Control` response.
+Verify a second request with `curl -I` and require `cf-cache-status: HIT`.
+The API's one-year immutable object headers are authoritative; do not replace
+the rule with a development-only cache-everything policy.

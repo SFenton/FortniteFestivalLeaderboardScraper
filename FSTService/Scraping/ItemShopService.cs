@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using FortniteFestival.Core.Services;
 using FSTService.Api;
 using FSTService.Persistence;
+using FSTService.Sync.Artwork;
 
 namespace FSTService.Scraping;
 
@@ -69,6 +70,7 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
     private readonly IMetaDatabase _metaDb;
     private readonly ImprovementNotificationService? _improvementNotifications;
     private readonly ILogger<ItemShopService> _log;
+    private IArtworkSyncMirrorTrigger? _artworkSyncMirror;
     private NotificationService? _notifications;
     private FSTService.Api.ShopCacheService? _shopCache;
     private System.Text.Json.JsonSerializerOptions? _jsonOpts;
@@ -116,13 +118,15 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
         FestivalService festivalService,
         IMetaDatabase metaDb,
         ImprovementNotificationService? improvementNotifications,
-        ILogger<ItemShopService> log)
+        ILogger<ItemShopService> log,
+        IArtworkSyncMirrorTrigger? artworkSyncMirror = null)
     {
         _http = http;
         _festivalService = festivalService;
         _metaDb = metaDb;
         _improvementNotifications = improvementNotifications;
         _log = log;
+        _artworkSyncMirror = artworkSyncMirror;
     }
 
     public ItemShopService(
@@ -141,6 +145,7 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
     public void SetNotificationService(NotificationService notifications) => _notifications = notifications;
     public void SetShopCacheService(FSTService.Api.ShopCacheService shopCache) => _shopCache = shopCache;
     public void SetJsonSerializerOptions(System.Text.Json.JsonSerializerOptions jsonOpts) => _jsonOpts = jsonOpts;
+    public void SetArtworkSyncMirrorTrigger(IArtworkSyncMirrorTrigger? artworkSyncMirror) => _artworkSyncMirror = artworkSyncMirror;
 
     // ─── Initialization ─────────────────────────────────────────
 
@@ -284,8 +289,15 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
                 "{Unmatched} shop tracks unmatched. Syncing song catalog...",
                 unmatchedCount);
 
+            var previousMatchedCount = matchedEntries.Count;
+            var previousSongCount = _festivalService.Songs.Count;
             await _festivalService.SyncSongsAsync();
             matchedEntries = MatchEntriesToSongs(entries);
+            if (_festivalService.Songs.Count != previousSongCount
+                || matchedEntries.Count > previousMatchedCount)
+            {
+                _artworkSyncMirror?.TriggerReconcile();
+            }
 
             var stillUnmatched = entries.Count - matchedEntries.Count;
             if (stillUnmatched > 0)
@@ -1049,7 +1061,7 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
                 songId,
                 (song.track.tt ?? entry.Title).Trim(),
                 (song.track.an ?? "Unknown Artist").Trim(),
-                TrimAlbumArt(song.track.au),
+                AlbumArtUrl.Trim(song.track.au),
                 BuildServiceNotificationSourceKey(entry, detectedAtUtc),
                 entry.InDate));
         }
@@ -1160,11 +1172,6 @@ public sealed partial class ItemShopService : IShopProvider, IDisposable
         => entry.InDate is { } inDate
             ? $"in:{inDate.ToUniversalTime():O}"
             : $"detected-day:{detectedAtUtc:yyyy-MM-dd}";
-
-    private static string? TrimAlbumArt(string? url)
-        => url is not null && url.StartsWith(ApiEndpoints.AlbumArtPrefix, StringComparison.Ordinal)
-            ? url[ApiEndpoints.AlbumArtPrefix.Length..]
-            : url;
 
     public void Dispose()
     {

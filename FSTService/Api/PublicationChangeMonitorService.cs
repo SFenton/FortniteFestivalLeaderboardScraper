@@ -1,5 +1,8 @@
 using FSTService.Persistence;
 using FSTService.Scraping;
+using FSTService.Sync.Artwork;
+using FSTService.Sync.Hints;
+using FSTService.Sync.Songs;
 
 namespace FSTService.Api;
 
@@ -17,6 +20,9 @@ public sealed class PublicationChangeMonitorService : BackgroundService
     private readonly PublicationApiResponseCacheService?
         _publicationApiCache;
     private readonly ScrapeTimePrecomputer? _precomputer;
+    private readonly IArtworkSyncMirrorTrigger? _artworkSyncMirror;
+    private readonly ISongsSyncTrigger? _songsSync;
+    private readonly ISyncHintPublisher? _syncHints;
 
     public PublicationChangeMonitorService(
         StartupInitializer startup,
@@ -29,7 +35,10 @@ public sealed class PublicationChangeMonitorService : BackgroundService
         ISongInstrumentSupportCache? instrumentSupportCache = null,
         PublicationApiResponseCacheService?
             publicationApiCache = null,
-        ScrapeTimePrecomputer? precomputer = null)
+        ScrapeTimePrecomputer? precomputer = null,
+        IArtworkSyncMirrorTrigger? artworkSyncMirror = null,
+        ISongsSyncTrigger? songsSync = null,
+        ISyncHintPublisher? syncHints = null)
     {
         _startup = startup;
         _metaDb = metaDb;
@@ -41,6 +50,9 @@ public sealed class PublicationChangeMonitorService : BackgroundService
         _log = log;
         _publicationApiCache = publicationApiCache;
         _precomputer = precomputer;
+        _artworkSyncMirror = artworkSyncMirror;
+        _songsSync = songsSync;
+        _syncHints = syncHints;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -74,9 +86,12 @@ public sealed class PublicationChangeMonitorService : BackgroundService
                     _instrumentSupportCache
                         ?.InvalidateSongInstrumentSupport();
                     _songsCache.Invalidate();
+                    _artworkSyncMirror?.TriggerReconcile();
                     _precomputer
                         ?.InvalidatePublishedPopulationTiersCache();
                     _publicationApiCache?.Reset();
+                    _songsSync?.Request("publication");
+                    _syncHints?.Notify("publication");
                     await _notifications.NotifyPublicationChangedAsync(
                         currentPublicationId.Value,
                         forceRefresh: true);
@@ -117,9 +132,12 @@ public sealed class PublicationChangeMonitorService : BackgroundService
                 _instrumentSupportCache
                     ?.InvalidateSongInstrumentSupport();
                 _songsCache.Invalidate();
+                _artworkSyncMirror?.TriggerReconcile();
                 _precomputer
                     ?.InvalidatePublishedPopulationTiersCache();
                 _publicationApiCache?.Reset();
+                _songsSync?.Request("publication");
+                _syncHints?.Notify("publication");
                 await _notifications.NotifyPublicationChangedAsync(
                     currentPublicationId.Value);
                 previousPublicationId = currentPublicationId;

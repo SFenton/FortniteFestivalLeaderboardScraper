@@ -7,10 +7,15 @@ using FSTService.Persistence;
 using FSTService.Scraping;
 using FSTService.Scraping.Capture;
 using FSTService.Scraping.Replay;
+using FSTService.Sync;
+using FSTService.Sync.Artwork;
+using FSTService.Sync.Hints;
+using FSTService.Sync.Songs;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.HttpOverrides;
 using Npgsql;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 
 if (args.Contains(PathMetadataBackfillCommand.Flag, StringComparer.Ordinal))
@@ -299,6 +304,17 @@ builder.Services.AddSingleton<
 builder.Services.AddOptions<ScraperOptions>()
     .Bind(builder.Configuration.GetSection(ScraperOptions.Section))
     .ValidateOnStart();
+builder.Services.AddOptions<ArtworkSyncOptions>()
+    .Bind(builder.Configuration.GetSection(ArtworkSyncOptions.Section))
+    .ValidateOnStart();
+builder.Services.AddOptions<SongsSyncOptions>()
+    .Bind(builder.Configuration.GetSection(SongsSyncOptions.Section))
+    .ValidateOnStart();
+builder.Services.AddOptions<SyncHintOptions>()
+    .Bind(builder.Configuration.GetSection(SyncHintOptions.Section));
+builder.Services.AddOptions<FSTService.Api.ApiClientVersionOptions>()
+    .Bind(builder.Configuration.GetSection(FSTService.Api.ApiClientVersionOptions.Section));
+builder.Services.AddSingleton<FSTService.Api.ApiClientVersionPolicy>();
 builder.Services.AddOptions<FeatureOptions>()
     .Bind(builder.Configuration.GetSection(FeatureOptions.Section))
     .ValidateOnStart();
@@ -323,6 +339,34 @@ builder.Services.AddOptions<ApiSettings>()
     .Validate(settings => !string.IsNullOrWhiteSpace(settings.ApiKey),
         "Api:ApiKey must be configured.")
     .ValidateOnStart();
+var configuredArtworkSyncOptions =
+    builder.Configuration
+        .GetSection(ArtworkSyncOptions.Section)
+        .Get<ArtworkSyncOptions>()
+    ?? new ArtworkSyncOptions();
+var configuredSongsSyncOptions =
+    builder.Configuration
+        .GetSection(SongsSyncOptions.Section)
+        .Get<SongsSyncOptions>()
+    ?? new SongsSyncOptions();
+builder.Services.AddHttpClient(
+        ArtworkSyncMirrorService.HttpClientName,
+        (sp, client) =>
+        {
+            var options = sp
+                .GetRequiredService<IOptions<ArtworkSyncOptions>>()
+                .Value;
+            client.Timeout = options.DownloadTimeout;
+            client.DefaultRequestHeaders.UserAgent.ParseAdd(
+                "FSTArtworkSync/1.0");
+        })
+    .ConfigurePrimaryHttpMessageHandler(() =>
+        new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression =
+                System.Net.DecompressionMethods.None,
+        });
 if (hostedWorkerMode is HostedWorkerMode.ApiOnly or HostedWorkerMode.FrontendOnly)
     builder.Services.AddSingleton<IProxyContainerRecycler, DisabledProxyContainerRecycler>();
 else
@@ -671,6 +715,82 @@ builder.Services.AddSingleton(sp =>
             .GetPointers()
             .CurrentPublicationId));
 builder.Services.AddSingleton<FSTService.Api.ShopCacheService>();
+builder.Services.AddSingleton<ArtworkSyncStore>();
+builder.Services.AddSingleton<ArtworkSyncDomainHandler>();
+builder.Services.AddSingleton<SongsSyncStore>();
+builder.Services.AddSingleton<SongsSyncDomainHandler>();
+builder.Services.AddSingleton<SyncHintHub>();
+builder.Services.AddSingleton<SyncHintPublisherService>();
+builder.Services.AddSingleton<ISyncHintPublisher>(
+    services => services
+        .GetRequiredService<SyncHintPublisherService>());
+if (!AppVersion.TryParse(
+        "0.1.0",
+        out var artworkSyncMinimumAppVersion))
+{
+    throw new InvalidOperationException(
+        "The built-in artwork sync minimum app version is invalid.");
+}
+
+builder.Services.AddSingleton(
+    new SyncDomainRegistration(
+        ArtworkSyncDomainHandler.DomainId,
+        ArtworkSyncDomainHandler.SchemaVersion,
+        artworkSyncMinimumAppVersion,
+        null,
+        typeof(ArtworkSyncDomainHandler),
+        DefaultIncluded: true));
+if (!AppVersion.TryParse(
+        configuredSongsSyncOptions.MinAppVersion,
+        out var songsSyncMinimumAppVersion))
+{
+    throw new InvalidOperationException(
+        "The configured songs sync minimum app version is invalid.");
+}
+builder.Services.AddSingleton(
+    new SyncDomainRegistration(
+        SongsSyncDomainHandler.DomainId,
+        SongsSyncDomainHandler.SchemaVersion,
+        songsSyncMinimumAppVersion,
+        null,
+        typeof(SongsSyncDomainHandler),
+        DefaultIncluded: false));
+builder.Services.AddSingleton<SyncDomainRegistry>();
+var hostsArtworkSyncMirror =
+    hostedServicePlan.RegisterArtworkSyncMirror
+    && configuredArtworkSyncOptions.Enabled
+    && !strictOneShotWithoutHostedServices;
+if (hostsArtworkSyncMirror)
+{
+    builder.Services.AddSingleton<ArtworkSyncMirrorService>();
+    builder.Services.AddSingleton<IArtworkSyncMirrorTrigger>(
+        services =>
+            services.GetRequiredService<ArtworkSyncMirrorService>());
+}
+else
+{
+    builder.Services
+        .TryAddSingleton<IArtworkSyncMirrorTrigger,
+            NullArtworkSyncMirrorTrigger>();
+}
+var hostsSongsSyncProjection =
+    hostedWorkerMode is HostedWorkerMode.ApiOnly
+        or HostedWorkerMode.FrontendOnly
+    && configuredSongsSyncOptions.Enabled
+    && !strictOneShotWithoutHostedServices;
+if (hostsSongsSyncProjection)
+{
+    builder.Services.AddSingleton<SongsSyncProjectionService>();
+    builder.Services.AddSingleton<ISongsSyncTrigger>(
+        services => services
+            .GetRequiredService<SongsSyncProjectionService>());
+}
+else
+{
+    builder.Services.TryAddSingleton<
+        ISongsSyncTrigger,
+        NullSongsSyncTrigger>();
+}
 builder.Services.AddSingleton<
     FSTService.Api.PublicationRecoveryCoordinator>();
 builder.Services.AddSingleton<
@@ -1020,6 +1140,11 @@ else
         builder.Services.AddPublicationStartupGatedHostedService<
             FSTService.Api.PublicationChangeMonitorService>();
     }
+    if (!rolloutReadOnlyStartupRequested)
+    {
+        builder.Services.AddPublicationStartupGatedHostedService<
+            SyncHintPublisherService>();
+    }
     builder.Services.AddHealthChecks()
         .AddCheck<StartupInitializer>("database", tags: ["ready"]);
     if (hostedServicePlan.RegisterFullWorkerServices)
@@ -1044,6 +1169,15 @@ else
         {
             builder.Services.AddPublicationStartupGatedHostedService<SongCatalogRefreshWorker>();
         }
+        if (hostsArtworkSyncMirror)
+        {
+            builder.Services.AddPublicationStartupGatedHostedService<ArtworkSyncMirrorService>();
+        }
+        if (hostsSongsSyncProjection)
+        {
+            builder.Services.AddPublicationStartupGatedHostedService<
+                SongsSyncProjectionService>();
+        }
         if (hostedServicePlan.RegisterRegistrationBackfill)
         {
             builder.Services.AddPublicationStartupGatedHostedService<RegistrationBackfillWorker>();
@@ -1057,6 +1191,8 @@ var app = builder.Build();
 
 // Finish publication startup selection and release its fence before pipeline construction.
 _ = app.Services.GetRequiredService<NpgsqlDataSource>();
+_ = app.Services.GetRequiredService<SyncDomainRegistry>();
+_ = app.Services.GetRequiredService<FSTService.Api.ApiClientVersionPolicy>();
 
 if (soloFamilyRankingBackfillCommand is not null)
 {
@@ -1516,6 +1652,8 @@ var jsonOpts = app.Services.GetRequiredService<IOptions<Microsoft.AspNetCore.Htt
 shopService.SetNotificationService(notificationService);
 shopService.SetShopCacheService(shopCacheService);
 shopService.SetJsonSerializerOptions(jsonOpts);
+shopService.SetArtworkSyncMirrorTrigger(
+    app.Services.GetService<IArtworkSyncMirrorTrigger>());
 notificationService.SetShopProvider(shopService);
 notificationService.SetFestivalService(festivalService);
 notificationService.SetSyncTracker(app.Services.GetRequiredService<UserSyncProgressTracker>());
@@ -1564,6 +1702,7 @@ app.UseForwardedHeaders(new ForwardedHeadersOptions
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseMiddleware<FSTService.Api.ApiClientVersionMiddleware>();
 app.UseMiddleware<FSTService.Api.PublicApiResponseCacheMiddleware>();
 app.UseMiddleware<FSTService.Api.PublicationReadContextMiddleware>();
 app.UseMiddleware<FSTService.Api.PublicationBoundaryReadLeaseMiddleware>();
