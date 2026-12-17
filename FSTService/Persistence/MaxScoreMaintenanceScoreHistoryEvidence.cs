@@ -1488,6 +1488,11 @@ internal static class MaxScoreMaintenanceScoreHistoryEvidenceCalculator
 
     private sealed class SharedCommandDeadline : IDisposable
     {
+        // Leave headroom beyond the shared cancellation deadline so Npgsql
+        // cancels queries cleanly via CancelRequest instead of breaking the
+        // connection on a concurrent socket CommandTimeout.
+        private const int CommandTimeoutGraceSeconds = 5;
+
         private readonly int _commandTimeoutSeconds;
         private readonly CancellationToken _callerToken;
         private readonly Action<string, int>? _configured;
@@ -1542,23 +1547,31 @@ internal static class MaxScoreMaintenanceScoreHistoryEvidenceCalculator
                         "No score-history evidence deadline remained."));
             }
 
+            var remainingSeconds = Math.Max(
+                1,
+                (int)Math.Ceiling(
+                    remaining.TotalSeconds));
+            var socketTimeoutSeconds = Math.Min(
+                ScraperOptions
+                    .MaximumMaxScoreMaintenanceCommandTimeoutSeconds,
+                remainingSeconds + CommandTimeoutGraceSeconds);
+
             if (!_reported)
             {
                 MaxScoreMaintenanceCommandTimeout.Configure(
                     command,
-                    _commandTimeoutSeconds,
+                    socketTimeoutSeconds,
+                    EvidenceStage);
+                _configured?.Invoke(
                     EvidenceStage,
-                    _configured);
+                    _commandTimeoutSeconds);
                 _reported = true;
                 return;
             }
 
             MaxScoreMaintenanceCommandTimeout.Configure(
                 command,
-                Math.Max(
-                    1,
-                    (int)Math.Ceiling(
-                        remaining.TotalSeconds)),
+                socketTimeoutSeconds,
                 EvidenceStage);
         }
 
