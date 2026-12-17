@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using FSTService.Api;
 using FSTService.Persistence;
@@ -18,6 +20,192 @@ namespace FSTService.Tests.Unit;
 
 public sealed class SyncHintHubTests
 {
+    [Fact]
+    public void Publisher_rejects_oversized_hello_and_invalid_reasons()
+    {
+        using var temp = new TemporaryDirectory();
+        var artworkOptions = new ArtworkSyncOptions { Enabled = true };
+        var songsOptions = new SongsSyncOptions();
+        var options = new SyncHintOptions();
+        var hub = new SyncHintHub(Options.Create(options), NullLogger<SyncHintHub>.Instance);
+        var artwork = temp.CreateStore(artworkOptions);
+        var songs = new SongsSyncStore(temp.Path, songsOptions,
+            NullLogger<SongsSyncStore>.Instance, TimeProvider.System);
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(
+            new PublicationPointerState(null, null, null, null, null));
+        var context = new PublicationReadContextService(
+            meta, (NpgsqlDataSource)null!, Options.Create(new FeatureOptions()));
+        using var publisher = new SyncHintPublisherService(
+            hub, songs, artwork, Options.Create(artworkOptions),
+            Options.Create(songsOptions), Options.Create(options), context);
+        using var lease = TemporaryDirectory.AcquireLease(artwork);
+        var manifest = artwork.CloneManifest();
+        manifest.Epoch = new string('a', 1100);
+        artwork.CommitManifest(lease, manifest);
+
+        Assert.Throws<ArgumentException>(() => publisher.Notify(" "));
+        Assert.Throws<InvalidOperationException>(() => publisher.CreateHelloFrame());
+    }
+
+    [Fact]
+    public async Task Publication_hint_is_sent_after_alignment_times_out()
+    {
+        using var temp = new TemporaryDirectory();
+        var artworkOptions = new ArtworkSyncOptions();
+        var songsOptions = new SongsSyncOptions { Enabled = true };
+        var options = new SyncHintOptions();
+        var hub = new SyncHintHub(Options.Create(options), NullLogger<SyncHintHub>.Instance);
+        var artwork = temp.CreateStore(artworkOptions);
+        var songs = new SongsSyncStore(temp.Path, songsOptions,
+            NullLogger<SongsSyncStore>.Instance, TimeProvider.System);
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(
+            new PublicationPointerState(42, null, null, null, null));
+        var context = new PublicationReadContextService(
+            meta, (NpgsqlDataSource)null!, Options.Create(new FeatureOptions()));
+        using var publisher = new SyncHintPublisherService(
+            hub, songs, artwork, Options.Create(artworkOptions),
+            Options.Create(songsOptions), Options.Create(options), context);
+        var socket = new RecordingWebSocket(expectedFrames: 2);
+        var feature = Substitute.For<IHttpWebSocketFeature>();
+        feature.IsWebSocketRequest.Returns(true);
+        feature.AcceptAsync(Arg.Any<WebSocketAcceptContext>())
+            .Returns(Task.FromResult<WebSocket>(socket));
+        var http = new DefaultHttpContext();
+        http.Features.Set(feature);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var connection = hub.AcceptAsync(http, publisher.CreateHelloFrame, cancellation.Token);
+        await socket.FirstFrame.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await publisher.StartAsync(cancellation.Token);
+        try
+        {
+            publisher.Notify("publication");
+            await socket.AllFrames.Task.WaitAsync(TimeSpan.FromSeconds(9));
+            using var changed = JsonDocument.Parse(socket.SentFrames[1]);
+            Assert.Equal(42, changed.RootElement.GetProperty("publicationId").GetInt64());
+            Assert.Equal("publication",
+                Assert.Single(changed.RootElement.GetProperty("changed").EnumerateArray()).GetString());
+            Assert.False(changed.RootElement.GetProperty("domains").TryGetProperty("songs", out _));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await publisher.StopAsync(CancellationToken.None);
+            await connection;
+        }
+    }
+
+    [Fact]
+    public async Task Publisher_observes_publication_and_songs_changes_without_explicit_notification()
+    {
+        using var temp = new TemporaryDirectory();
+        var artworkOptions = new ArtworkSyncOptions { Enabled = true };
+        var songsOptions = new SongsSyncOptions { Enabled = true };
+        var options = new SyncHintOptions();
+        var hub = new SyncHintHub(Options.Create(options), NullLogger<SyncHintHub>.Instance);
+        var artwork = temp.CreateStore(artworkOptions);
+        var songs = new SongsSyncStore(temp.Path, songsOptions,
+            NullLogger<SongsSyncStore>.Instance, TimeProvider.System);
+        var publication = 42L;
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(
+            _ => new PublicationPointerState(Volatile.Read(ref publication), null, null, null, null));
+        var context = new PublicationReadContextService(
+            meta, (NpgsqlDataSource)null!, Options.Create(new FeatureOptions()));
+        using var publisher = new SyncHintPublisherService(
+            hub, songs, artwork, Options.Create(artworkOptions),
+            Options.Create(songsOptions), Options.Create(options), context);
+        var socket = new RecordingWebSocket(expectedFrames: 2);
+        var feature = Substitute.For<IHttpWebSocketFeature>();
+        feature.IsWebSocketRequest.Returns(true);
+        feature.AcceptAsync(Arg.Any<WebSocketAcceptContext>())
+            .Returns(Task.FromResult<WebSocket>(socket));
+        var http = new DefaultHttpContext();
+        http.Features.Set(feature);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var connection = hub.AcceptAsync(http, publisher.CreateHelloFrame, cancellation.Token);
+        await socket.FirstFrame.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await publisher.StartAsync(cancellation.Token);
+        try
+        {
+            var bytes = Encoding.UTF8.GetBytes("""{"songId":"song-a"}""");
+            Assert.True(songs.TryAcquireWriterLock(out var lease));
+            using (lease)
+            {
+                var state = songs.LoadStateForWriter(lease);
+                Assert.True(songs.ApplySnapshot(lease, state, new SongsWireSnapshot(
+                    1, 43, "1",
+                    [new SongWireItem("song-a", bytes, Convert.ToHexStringLower(SHA256.HashData(bytes)))])));
+            }
+            Volatile.Write(ref publication, 43);
+            await socket.AllFrames.Task.WaitAsync(TimeSpan.FromSeconds(12));
+            using var changed = JsonDocument.Parse(socket.SentFrames[1]);
+            Assert.Equal(43, changed.RootElement.GetProperty("publicationId").GetInt64());
+            Assert.Equal(new[] { "publication", "songs" },
+                changed.RootElement.GetProperty("changed").EnumerateArray()
+                    .Select(item => item.GetString()).ToArray());
+            Assert.True(changed.RootElement.GetProperty("domains").TryGetProperty("songs", out _));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await publisher.StopAsync(CancellationToken.None);
+            await connection;
+        }
+    }
+
+    [Fact]
+    public async Task Publisher_emits_artwork_hint_after_a_store_commit()
+    {
+        using var temp = new TemporaryDirectory();
+        var artworkOptions = new ArtworkSyncOptions { Enabled = true };
+        var songsOptions = new SongsSyncOptions();
+        var options = new SyncHintOptions();
+        var hub = new SyncHintHub(Options.Create(options), NullLogger<SyncHintHub>.Instance);
+        var artwork = temp.CreateStore(artworkOptions);
+        var songs = new SongsSyncStore(temp.Path, songsOptions,
+            NullLogger<SongsSyncStore>.Instance, TimeProvider.System);
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(
+            new PublicationPointerState(null, null, null, null, null));
+        var context = new PublicationReadContextService(
+            meta, (NpgsqlDataSource)null!, Options.Create(new FeatureOptions()));
+        using var publisher = new SyncHintPublisherService(
+            hub, songs, artwork, Options.Create(artworkOptions),
+            Options.Create(songsOptions), Options.Create(options), context);
+        var socket = new RecordingWebSocket(expectedFrames: 2);
+        var feature = Substitute.For<IHttpWebSocketFeature>();
+        feature.IsWebSocketRequest.Returns(true);
+        feature.AcceptAsync(Arg.Any<WebSocketAcceptContext>())
+            .Returns(Task.FromResult<WebSocket>(socket));
+        var http = new DefaultHttpContext();
+        http.Features.Set(feature);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var connection = hub.AcceptAsync(http, publisher.CreateHelloFrame, cancellation.Token);
+        await socket.FirstFrame.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await publisher.StartAsync(cancellation.Token);
+        try
+        {
+            using var lease = TemporaryDirectory.AcquireLease(artwork);
+            var manifest = artwork.CloneManifest();
+            manifest.Revision++;
+            artwork.CommitManifest(lease, manifest);
+            await socket.AllFrames.Task.WaitAsync(TimeSpan.FromSeconds(6));
+            using var changed = JsonDocument.Parse(socket.SentFrames[1]);
+            Assert.Equal("artwork",
+                Assert.Single(changed.RootElement.GetProperty("changed").EnumerateArray()).GetString());
+            Assert.EndsWith(".1", changed.RootElement.GetProperty("domains")
+                .GetProperty("artwork").GetString());
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await publisher.StopAsync(CancellationToken.None);
+            await connection;
+        }
+    }
+
     [Fact]
     public async Task Publisher_sends_coalesced_reasons_and_hello_with_current_positions()
     {
@@ -98,6 +286,42 @@ public sealed class SyncHintHubTests
         Assert.Equal(StatusCodes.Status503ServiceUnavailable, context.Response.StatusCode);
         Assert.Equal("no-store", context.Response.Headers.CacheControl);
         Assert.Equal("60", context.Response.Headers.RetryAfter);
+    }
+
+    [Theory]
+    [InlineData(WebSocketMessageType.Text, WebSocketCloseStatus.PolicyViolation)]
+    [InlineData(WebSocketMessageType.Binary, WebSocketCloseStatus.PolicyViolation)]
+    [InlineData(WebSocketMessageType.Close, WebSocketCloseStatus.NormalClosure)]
+    public async Task Receive_only_connection_closes_for_client_messages(
+        WebSocketMessageType incoming,
+        WebSocketCloseStatus expected)
+    {
+        var socket = new RecordingWebSocket(incoming: incoming);
+        var connection = new SyncHintHub.SyncHintConnection(socket);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+
+        await connection.RunAsync(cancellation.Token);
+
+        Assert.Equal(expected, socket.OutputCloseStatus);
+    }
+
+    [Fact]
+    public async Task Failed_websocket_accept_releases_the_connection_slot()
+    {
+        var hub = new SyncHintHub(
+            Options.Create(new SyncHintOptions { MaxConnections = 1 }),
+            NullLogger<SyncHintHub>.Instance);
+        var feature = Substitute.For<IHttpWebSocketFeature>();
+        feature.IsWebSocketRequest.Returns(true);
+        feature.AcceptAsync(Arg.Any<WebSocketAcceptContext>())
+            .Returns(_ => Task.FromException<WebSocket>(new WebSocketException()));
+        var context = new DefaultHttpContext();
+        context.Features.Set(feature);
+
+        await hub.AcceptAsync(context, ReadOnlyMemory<byte>.Empty, CancellationToken.None);
+
+        Assert.Equal(0, hub.ConnectionCount);
+        Assert.True(hub.TryReserve(IPAddress.None, out _, out _));
     }
 
     [Fact]
@@ -360,13 +584,19 @@ public sealed class SyncHintHubTests
     private sealed class RecordingWebSocket : WebSocket
     {
         private readonly int _expectedFrames;
+        private readonly WebSocketMessageType? _incoming;
         private WebSocketState _state =
             WebSocketState.Open;
 
-        internal RecordingWebSocket(int expectedFrames = 1)
+        internal RecordingWebSocket(
+            int expectedFrames = 1,
+            WebSocketMessageType? incoming = null)
         {
             _expectedFrames = expectedFrames;
+            _incoming = incoming;
         }
+
+        internal WebSocketCloseStatus? OutputCloseStatus { get; private set; }
 
         internal List<byte[]> SentFrames { get; } = [];
 
@@ -404,6 +634,7 @@ public sealed class SyncHintHubTests
             string? statusDescription,
             CancellationToken cancellationToken)
         {
+            OutputCloseStatus = closeStatus;
             _state = WebSocketState.CloseSent;
             return Task.CompletedTask;
         }
@@ -416,6 +647,12 @@ public sealed class SyncHintHubTests
                 ArraySegment<byte> buffer,
                 CancellationToken cancellationToken)
         {
+            if (_incoming is { } incoming)
+            {
+                if (incoming == WebSocketMessageType.Close)
+                    _state = WebSocketState.CloseReceived;
+                return new WebSocketReceiveResult(0, incoming, true);
+            }
             await Task.Delay(
                 Timeout.InfiniteTimeSpan,
                 cancellationToken);

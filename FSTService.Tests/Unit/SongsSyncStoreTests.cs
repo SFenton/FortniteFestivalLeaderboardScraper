@@ -8,6 +8,64 @@ namespace FSTService.Tests.Unit;
 
 public sealed class SongsSyncStoreTests
 {
+    [Theory]
+    [InlineData("null")]
+    [InlineData("""{"formatVersion":999,"epoch":"future"}""")]
+    [InlineData("""{"formatVersion":1,"epoch":""}""")]
+    public void Invalid_state_does_not_replace_the_last_valid_view(string invalid)
+    {
+        using var temp = new TemporaryDirectory();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var store = new SongsSyncStore(temp.Path, new SongsSyncOptions(),
+            NullLogger<SongsSyncStore>.Instance, clock);
+        Assert.True(Commit(store, Snapshot(1, Item("a", """{"songId":"a"}"""))));
+        File.WriteAllText(store.StatePath, invalid);
+
+        clock.Advance(TimeSpan.FromSeconds(6));
+
+        Assert.Equal(1, store.GetView()!.Revision);
+        var reader = new SongsSyncStore(temp.Path, new SongsSyncOptions(),
+            NullLogger<SongsSyncStore>.Instance, clock);
+        Assert.Null(reader.GetView());
+    }
+
+    [Fact]
+    public void Failed_state_commit_preserves_the_view_and_cleans_up_staging()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = CreateStore(temp);
+        Assert.True(Commit(store, Snapshot(1, Item("a", """{"songId":"a"}"""))));
+        Assert.True(store.TryAcquireWriterLock(out var lease));
+        using (lease)
+        {
+            var state = store.LoadStateForWriter(lease);
+            File.Delete(store.StatePath);
+            Directory.CreateDirectory(store.StatePath);
+
+            Assert.ThrowsAny<IOException>(() => store.CommitState(lease, state));
+        }
+
+        Assert.Equal(1, store.GetView()!.Revision);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(store.TemporaryDirectory));
+    }
+
+    [Fact]
+    public void Expired_change_revisions_are_compacted_as_complete_groups()
+    {
+        using var temp = new TemporaryDirectory();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var store = new SongsSyncStore(temp.Path,
+            new SongsSyncOptions { ChangeRetention = TimeSpan.FromDays(1) },
+            NullLogger<SongsSyncStore>.Instance, clock);
+        Assert.True(Commit(store, Snapshot(1, Item("a", """{"songId":"a"}"""))));
+        clock.Advance(TimeSpan.FromDays(2));
+        Assert.True(Commit(store, Snapshot(2, Item("a", """{"songId":"a"}"""))));
+
+        var view = store.GetView()!;
+        Assert.Equal(1, view.MinRetainedRevision);
+        Assert.Equal("meta", Assert.Single(view.Changes).Kind);
+    }
+
     [Fact]
     public void Reader_reloads_changed_state_and_retains_last_valid_view_for_corruption()
     {

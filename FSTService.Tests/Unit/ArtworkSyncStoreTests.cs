@@ -371,6 +371,88 @@ public sealed class ArtworkSyncStoreTests
     }
 
     [Fact]
+    public void Mutations_require_an_active_lease_from_the_same_store()
+    {
+        using var firstTemp = new TemporaryDirectory();
+        using var secondTemp = new TemporaryDirectory();
+        var first = firstTemp.CreateStore();
+        var second = secondTemp.CreateStore();
+        var lease = AcquireLease(first);
+
+        Assert.False(first.TryAcquireWriterLock(out _));
+        Assert.Throws<InvalidOperationException>(
+            () => second.CommitManifest(lease, second.CloneManifest()));
+        lease.Dispose();
+        Assert.Throws<InvalidOperationException>(
+            () => first.SweepTemporaryDirectory(lease));
+        Assert.True(first.TryAcquireWriterLock(out var replacement));
+        replacement.Dispose();
+    }
+
+    [Fact]
+    public async Task ResolveObject_requires_a_file_and_live_or_unexpired_reference()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var store = temp.CreateStore(time: time);
+        var sha = new string('a', 64);
+        var manifest = store.CloneManifest();
+        manifest.PendingDeletes[sha] = new ArtworkSyncPendingDelete
+        {
+            Sha256 = sha,
+            ContentType = "image/png",
+            RemoveNotBefore = Now.AddMinutes(1),
+        };
+        using var lease = AcquireLease(store);
+        store.CommitManifest(lease, manifest);
+        Assert.False(store.TryResolveObject(sha, out _));
+        await File.WriteAllBytesAsync(Path.Combine(store.ObjectDirectory, $"{sha}.img"), Png());
+        Assert.True(store.TryResolveObject(sha, out var pending));
+        Assert.Equal("image/png", pending!.ContentType);
+
+        time.Advance(TimeSpan.FromMinutes(2));
+        Assert.False(store.TryResolveObject(sha, out _));
+        manifest.Items["song-a"] = Item("song-a", sha);
+        manifest.Revision++;
+        store.CommitManifest(lease, manifest);
+        Assert.True(store.TryResolveObject(sha, out var live));
+        Assert.Equal(sha, live!.Sha256);
+    }
+
+    [Fact]
+    public void Reader_keeps_last_snapshot_when_replacement_is_corrupt_or_removed()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var store = temp.CreateStore(time: time);
+        using var lease = AcquireLease(store);
+        var manifest = store.CloneManifest();
+        manifest.Revision = 3;
+        store.CommitManifest(lease, manifest);
+        File.WriteAllText(store.ManifestPath, "{invalid");
+        time.Advance(TimeSpan.FromSeconds(6));
+        Assert.Equal(3, store.GetSnapshot().Revision);
+        File.Delete(store.ManifestPath);
+        time.Advance(TimeSpan.FromSeconds(6));
+        Assert.Equal(3, store.GetSnapshot().Revision);
+    }
+
+    [Fact]
+    public void Failed_manifest_commit_does_not_publish_or_leave_staging_file()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = temp.CreateStore();
+        using var lease = AcquireLease(store);
+        var manifest = store.CloneManifest();
+        manifest.Revision++;
+        Directory.CreateDirectory(store.ManifestPath);
+
+        Assert.ThrowsAny<IOException>(() => store.CommitManifest(lease, manifest));
+        Assert.Equal(0, store.GetSnapshot().Revision);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(store.TemporaryDirectory));
+    }
+
+    [Fact]
     public void Constructor_does_not_throw_for_read_only_storage()
     {
         if (!OperatingSystem.IsLinux()

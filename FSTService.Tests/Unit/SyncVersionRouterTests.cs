@@ -8,6 +8,39 @@ namespace FSTService.Tests.Unit;
 public sealed class SyncVersionRouterTests
 {
     [Fact]
+    public void Registry_rejects_empty_invalid_version_and_handler_registrations()
+    {
+        using var services = new ServiceCollection().BuildServiceProvider();
+        Assert.Throws<InvalidOperationException>(() => new SyncDomainRegistry([], services));
+        Assert.Throws<InvalidOperationException>(() => new SyncDomainRegistry(
+            [new SyncDomainRegistration("songs", 0, Parse("1"), null, typeof(VersionOneHandler))],
+            services));
+        Assert.Throws<InvalidOperationException>(() => new SyncDomainRegistry(
+            [new SyncDomainRegistration("songs", 1, Parse("2"), Parse("1"), typeof(VersionOneHandler))],
+            services));
+        Assert.Throws<InvalidOperationException>(() => new SyncDomainRegistry(
+            [new SyncDomainRegistration("songs", 1, Parse("1"), null, typeof(string))],
+            services));
+    }
+
+    [Fact]
+    public void Cursor_ignores_invalid_json_values_and_normalizes_known_domains()
+    {
+        var json = """{"songs":"epoch.3","artwork":42,"other":"epoch.5"}""";
+        var encoded = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(json))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var cursor = SyncCursor.Parse("s1." + encoded);
+        Assert.True(cursor.TryGetRevision("songs", "epoch", out var revision));
+        Assert.Equal(3, revision);
+        Assert.False(cursor.TryGetPosition("artwork", out _));
+        Assert.Equal(SyncCursor.Create([new("songs", "epoch.3")]),
+            cursor.Normalize(["songs", "unknown", "songs"]));
+        Assert.Equal(string.Empty, cursor.Normalize(["unknown"]));
+        Assert.False(SyncCursor.Parse("s1.!").TryGetPosition("songs", out _));
+        Assert.False(SyncCursor.Parse("s1.W10").TryGetPosition("songs", out _));
+    }
+
+    [Fact]
     public void Artwork_delta_returns_latest_changes_instead_of_full_snapshot()
     {
         using var temp = new TemporaryDirectory();

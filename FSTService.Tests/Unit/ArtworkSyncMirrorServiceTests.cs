@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Threading.Channels;
 using FortniteFestival.Core;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
@@ -13,6 +14,170 @@ public sealed class ArtworkSyncMirrorServiceTests
 {
     private static readonly DateTimeOffset Now =
         new(2026, 12, 13, 18, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task Hosted_mirror_runs_on_start_and_again_when_triggered()
+    {
+        using var temp = new TemporaryDirectory();
+        var options = new ArtworkSyncOptions
+        {
+            InitialDelay = TimeSpan.FromMilliseconds(10),
+            Interval = TimeSpan.FromHours(1),
+        };
+        var store = temp.CreateStore(options);
+        var calls = Channel.CreateUnbounded<bool>();
+        var handler = new RecordingHandler(() => Response(HttpStatusCode.OK, Png(1)));
+        using var mirror = new ArtworkSyncMirrorService(
+            () =>
+            {
+                calls.Writer.TryWrite(true);
+                return [Song("song-a", AlbumUrl("song-a.png"), Now.UtcDateTime)];
+            },
+            null, store, new HttpClient(handler), options,
+            NullLogger<ArtworkSyncMirrorService>.Instance, TimeProvider.System);
+
+        await mirror.StartAsync(CancellationToken.None);
+        try
+        {
+            await calls.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            mirror.TriggerReconcile();
+            await calls.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await mirror.StopAsync(CancellationToken.None);
+        }
+
+        Assert.True(store.GetSnapshot().InitialPassComplete);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task Hosted_mirror_reconciles_again_when_interval_elapses()
+    {
+        using var temp = new TemporaryDirectory();
+        var options = new ArtworkSyncOptions
+        {
+            InitialDelay = TimeSpan.Zero,
+            Interval = TimeSpan.FromMilliseconds(30),
+        };
+        var store = temp.CreateStore(options);
+        var calls = Channel.CreateUnbounded<bool>();
+        var handler = new RecordingHandler(() => Response(HttpStatusCode.OK, Png(1)));
+        using var mirror = new ArtworkSyncMirrorService(
+            () =>
+            {
+                calls.Writer.TryWrite(true);
+                return [Song("song-a", AlbumUrl("song-a.png"), Now.UtcDateTime)];
+            },
+            null, store, new HttpClient(handler), options,
+            NullLogger<ArtworkSyncMirrorService>.Instance, TimeProvider.System);
+
+        await mirror.StartAsync(CancellationToken.None);
+        try
+        {
+            await calls.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await calls.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await mirror.StopAsync(CancellationToken.None);
+        }
+
+        Assert.True(store.GetSnapshot().InitialPassComplete);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task Failed_pass_is_reported_without_terminating_the_worker()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var store = temp.CreateStore(time: time);
+        var handler = new RecordingHandler(() => Response(HttpStatusCode.OK, Png(1)));
+        using var mirror = CreateMirror(
+            () => throw new InvalidOperationException("catalog unavailable"),
+            store, handler, time);
+
+        Assert.False(await mirror.RunPassSafelyAsync(CancellationToken.None));
+        Assert.Equal(0, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task Reconcile_removes_departed_song_and_keeps_its_object_during_grace()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var options = new ArtworkSyncOptions { RevalidateInterval = TimeSpan.FromDays(7) };
+        var store = temp.CreateStore(options, time);
+        var catalog = new[]
+        {
+            Song("song-a", AlbumUrl("a.png"), Now.UtcDateTime),
+            Song("song-b", AlbumUrl("b.png"), Now.UtcDateTime),
+            Song("song-c", AlbumUrl("c.png"), Now.UtcDateTime),
+        };
+        var count = 0;
+        var handler = new RecordingHandler(() => Response(HttpStatusCode.OK, Png(++count)));
+        using var mirror = CreateMirror(() => catalog, store, handler, time, options);
+        await mirror.ReconcileOnceAsync(CancellationToken.None);
+        var removedSha = store.GetSnapshot().Items["song-c"].Sha256;
+        catalog = catalog[..2];
+
+        await mirror.ReconcileOnceAsync(CancellationToken.None);
+
+        var snapshot = store.GetSnapshot();
+        Assert.False(snapshot.Items.ContainsKey("song-c"));
+        Assert.Contains(snapshot.Changes, change => change.Kind == "remove" && change.SongId == "song-c");
+        Assert.True(snapshot.PendingDeletes.ContainsKey(removedSha));
+        Assert.True(store.TryResolveObject(removedSha, out _));
+    }
+
+    [Fact]
+    public async Task Reconcile_compacts_expired_and_excess_change_history()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var options = new ArtworkSyncOptions
+        {
+            ChangeRetention = TimeSpan.FromDays(1),
+            MaxChangeEntries = 1,
+        };
+        var store = temp.CreateStore(options, time);
+        using (var lease = TemporaryDirectory.AcquireLease(store))
+        {
+            var manifest = store.CloneManifest();
+            manifest.Revision = 3;
+            manifest.Changes.Add(new ArtworkSyncChange(1, "remove", "old", Now.AddDays(-2)));
+            manifest.Changes.Add(new ArtworkSyncChange(2, "remove", "middle", Now));
+            manifest.Changes.Add(new ArtworkSyncChange(3, "remove", "recent", Now));
+            store.CommitManifest(lease, manifest);
+        }
+        using var mirror = CreateMirror([], store,
+            new RecordingHandler(() => throw new InvalidOperationException()), time, options);
+
+        await mirror.ReconcileOnceAsync(CancellationToken.None);
+
+        var snapshot = store.GetSnapshot();
+        Assert.Equal(2, snapshot.MinRetainedRevision);
+        Assert.Equal("recent", Assert.Single(snapshot.Changes).SongId);
+    }
+
+    [Fact]
+    public async Task Network_exception_records_retryable_failure()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new FakeTimeProvider(Now);
+        var store = temp.CreateStore(time: time);
+        var handler = new RecordingHandler(() => throw new HttpRequestException("offline"));
+        using var mirror = CreateMirror(
+            [Song("song-a", AlbumUrl("a.png"), Now.UtcDateTime)],
+            store, handler, time);
+
+        await mirror.ReconcileOnceAsync(CancellationToken.None);
+
+        Assert.Empty(store.GetSnapshot().Items);
+        Assert.True(store.GetSnapshot().Failures["song-a"].NextRetryAt > Now);
+    }
 
     [Fact]
     public async Task Revalidation_sends_etag_and_keeps_object_on_not_modified()
