@@ -1188,11 +1188,11 @@ else
 // ─── Build and configure pipeline ───────────────────────────
 
 var app = builder.Build();
-_ = app.Services.GetRequiredService<SyncDomainRegistry>();
-_ = app.Services.GetRequiredService<FSTService.Api.ApiClientVersionPolicy>();
 
 // Finish publication startup selection and release its fence before pipeline construction.
 _ = app.Services.GetRequiredService<NpgsqlDataSource>();
+_ = app.Services.GetRequiredService<SyncDomainRegistry>();
+_ = app.Services.GetRequiredService<FSTService.Api.ApiClientVersionPolicy>();
 
 if (soloFamilyRankingBackfillCommand is not null)
 {
