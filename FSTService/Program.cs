@@ -11,6 +11,7 @@ using FSTService.Sync;
 using FSTService.Sync.Artwork;
 using FSTService.Sync.Hints;
 using FSTService.Sync.Songs;
+using FSTService.Sync.Offline;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.HttpOverrides;
 using Npgsql;
@@ -130,6 +131,8 @@ builder.Services.ConfigureHttpJsonOptions(opts =>
 builder.Services.AddResponseCompression(opts =>
 {
     opts.EnableForHttps = true;
+    opts.MimeTypes = Microsoft.AspNetCore.ResponseCompression.ResponseCompressionDefaults.MimeTypes
+        .Where(type => type != "application/vnd.fst.offline+gzip");
     opts.Providers.Add<Microsoft.AspNetCore.ResponseCompression.BrotliCompressionProvider>();
     opts.Providers.Add<Microsoft.AspNetCore.ResponseCompression.GzipCompressionProvider>();
 });
@@ -312,6 +315,8 @@ builder.Services.AddOptions<SongsSyncOptions>()
     .ValidateOnStart();
 builder.Services.AddOptions<SyncHintOptions>()
     .Bind(builder.Configuration.GetSection(SyncHintOptions.Section));
+builder.Services.AddOptions<OfflineSyncOptions>()
+    .Bind(builder.Configuration.GetSection(OfflineSyncOptions.Section));
 builder.Services.AddOptions<FSTService.Api.ApiClientVersionOptions>()
     .Bind(builder.Configuration.GetSection(FSTService.Api.ApiClientVersionOptions.Section));
 builder.Services.AddSingleton<FSTService.Api.ApiClientVersionPolicy>();
@@ -349,6 +354,7 @@ var configuredSongsSyncOptions =
         .GetSection(SongsSyncOptions.Section)
         .Get<SongsSyncOptions>()
     ?? new SongsSyncOptions();
+var configuredOfflineSyncOptions = builder.Configuration.GetSection(OfflineSyncOptions.Section).Get<OfflineSyncOptions>() ?? new OfflineSyncOptions();
 builder.Services.AddHttpClient(
         ArtworkSyncMirrorService.HttpClientName,
         (sp, client) =>
@@ -719,6 +725,38 @@ builder.Services.AddSingleton<ArtworkSyncStore>();
 builder.Services.AddSingleton<ArtworkSyncDomainHandler>();
 builder.Services.AddSingleton<SongsSyncStore>();
 builder.Services.AddSingleton<SongsSyncDomainHandler>();
+builder.Services.AddSingleton<OfflineSyncManifestCache>();
+builder.Services.AddSingleton<OfflineSyncRepository>();
+builder.Services.AddSingleton<IOfflineSubjectWatermarkReader>(sp=>sp.GetRequiredService<OfflineSyncRepository>());
+builder.Services.AddSingleton<IOfflineBlobReferenceSource, OfflineGlobalBlobReferenceSource>();
+builder.Services.AddSingleton<IOfflineShardBlobStore>(sp => new FileOfflineShardBlobStore(
+    sp.GetRequiredService<IOptions<ScraperOptions>>(), sp.GetRequiredService<NpgsqlDataSource>(),
+    sp.GetRequiredService<ILogger<FileOfflineShardBlobStore>>(),
+    OfflineSyncRole.CanWrite(hostedWorkerMode,rolloutReadOnlyStartupRequested) ? OfflineShardBlobStoreMode.Writer : OfflineShardBlobStoreMode.ReadOnly));
+builder.Services.AddSingleton<OfflineSyncManifestCacheRefresher>();
+if (configuredOfflineSyncOptions.Enabled)
+{
+    if (!AppVersion.TryParse(configuredOfflineSyncOptions.MinAppVersion, out var offlineMinimum)) throw new InvalidOperationException("Invalid Sync:Offline:MinAppVersion.");
+    builder.Services.AddSingleton<OfflineMetaSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineDirSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineBoardsSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineBandboardsSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineRankingsSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineProfilesSyncDomainHandler>();
+    foreach (var (domain,type) in new (string,Type)[] {
+        (OfflineMetaSyncDomainHandler.DomainId,typeof(OfflineMetaSyncDomainHandler)),(OfflineDirSyncDomainHandler.DomainId,typeof(OfflineDirSyncDomainHandler)),
+        (OfflineBoardsSyncDomainHandler.DomainId,typeof(OfflineBoardsSyncDomainHandler)),(OfflineBandboardsSyncDomainHandler.DomainId,typeof(OfflineBandboardsSyncDomainHandler)),
+        (OfflineRankingsSyncDomainHandler.DomainId,typeof(OfflineRankingsSyncDomainHandler)),(OfflineProfilesSyncDomainHandler.DomainId,typeof(OfflineProfilesSyncDomainHandler)) })
+        builder.Services.AddSingleton(new SyncDomainRegistration(domain,1,offlineMinimum,null,type,DefaultIncluded:false));
+}
+if (OfflineSyncRole.RunsWorker(hostedWorkerMode,rolloutReadOnlyStartupRequested,configuredOfflineSyncOptions.Enabled))
+{
+    builder.Services.AddSingleton<OfflineSyncSourceFactory>();
+    builder.Services.AddSingleton<OfflineGlobalSyncBuilder>();
+    builder.Services.AddSingleton<OfflineGlobalSyncWorker>();
+    builder.Services.AddSingleton<IOfflineGlobalSyncTrigger>(sp=>sp.GetRequiredService<OfflineGlobalSyncWorker>());
+}
+else builder.Services.AddSingleton<IOfflineGlobalSyncTrigger,NullOfflineGlobalSyncTrigger>();
 builder.Services.AddSingleton<SyncHintHub>();
 builder.Services.AddSingleton<SyncHintPublisherService>();
 builder.Services.AddSingleton<ISyncHintPublisher>(
@@ -1145,6 +1183,8 @@ else
         builder.Services.AddPublicationStartupGatedHostedService<
             SyncHintPublisherService>();
     }
+    if (OfflineSyncRole.RunsRefresher(hostedWorkerMode,rolloutReadOnlyStartupRequested,configuredOfflineSyncOptions.Enabled))
+        builder.Services.AddPublicationStartupGatedHostedService<OfflineSyncManifestCacheRefresher>();
     builder.Services.AddHealthChecks()
         .AddCheck<StartupInitializer>("database", tags: ["ready"]);
     if (hostedServicePlan.RegisterFullWorkerServices)
@@ -1152,6 +1192,8 @@ else
         builder.Services.AddPublicationStartupGatedHostedService<DurablePhaseProgressBridgeService>();
         builder.Services.AddPublicationStartupGatedHostedService<WorkerStatusHeartbeatService>();
         builder.Services.AddPublicationStartupGatedHostedService<ScraperWorker>();
+        if (OfflineSyncRole.RunsWorker(hostedWorkerMode,rolloutReadOnlyStartupRequested,configuredOfflineSyncOptions.Enabled))
+            builder.Services.AddPublicationStartupGatedHostedService<OfflineGlobalSyncWorker>();
         if (hostedServicePlan.RegisterRegistrationBackfill)
         {
             builder.Services.AddPublicationStartupGatedHostedService<RegistrationBackfillWorker>();

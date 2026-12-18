@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
 using FSTService.Sync.Hints;
+using FSTService.Sync.Offline;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Extensions.Options;
 
@@ -59,7 +60,7 @@ public static class SyncEndpoints
                     SyncHintHub hub,
                     SyncHintPublisherService publisher) =>
                 {
-                    if (v != 1)
+                    if (v is not (1 or 2))
                     {
                         context.Response.Headers.CacheControl =
                             "no-store";
@@ -73,12 +74,17 @@ public static class SyncEndpoints
 
                     await hub.AcceptAsync(
                         context,
-                        publisher.CreateHelloFrame,
+                        v!.Value,
+                        () => publisher.CreateHelloFrame(v.Value),
                         context.RequestAborted);
                     return Results.Empty;
                 })
             .WithTags("Sync")
             .RequireRateLimiting("public");
+
+        app.MapGet("/api/sync/offline/v1/{sha256}", (HttpContext context, string sha256, IOfflineShardBlobStore store) =>
+                BuildOfflineShardResult(context, sha256, store))
+            .WithTags("Sync").RequireRateLimiting("public");
 
         app.MapGet(
                 "/api/sync/artwork/{sha256}",
@@ -143,10 +149,11 @@ public static class SyncEndpoints
                     pair => pair.Key,
                     pair => pair.Value,
                     StringComparer.Ordinal);
+        var state = new SyncRequestState();
         var domainResponses = selected
             .OrderBy(pair => pair.Key, StringComparer.Ordinal)
             .Select(pair =>
-                pair.Value.Handler.CreateResponse(parsedCursor))
+                pair.Value.Handler.CreateResponse(parsedCursor, state))
             .ToArray();
         var domains = domainResponses.ToDictionary(
             response => response.DomainId,
@@ -262,6 +269,32 @@ public static class SyncEndpoints
             enableRangeProcessing: false);
     }
 
+    internal static IResult BuildOfflineShardResult(HttpContext context, string? sha256, IOfflineShardBlobStore store)
+    {
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        if (!FileOfflineShardBlobStore.IsValidSha(sha256))
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Json(new { status = "invalid_offline_shard" }, statusCode: StatusCodes.Status400BadRequest);
+        }
+        if (!store.TryOpenRead(sha256!, out var stream, out var length) || stream is null)
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.NotFound();
+        }
+        var etag = $"\"{sha256}\"";
+        context.Response.Headers.CacheControl = ObjectCacheControl;
+        context.Response.Headers.ETag = etag;
+        context.Response.Headers.AcceptRanges = "none";
+        if (MatchesIfNoneMatch(context.Request.Headers.IfNoneMatch, etag))
+        {
+            stream.Dispose();
+            return Results.StatusCode(StatusCodes.Status304NotModified);
+        }
+        context.Response.ContentLength = length;
+        return Results.Stream(stream, "application/vnd.fst.offline+gzip", enableRangeProcessing: false);
+    }
+
     private static void SetSyncHeaders(
         HttpContext context,
         string etag)
@@ -277,10 +310,10 @@ public static class SyncEndpoints
         out string[] domains)
     {
         domains = Array.Empty<string>();
-        if (value.Length is 0 or > 128)
+        if (value.Length is 0 or > 384)
             return false;
         var split = value.Split(',');
-        if (split.Length is 0 or > 8
+        if (split.Length is 0 or > 16
             || split.Any(
                 token => token.Length == 0
                          || !DomainPattern.IsMatch(token)))

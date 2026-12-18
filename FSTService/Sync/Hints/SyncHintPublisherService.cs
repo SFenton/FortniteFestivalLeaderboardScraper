@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using FSTService.Api;
 using FSTService.Sync.Artwork;
 using FSTService.Sync.Songs;
+using FSTService.Sync.Offline;
 using Microsoft.Extensions.Options;
 
 namespace FSTService.Sync.Hints;
@@ -40,7 +41,12 @@ public sealed class SyncHintPublisherService
     private readonly PublicationReadContextService _readContext;
     private readonly StartupInitializer? _startup;
     private readonly TimeProvider _timeProvider;
-    private long _sequence;
+    private readonly OfflineSyncManifestCache? _offline;
+    private readonly OfflineSyncOptions _offlineOptions;
+    private readonly ILogger<SyncHintPublisherService>? _log;
+    private long _v1Sequence, _v2Sequence;
+    private DateTimeOffset _lastSubjectsBroadcastUtc = DateTimeOffset.MinValue;
+    private bool _subjectsDirty;
 
     public SyncHintPublisherService(
         SyncHintHub hub,
@@ -51,7 +57,10 @@ public sealed class SyncHintPublisherService
         IOptions<SyncHintOptions> options,
         PublicationReadContextService readContext,
         TimeProvider? timeProvider = null,
-        StartupInitializer? startup = null)
+        StartupInitializer? startup = null,
+        OfflineSyncManifestCache? offline = null,
+        IOptions<OfflineSyncOptions>? offlineOptions = null,
+        ILogger<SyncHintPublisherService>? log = null)
     {
         _hub = hub;
         _songs = songs;
@@ -62,6 +71,9 @@ public sealed class SyncHintPublisherService
         _readContext = readContext;
         _startup = startup;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _offline = offline;
+        _offlineOptions = offlineOptions?.Value ?? new();
+        _log = log;
     }
 
     public void Notify(string reason)
@@ -73,11 +85,13 @@ public sealed class SyncHintPublisherService
     }
 
     /// <summary>Builds the full-state frame sent immediately on connection.</summary>
-    public ReadOnlyMemory<byte> CreateHelloFrame() =>
+    public ReadOnlyMemory<byte> CreateHelloFrame() => CreateHelloFrame(1);
+
+    public ReadOnlyMemory<byte> CreateHelloFrame(int version) =>
         SerializeFrame(
             "sync_hello",
             Array.Empty<string>(),
-            spreadMs: 0);
+            spreadMs: 0, version);
 
     protected override async Task ExecuteAsync(
         CancellationToken stoppingToken)
@@ -130,7 +144,11 @@ public sealed class SyncHintPublisherService
 
                     observerState = nextState;
                     if (!HasPending())
+                    {
+                        if (_subjectsDirty && _timeProvider.GetUtcNow() - _lastSubjectsBroadcastUtc >= TimeSpan.FromSeconds(15))
+                            PublishChanged(["offline-subjects"]);
                         continue;
+                    }
                 }
                 else
                 {
@@ -160,11 +178,7 @@ public sealed class SyncHintPublisherService
                         stoppingToken);
                 }
 
-                _hub.Broadcast(
-                    SerializeFrame(
-                        "sync_changed",
-                        changed,
-                        GetSpreadMs()));
+                PublishChanged(changed);
             }
         }
         catch (OperationCanceledException)
@@ -302,18 +316,43 @@ public sealed class SyncHintPublisherService
             _pending.Add(reason);
     }
 
+    internal void PublishChanged(string[] changed)
+    {
+        var v1 = changed.Where(x => x is "publication" or "songs" or "artwork").ToArray();
+        if (v1.Length > 0) _hub.Broadcast(1, SerializeFrame("sync_changed", v1, GetSpreadMs(), 1));
+        var subjects = changed.Contains("offline-subjects", StringComparer.Ordinal) || _subjectsDirty;
+        if (subjects) _subjectsDirty = true;
+        var other = changed.Any(x => x != "offline-subjects");
+        var now = _timeProvider.GetUtcNow();
+        var canSubjects = other || now - _lastSubjectsBroadcastUtc >= TimeSpan.FromSeconds(15);
+        if (subjects && !canSubjects) return;
+        if (subjects && canSubjects) { _lastSubjectsBroadcastUtc = now; _subjectsDirty = false; }
+        if (subjects && !changed.Contains("offline-subjects",StringComparer.Ordinal)) changed=changed.Append("offline-subjects").ToArray();
+        if (!_offlineOptions.Enabled) changed=changed.Where(x=>!x.StartsWith("offline-",StringComparison.Ordinal)).ToArray();
+        if (changed.Length > 0)
+        {
+            var frame = SerializeFrame("sync_changed", changed, GetSpreadMs(), 2);
+            if (frame.Length > 0) _hub.Broadcast(2, frame);
+        }
+    }
+
+    internal byte[] SerializeV1Frame(string type,IReadOnlyCollection<string> changed,int spreadMs)=>SerializeFrame(type,changed,spreadMs,1);
+    internal byte[] SerializeV2Frame(string type,IReadOnlyCollection<string> changed,int spreadMs)=>SerializeFrame(type,changed,spreadMs,2);
+
     private byte[] SerializeFrame(
         string type,
         IReadOnlyCollection<string> changed,
-        int spreadMs)
+        int spreadMs, int version)
     {
-        var state = GetDomainPositions();
+        var state = GetDomainPositions(version);
+        byte[] bytes;
+        ref var counter = ref (version == 1 ? ref _v1Sequence : ref _v2Sequence);
         var payload = type == "sync_hello"
             ? (object)new
             {
                 type,
-                v = 1,
-                seq = Interlocked.Increment(ref _sequence),
+                v = version,
+                seq = Interlocked.Increment(ref counter),
                 publicationId =
                     _readContext.GetPointers()
                         .CurrentPublicationId,
@@ -323,8 +362,8 @@ public sealed class SyncHintPublisherService
             : new
             {
                 type,
-                v = 1,
-                seq = Interlocked.Increment(ref _sequence),
+                v = version,
+                seq = Interlocked.Increment(ref counter),
                 publicationId =
                     _readContext.GetPointers()
                         .CurrentPublicationId,
@@ -332,14 +371,23 @@ public sealed class SyncHintPublisherService
                 changed,
                 spreadMs,
             };
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
-        return bytes.LongLength <= 1024
-            ? bytes
-            : throw new InvalidOperationException(
-                "Sync hint frame exceeds the 1 KiB protocol limit.");
+        bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
+        if (version == 1)
+            return bytes.LongLength <= 1024 ? bytes : throw new InvalidOperationException("Sync hint frame exceeds the 1 KiB protocol limit.");
+        if (bytes.LongLength <= 4096) return bytes;
+        state = state.Where(x => x.Key is "artwork" or "songs" or "offline-meta" or "offline-subjects")
+            .ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
+        var trimmed = new Dictionary<string, object?> { ["type"] = type, ["v"] = version, ["seq"] = Interlocked.Read(ref counter),
+            ["publicationId"] = _readContext.GetPointers().CurrentPublicationId, ["domains"] = state };
+        if (type != "sync_hello") trimmed["changed"] = changed;
+        trimmed["spreadMs"] = spreadMs;
+        bytes = JsonSerializer.SerializeToUtf8Bytes(trimmed);
+        if (bytes.LongLength > 4096) { _log?.LogError("Sync v2 hint still exceeds 4 KiB."); return []; }
+        _log?.LogWarning("Sync v2 hint exceeded 4 KiB; trimmed offline domains.");
+        return bytes;
     }
 
-    private Dictionary<string, string> GetDomainPositions()
+    private Dictionary<string, string> GetDomainPositions(int version)
     {
         var result = new Dictionary<string, string>(
             StringComparer.Ordinal);
@@ -360,6 +408,14 @@ public sealed class SyncHintPublisherService
             }
         }
 
+        if (version == 2 && _offlineOptions.Enabled && _offline is not null)
+        {
+            var snapshot = _offline.Current;
+            if (snapshot.State is not null && !snapshot.RefreshFailed)
+                foreach (var pair in snapshot.Manifests.Where(x => x.Value.Epoch == snapshot.State.LedgerEpoch))
+                    result[pair.Key] = $"e{pair.Value.Epoch}.{pair.Value.Revision}";
+            if (snapshot.SubjectsPosition is not null) result["offline-subjects"] = snapshot.SubjectsPosition;
+        }
         return result;
     }
 
@@ -381,7 +437,9 @@ public sealed class SyncHintPublisherService
                 : null,
             _songs.GetView() is { } songs
                 ? $"{songs.Epoch}.{songs.Revision}"
-                : null);
+                : null,
+            _offline?.Current.Manifests.ToDictionary(x => x.Key, x => $"{x.Value.Epoch}.{x.Value.Revision}", StringComparer.Ordinal) ?? new(StringComparer.Ordinal),
+            _offline?.Current.SubjectsPosition);
 
     private static IEnumerable<string> CompareObserverState(
         ObserverState previous,
@@ -404,6 +462,10 @@ public sealed class SyncHintPublisherService
         {
             yield return "songs";
         }
+        foreach (var domain in next.Offline.Keys.Union(previous.Offline.Keys))
+            if (!previous.Offline.TryGetValue(domain, out var a) || !next.Offline.TryGetValue(domain, out var b) || a != b)
+                yield return domain;
+        if (previous.Subjects != next.Subjects && next.Subjects is not null) yield return "offline-subjects";
     }
 
     private long ToTimestampTicks(TimeSpan duration) =>
@@ -414,5 +476,7 @@ public sealed class SyncHintPublisherService
     private sealed record ObserverState(
         long? PublicationId,
         string? Artwork,
-        string? Songs);
+        string? Songs,
+        Dictionary<string, string> Offline,
+        string? Subjects);
 }

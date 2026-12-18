@@ -418,6 +418,7 @@ public interface IMetaDatabase : IDisposable
         NpgsqlConnection connection,
         NpgsqlTransaction transaction);
     (List<CompositeRankingDto> Entries, int TotalCount) GetCompositeRankings(int page = 1, int pageSize = 50);
+    (List<CompositeRankingDto> Entries, int TotalCount) GetCompositeRankings(string rankBy, int page = 1, int pageSize = 50);
     CompositeRankingDto? GetCompositeRanking(string accountId);
     (List<CompositeRankingDto> Above, CompositeRankingDto? Self, List<CompositeRankingDto> Below) GetCompositeRankingNeighborhood(string accountId, int radius = 5);
     void SnapshotCompositeRankHistory(int retentionDays = DatabaseMaintenanceOptions.DefaultRankHistoryRetentionDays, bool cleanupRetention = true, bool useLatestState = false);

@@ -1,0 +1,327 @@
+using System.Text.Json;
+using System.IO.Compression;
+using FSTService.Persistence;
+using FSTService.Scraping;
+using FSTService.Sync.Offline.Format;
+
+namespace FSTService.Sync.Offline;
+
+/// <summary>Builds all global offline shards from isolated read-only publication sources.</summary>
+public sealed class OfflineGlobalSyncBuilder(OfflineSyncSourceFactory sources, OfflineSyncRepository repository, IOfflineShardBlobStore store)
+{
+    public const int FormatVersion = 1;
+    public static readonly string[] Metrics=["adjusted","weighted","totalscore","fcrate","maxscore"];
+    public static readonly string[] BandMetrics=["adjusted","weighted","totalscore","fcrate"];
+
+    internal static IReadOnlyDictionary<string,string[]> RankingMetricScopes() =>
+        Enumerable.Range(0,9).ToDictionary(i=>$"solo:inst:{i}",_=>Metrics,StringComparer.Ordinal)
+            .Concat(new Dictionary<string,string[]> { ["solo:composite"]=Metrics,["solo:family"]=Metrics })
+            .Concat(Enumerable.Range(0,3).ToDictionary(i=>$"band:{i}",_=>BandMetrics,StringComparer.Ordinal))
+            .Concat(Enumerable.Range(0,2).ToDictionary(i=>$"band:combos:{i}",_=>Metrics,StringComparer.Ordinal))
+            .ToDictionary(x=>x.Key,x=>x.Value,StringComparer.Ordinal);
+
+    public async Task<bool> BuildAsync(long publication, long? scrapeId, bool profilesDue, DateTimeOffset? startFreeze, int generation,
+        Func<int, bool> stillValid, CancellationToken ct)
+    {
+        var plan = await repository.ReadPlanAsync(ct);
+        var prior=await repository.ReadSnapshotAsync(ct);
+        var active=await repository.GetActiveBlobsAsync(ct);
+        var missingProfileBlob=active.Any(x=>x.Key.Domain=="offline-profiles"&&!store.TryVerifyExists(x.Value.Shard.Sha256));
+        profilesDue |= plan.FormatVersion != FormatVersion || missingProfileBlob;
+        var meta = sources.Meta; var global = sources.Global;
+        var accounts = new HashSet<string>(StringComparer.Ordinal); var bandInfo = new Dictionary<string, (string Type,string Team,string[] Members)>(StringComparer.Ordinal);
+        var boards = new Dictionary<(int,string),List<OfflineShardEncoders.Board>>();
+        var bandBoards = new Dictionary<(int,string),List<OfflineShardEncoders.BandBoard>>();
+        var scopes = RankingMetricScopes().ToDictionary(x=>x.Key,_=>new List<OfflineShardEncoders.Scope>(),StringComparer.Ordinal);
+        var max = new Dictionary<string,SongMaxScores>(StringComparer.Ordinal);
+        using (sources.Paths.BeginPublicationRead(publication)) max = sources.Paths.GetAllMaxScores();
+        var songs = new HashSet<string>(max.Keys, StringComparer.Ordinal);
+        foreach (var instrument in ComboIds.CanonicalOrder)
+        {
+            ct.ThrowIfCancellationRequested();
+            var db = global.GetOrCreateInstrumentDb(instrument);
+            var ids = db.GetCurrentStateAllSongCounts().Keys;
+            foreach (var id in ids) songs.Add(id);
+            var index = OfflineInstrumentEnum.FromCanonical(instrument);
+            foreach (var song in ids.Order(StringComparer.Ordinal))
+            {
+                ct.ThrowIfCancellationRequested();
+                var data = db.GetCurrentStateLeaderboardWithCount(song, 500);
+                var raw = max.TryGetValue(song,out var value) ? value.GetByInstrument(instrument) : null;
+                var selected = data.Entries.Take(OfflineShardEncoders.OverflowRows(data.Entries,raw)).ToArray();
+                foreach(var row in selected) accounts.Add(row.AccountId);
+                var pop = global.GetCurrentStateLeaderboardPopulation(song,instrument);
+                var leeway = raw.HasValue ? LeaderboardRankOffsetCalculator.Compute(song,instrument,raw.Value,db) : null;
+                var key = (index,$"inst:{index}:b{Fnv1a32.Bucket(song)}");
+                if (!boards.TryGetValue(key,out var list)) boards[key]=list=[];
+                list.Add(new(song,pop>0?(int)pop:0,data.TotalCount,raw,leeway,selected));
+            }
+        }
+        var bandSongs = meta.GetBandLeaderboardSongIds();
+        foreach (var type in BandInstrumentMapping.AllBandTypes)
+        {
+            ct.ThrowIfCancellationRequested();
+            var typeIndex = OfflineBandType.FromWire(type);
+            foreach (var song in bandSongs.Order(StringComparer.Ordinal))
+            {
+                ct.ThrowIfCancellationRequested();
+                var data = meta.GetSongBandLeaderboard(song,type,200,requireCurrentProjection:true);
+                var key = (typeIndex,$"band:{typeIndex}:b{Fnv1a32.Bucket(song)}");
+                if (!bandBoards.TryGetValue(key,out var list)) bandBoards[key]=list=[];
+                list.Add(new(song,data.TotalEntries,data.TotalEntries,data.Entries));
+                foreach(var row in data.Entries) AddBand(row.BandId,type,row.TeamKey,row.Members.Select(x=>x.AccountId).ToArray());
+            }
+        }
+        foreach (var instrument in ComboIds.CanonicalOrder)
+        {
+            ct.ThrowIfCancellationRequested();
+            var index=OfflineInstrumentEnum.FromCanonical(instrument);
+            foreach(var metric in Metrics.Select((x,i)=>(x,i)))
+            {
+                var data=global.GetOrCreateInstrumentDb(instrument).GetAccountRankings(metric.x,1,200,cacheRankedCount:false);
+                foreach(var row in data.Entries) accounts.Add(row.AccountId);
+                scopes[$"solo:inst:{index}"].Add(new(0,instrument,metric.i,data.TotalCount,data.Entries.Select(x=>new OfflineShardEncoders.Stat(0,AccountRank(x,metric.i),x.TotalScore,null,x.FullComboCount,x.SongsPlayed,JsonSerializer.Serialize(x,OfflineShardEncoders.Json))).ToArray()));
+            }
+        }
+        foreach(var metric in Metrics.Select((x,i)=>(x,i)))
+        {
+            ct.ThrowIfCancellationRequested();
+            var composite=meta.GetCompositeRankings(metric.x,1,200);
+            foreach(var row in composite.Entries) accounts.Add(row.AccountId);
+            scopes["solo:composite"].Add(new(0,"composite",metric.i,composite.TotalCount,composite.Entries.Select(x=>new OfflineShardEncoders.Stat(0,CompositeRank(x,metric.i),null,null,null,x.TotalSongsPlayed,JsonSerializer.Serialize(x,OfflineShardEncoders.Json))).ToArray()));
+        }
+        foreach(var family in SoloFamilyRankingScopes.All)
+        {
+            ct.ThrowIfCancellationRequested();
+            foreach(var metric in Metrics.Select((x,i)=>(x,i)))
+            {
+                var data=meta.GetSoloFamilyRankings(family.ScopeId,metric.x,1,200);
+                foreach(var row in data.Entries) accounts.Add(row.AccountId);
+                if(!scopes.TryGetValue("solo:family",out var list)) scopes["solo:family"]=list=[];
+                list.Add(new(0,family.ScopeId,metric.i,data.TotalCount,data.Entries.Select(x=>new OfflineShardEncoders.Stat(0,FamilyRank(x,metric.i),x.TotalScore,null,x.FullComboCount,x.SongsPlayed,JsonSerializer.Serialize(x,OfflineShardEncoders.Json))).ToArray()));
+            }
+        }
+        foreach(var type in BandInstrumentMapping.AllBandTypes)
+        {
+            ct.ThrowIfCancellationRequested();
+            var index=OfflineBandType.FromWire(type);
+            var combos=meta.GetBandRankingCombos(type,usePublishedSnapshot:true).Take(OfflineSyncLimits.MaxBandCombosPerType).ToArray();
+            var codes=new string?[]{null}.Concat(combos.Select(x=>x.ComboId)).ToArray();
+            foreach(var combo in codes)
+            {
+                ct.ThrowIfCancellationRequested();
+                foreach(var metric in BandMetrics.Select((x,i)=>(x,i)))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var data=meta.GetBandTeamRankings(type,combo,metric.x,1,200,usePublishedSnapshot:true);
+                    foreach(var row in data.Entries) AddBand(row.BandId,type,row.TeamKey,row.TeamMembers);
+                    if(!scopes.TryGetValue($"band:{index}",out var list)) scopes[$"band:{index}"]=list=[];
+                    list.Add(new(1,combo??type,metric.i,data.TotalTeams,data.Entries.Select(x=>new OfflineShardEncoders.Stat(0,BandRank(x,metric.i),x.TotalScore,null,x.FullComboCount,x.SongsPlayed,JsonSerializer.Serialize(x,OfflineShardEncoders.Json))).ToArray()));
+                }
+            }
+        }
+        foreach(var group in ComboIds.InstrumentGroups.Select((v,i)=>(v,i)))
+        {
+            foreach(var metric in Metrics.Select((x,i)=>(x,i)))
+            {
+                var data=meta.GetComboLeaderboard(ComboIds.FromMask(group.v),metric.x,1,200);
+                foreach(var row in data.Entries) accounts.Add(row.AccountId);
+                scopes[$"band:combos:{group.i}"].Add(new(0,ComboIds.FromMask(group.v),metric.i,data.TotalAccounts,data.Entries.Select(x=>new OfflineShardEncoders.Stat(0,x.Rank,x.TotalScore,null,x.FullComboCount,x.SongsPlayed,JsonSerializer.Serialize(x,OfflineShardEncoders.Json))).ToArray()));
+            }
+        }
+        // Live directory subjects are strictly accounts/bands appearing on synced Top-N leaderboards and rankings (plus band members), per WS-1 §2.1.
+        var liveAccounts=accounts.ToHashSet(StringComparer.Ordinal); var liveBands=bandInfo.Keys.ToHashSet(StringComparer.Ordinal);
+        var priorBands=ReadPriorBands(active,plan.Ordinals);
+        var dormantBands=plan.Ordinals.Where(x=>x.Key.Kind==1 && !bandInfo.ContainsKey(x.Key.Id)).Select(x=>x.Key.Id).ToHashSet(StringComparer.Ordinal);
+        var dormantBandInfo=new Dictionary<string,(string Type,string Team,string[] Members)>(StringComparer.Ordinal);
+        foreach(var pair in priorBands)
+            if(dormantBands.Remove(pair.Key)) dormantBandInfo[pair.Key]=pair.Value;
+        if(dormantBands.Count>0)
+            foreach(var pair in await sources.Profiles.ReadBandsAsync(dormantBands,ct))
+                if(dormantBands.Remove(pair.Key)) dormantBandInfo[pair.Key]=pair.Value;
+        var hasUnhydratedDormantBand=dormantBands.Count>0;
+        if(hasUnhydratedDormantBand) profilesDue=true;
+        var profilesBuiltAt=profilesDue
+            ? TruncateToMicrosecond(DateTimeOffset.UtcNow)
+            : (prior.State?.ProfilesBuiltAt is { } prevBuilt ? TruncateToMicrosecond(prevBuilt) : (DateTimeOffset?)null);
+        var profileRows=profilesDue ? await sources.Profiles.ReadAsync(liveAccounts,liveBands,ct) : [];
+        var (compact,deadRatio,targetEpoch,targetDir,ordinals,additions)=PlanDirectoryOrdinals(
+            plan.FormatVersion,plan.Epoch,plan.DirEpoch,plan.Watermarks,plan.Ordinals,liveAccounts,liveBands,profilesDue,
+            forceCompact:hasUnhydratedDormantBand);
+        if(!compact)
+        {
+            foreach(var pair in dormantBandInfo)
+            { bandInfo[pair.Key]=pair.Value; foreach(var member in pair.Value.Members) accounts.Add(member); }
+            var nextAccount=Math.Max(plan.Watermarks[0],ordinals.Where(x=>x.Key.Kind==0).Select(x=>x.Value).DefaultIfEmpty(-1).Max())+1;
+            foreach(var member in accounts.Where(id=>!ordinals.ContainsKey((0,id))).Order(StringComparer.Ordinal))
+            { ordinals[(0,member)]=nextAccount; additions.Add((0,member,nextAccount++)); }
+        }
+        int Account(string id) { accounts.Add(id); return ordinals[(0,id)]; }
+        int Band(string id) => ordinals[(1,id)];
+        var names=meta.GetDisplayNames(accounts.Concat(ordinals.Where(x=>x.Key.Kind==0).Select(x=>x.Key.Id)));
+        var shards=new List<(string Domain,string Key,byte[] Raw,string Cols)>();
+        void Add(string domain,string key,Action<Utf8JsonWriter> columns)
+        {
+            var encoded=OfflineShardWriter.Write(domain,key,publication,targetDir,columns);
+            shards.Add((domain,key,encoded.Raw,encoded.ColsSha256));
+        }
+        var catalog=scrapeId.HasValue?meta.GetPublicationSongCatalogForScrape(scrapeId.Value):null;
+        var metadata=new Dictionary<string,string>(StringComparer.Ordinal) {
+            ["currentSeason"]=meta.GetCurrentSeason().ToString(),["dirEpoch"]=targetDir.ToString(),["leewayMaxTenths"]="50",["leewayMinTenths"]="-50",
+            ["maxScores"]=JsonSerializer.Serialize(max.ToDictionary(x=>x.Key,x=>ComboIds.CanonicalOrder.Select(i=>x.Value.GetByInstrument(i)).ToArray(),StringComparer.Ordinal),OfflineShardEncoders.Json),
+            ["overflowCap"]="500",["profilesPubId"]=(profilesDue?publication:prior.State?.ProfilesPublicationId??0).ToString(),
+            ["profilesBuiltAt"]=profilesBuiltAt?.ToString("O")??"",
+            ["publicationId"]=publication.ToString(),["rankMetrics"]=JsonSerializer.Serialize(Metrics,OfflineShardEncoders.Json),
+            ["seasons"]=JsonSerializer.Serialize(meta.GetSeasonWindows(),OfflineShardEncoders.Json),["showEntryTotals"]=meta.ShouldShowLeaderboardEntryTotals().ToString().ToLowerInvariant(),
+            ["soloComboGroups"]=JsonSerializer.Serialize(ComboIds.InstrumentGroups,OfflineShardEncoders.Json),["songsCatalogSha256"]=catalog?.ContentHash??"",["topN"]="200",
+            ["bandCombos"]=JsonSerializer.Serialize(BandInstrumentMapping.AllBandTypes.ToDictionary(x=>x,x=>meta.GetBandRankingCombos(x,usePublishedSnapshot:true),StringComparer.Ordinal),OfflineShardEncoders.Json),
+            ["familyScopes"]=JsonSerializer.Serialize(SoloFamilyRankingScopes.All,OfflineShardEncoders.Json)};
+        Add("offline-meta","meta",w=>OfflineShardEncoders.Meta(w,metadata));
+        shards.AddRange(EncodeDirectoryShards(publication,targetDir,ordinals,names,bandInfo));
+        foreach(var i in Enumerable.Range(0,9)) foreach(var b in Enumerable.Range(0,8))
+        { var key=$"inst:{i}:b{b}"; var list=boards.GetValueOrDefault((i,key),[]); Add("offline-boards",key,w=>OfflineShardEncoders.Boards(w,list.OrderBy(x=>x.Song,StringComparer.Ordinal).ToArray(),meta.ShouldShowLeaderboardEntryTotals(),Account)); }
+        foreach(var i in Enumerable.Range(0,3)) foreach(var b in Enumerable.Range(0,8))
+        { var key=$"band:{i}:b{b}"; var list=bandBoards.GetValueOrDefault((i,key),[]); Add("offline-bandboards",key,w=>OfflineShardEncoders.BandBoards(w,list.OrderBy(x=>x.Song,StringComparer.Ordinal).ToArray(),meta.ShouldShowLeaderboardEntryTotals(),Band,Account)); }
+        foreach(var pair in scopes)
+            Add("offline-rankings",pair.Key,w=>OfflineShardEncoders.Scopes(w,pair.Value.Select(x=>x with { Rows=x.Rows.Select(r=>r with { Subject=x.Kind==0?Account(GetId(r.Payload,0)):Band(GetId(r.Payload,1)) }).ToArray() }).ToArray()));
+        if(profilesDue)
+        {
+            var grouped=profileRows.GroupBy(x=>(x.Kind,x.Kind==0?ordinals[(0,x.Id)]%16:ordinals[(1,x.Id)]%4)).ToDictionary(x=>x.Key,x=>x.ToArray());
+            foreach(var kind in new[]{0,1}) foreach(var index in Enumerable.Range(0,kind==0?16:4))
+            {
+                var key=kind==0?$"prof:a:{index}":$"prof:b:{index}";
+                var group=grouped.GetValueOrDefault((kind,index),[]);
+                Add("offline-profiles",key,w=>OfflineShardEncoders.Scopes(w,group.GroupBy(x=>(x.Code,x.Metric)).Select(g=>new OfflineShardEncoders.Scope(kind,g.Key.Code,g.Key.Metric,g.Count(),g.Select(x=>new OfflineShardEncoders.Stat(ordinals[(x.Kind,x.Id)],x.Rank,x.Score,x.Pct,x.Fc,x.Played,x.Payload)).ToArray())).ToArray()));
+            }
+        }
+        var fingerprintInputs=shards.Select(x=>(x.Domain,x.Key,x.Cols))
+            .Concat(profilesDue?[]:active.Where(x=>x.Key.Domain=="offline-profiles").Select(x=>(x.Key.Domain,x.Key.Key,x.Value.Cols)))
+            .OrderBy(x=>x.Domain,StringComparer.Ordinal).ThenBy(x=>x.Key,StringComparer.Ordinal)
+            .Select(x=>new{x.Domain,x.Key,x.Cols});
+        var fingerprint=OfflineShardWriter.Hash(JsonSerializer.SerializeToUtf8Bytes(fingerprintInputs));
+        if(IsNoOpMaintenance(prior.State,prior.Manifests.Count,publication,fingerprint,profilesDue,compact,AllActiveBlobsExist(active,store)))
+            return stillValid(generation);
+        await using var lease=await store.AcquireSharedWriteLeaseAsync(ct);
+        var blobs=new List<(string Domain,string Key,OfflineShard Shard,string ColsSha)>();
+        foreach(var shard in shards)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var doc=JsonDocument.Parse(shard.Raw);
+            var cols=doc.RootElement.GetProperty("cols");
+            var rows=cols.TryGetProperty("row",out var row)?row.EnumerateObject().First().Value.GetArrayLength():cols.TryGetProperty("stat",out var stat)?stat.EnumerateObject().First().Value.GetArrayLength():cols.EnumerateObject().First().Value.GetArrayLength();
+            if(!compact && active.TryGetValue((shard.Domain,shard.Key),out var old) && old.Cols==shard.Cols && store.TryVerifyExists(old.Shard.Sha256))
+            { blobs.Add((shard.Domain,shard.Key,old.Shard,shard.Cols)); continue; }
+            var refs=await store.WriteRawFstcAsync(shard.Raw,ct);
+            blobs.Add((shard.Domain,shard.Key,new(shard.Key,refs.Sha256,refs.WireBytes,refs.RawBytes,rows),shard.Cols));
+        }
+        if(!profilesDue)
+            foreach(var pair in active.Where(x=>x.Key.Domain=="offline-profiles"))
+                blobs.Add((pair.Key.Domain,pair.Key.Key,pair.Value.Shard,pair.Value.Cols));
+        if(!stillValid(generation)) return false;
+        return await repository.CommitAsync(plan.Epoch,plan.DirEpoch,plan.FormatVersion,targetEpoch,targetDir,compact,plan.Watermarks,additions,publication,fingerprint,profilesDue,profilesBuiltAt,deadRatio,blobs,store,startFreeze,stillValid,generation,ct);
+
+        void AddBand(string id,string type,string team,string[] members)
+        {
+            id=OfflineBandId.Canonical(id); bandInfo[id]=(type,team,members); foreach(var m in members) accounts.Add(m);
+        }
+    }
+
+    internal static DateTimeOffset TruncateToMicrosecond(DateTimeOffset value)
+    {
+        var utc=value.ToUniversalTime();
+        return new DateTimeOffset(utc.Ticks-(utc.Ticks%10),TimeSpan.Zero);
+    }
+
+    internal static bool AllActiveBlobsExist(
+        IReadOnlyDictionary<(string Domain,string Key),(OfflineShard Shard,string Cols)> active,
+        IOfflineShardBlobStore blobStore) =>
+        active.Count>0 && active.Values.All(x=>blobStore.TryVerifyExists(x.Shard.Sha256));
+
+    internal static (bool Compact,double DeadRatio,int TargetEpoch,int TargetDir,Dictionary<(int Kind,string Id),int> Ordinals,List<(int Kind,string Id,int Ordinal)> Additions)
+        PlanDirectoryOrdinals(int formatVersion,int epoch,int dirEpoch,int[] watermarks,IReadOnlyDictionary<(int Kind,string Id),int> priorOrdinals,
+            IReadOnlySet<string> liveAccounts,IReadOnlySet<string> liveBands,bool profilesDue,int compactionMinOrdinals=50_000,bool forceCompact=false)
+    {
+        var deadRatio=priorOrdinals.Count==0?0:priorOrdinals.Count(x=>x.Key.Kind==0?!liveAccounts.Contains(x.Key.Id):!liveBands.Contains(x.Key.Id))/(double)priorOrdinals.Count;
+        var compact=forceCompact || formatVersion!=FormatVersion || (profilesDue && priorOrdinals.Count>=compactionMinOrdinals && deadRatio>=.5);
+        var targetDir=compact?dirEpoch+1:dirEpoch;
+        var targetEpoch=compact?epoch+1:epoch;
+        var ordinals=compact?new Dictionary<(int Kind,string Id),int>():new Dictionary<(int Kind,string Id),int>(priorOrdinals);
+        var additions=new List<(int Kind,string Id,int Ordinal)>();
+        foreach(var kind in new[]{0,1})
+        {
+            var ids=kind==0?liveAccounts:liveBands;
+            var next=compact?0:watermarks[kind]+1;
+            var existing=ordinals.Where(x=>x.Key.Kind==kind).Select(x=>x.Key.Id).ToHashSet(StringComparer.Ordinal);
+            foreach(var id in ids.Where(x=>!existing.Contains(x)).Order(StringComparer.Ordinal))
+            { ordinals[(kind,id)]=next; additions.Add((kind,id,next++)); }
+        }
+        return (compact,deadRatio,targetEpoch,targetDir,ordinals,additions);
+    }
+
+    internal static (string Domain,string Key,byte[] Raw,string Cols)[] EncodeDirectoryShards(
+        long publication,int targetDir,IReadOnlyDictionary<(int Kind,string Id),int> ordinals,
+        IReadOnlyDictionary<string,string> names,IReadOnlyDictionary<string,(string Type,string Team,string[] Members)> bandInfo)
+    {
+        var result=new List<(string Domain,string Key,byte[] Raw,string Cols)>();
+        void Add(string key,Action<Utf8JsonWriter> columns)
+        {
+            var encoded=OfflineShardWriter.Write("offline-dir",key,publication,targetDir,columns);
+            result.Add(("offline-dir",key,encoded.Raw,encoded.ColsSha256));
+        }
+        var accountGroups=ordinals.Where(x=>x.Key.Kind==0).GroupBy(x=>x.Value/4096).OrderBy(x=>x.Key).ToArray();
+        if(accountGroups.Length==0)
+            Add("acct:0",w=>OfflineShardEncoders.Accounts(w,[]));
+        else
+            foreach(var group in accountGroups)
+                Add($"acct:{group.Key}",w=>OfflineShardEncoders.Accounts(w,group.OrderBy(x=>x.Value).Select(x=>(x.Value,x.Key.Id,names.GetValueOrDefault(x.Key.Id,""))).ToArray()));
+        var bandGroups=ordinals.Where(x=>x.Key.Kind==1).GroupBy(x=>x.Value/4096).OrderBy(x=>x.Key).ToArray();
+        if(bandGroups.Length==0)
+            Add("band:0",w=>OfflineShardEncoders.Bands(w,[]));
+        else
+            foreach(var group in bandGroups)
+                Add($"band:{group.Key}",w=>OfflineShardEncoders.Bands(w,group.OrderBy(x=>x.Value).Select(x=>{
+                    if(!bandInfo.TryGetValue(x.Key.Id,out var info))
+                        throw new InvalidOperationException($"Missing band directory metadata for ordinal {x.Value} ({x.Key.Id}).");
+                    return new OfflineShardEncoders.BandDirectory(x.Value,x.Key.Id,OfflineBandType.FromWire(info.Type),info.Team,NameFold.Fold(string.Join(" ",info.Members.Select(m=>names.GetValueOrDefault(m,"")))),info.Members.Select((m,i)=>(i,ordinals[(0,m)])).ToArray());
+                }).ToArray()));
+        return result.ToArray();
+    }
+
+    internal static bool IsNoOpMaintenance(OfflineSyncState? state,int manifestCount,long publication,string fingerprint,bool profilesDue,bool compact,bool allBlobsExist) =>
+        allBlobsExist && !compact && !profilesDue && manifestCount==6 && state?.LastBuildPublicationId==publication &&
+        string.Equals(state.LastBuildFingerprint,fingerprint,StringComparison.Ordinal);
+
+    private static string GetId(string? payload,int kind)
+    {
+        if(payload is null) return "";
+        using var doc=JsonDocument.Parse(payload);
+        return doc.RootElement.GetProperty(kind==0?"accountId":"bandId").GetString()??"";
+    }
+    private Dictionary<string,(string Type,string Team,string[] Members)> ReadPriorBands(Dictionary<(string Domain,string Key),(OfflineShard Shard,string Cols)> active,Dictionary<(int Kind,string Id),int> ordinals)
+    {
+        var result=new Dictionary<string,(string,string,string[])>(StringComparer.Ordinal);
+        var accounts=ordinals.Where(x=>x.Key.Kind==0).ToDictionary(x=>x.Value,x=>x.Key.Id);
+        foreach(var pair in active.Where(x=>x.Key.Domain=="offline-dir"&&x.Key.Key.StartsWith("band:",StringComparison.Ordinal)))
+        {
+            if(!store.TryOpenRead(pair.Value.Shard.Sha256,out var stream,out _)||stream is null) continue;
+            using(stream) using(var gzip=new GZipStream(stream,CompressionMode.Decompress)) using(var doc=JsonDocument.Parse(gzip))
+            {
+                var cols=doc.RootElement.GetProperty("cols");
+                var ids=cols.GetProperty("id"); var types=cols.GetProperty("type"); var teams=cols.GetProperty("teamKey");
+                var starts=cols.GetProperty("memberStart"); var counts=cols.GetProperty("memberCount"); var members=cols.GetProperty("member").GetProperty("account");
+                for(var i=0;i<ids.GetArrayLength();i++)
+                {
+                    var id=ids[i].GetString()!; var list=new List<string>();
+                    for(var j=starts[i].GetInt32();j<starts[i].GetInt32()+counts[i].GetInt32();j++)
+                        if(accounts.TryGetValue(members[j].GetInt32(),out var account)) list.Add(account);
+                    result[id]=(BandInstrumentMapping.AllBandTypes[types[i].GetInt32()],teams[i].GetString()!,list.ToArray());
+                }
+            }
+        }
+        return result;
+    }
+    private static int AccountRank(AccountRankingDto x,int metric)=>metric switch{1=>x.WeightedRank,2=>x.TotalScoreRank,3=>x.FcRateRank,4=>x.MaxScorePercentRank,_=>x.AdjustedSkillRank};
+    private static int CompositeRank(CompositeRankingDto x,int metric)=>metric switch{1=>x.CompositeRankWeighted??0,2=>x.CompositeRankTotalScore??0,3=>x.CompositeRankFcRate??0,4=>x.CompositeRankMaxScore??0,_=>x.CompositeRank};
+    private static int FamilyRank(SoloFamilyRankingDto x,int metric)=>metric switch{1=>x.WeightedRank,2=>x.TotalScoreRank,3=>x.FcRateRank,4=>x.MaxScorePercentRank,_=>x.AdjustedSkillRank};
+    private static int BandRank(BandTeamRankingDto x,int metric)=>metric switch{1=>x.WeightedRank,2=>x.TotalScoreRank,3=>x.FcRateRank,_=>x.AdjustedSkillRank};
+}

@@ -1864,7 +1864,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT public_reads_frozen, public_reads_frozen_at, public_reads_frozen_scrape_id,
-                    public_reads_frozen_reason
+                    public_reads_frozen_reason, updated_at
                 FROM scrape_publication_state
                 WHERE id = TRUE
                 """;
@@ -1874,14 +1874,12 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 return PublicReadFreezeState.NotFrozen;
 
             var frozen = r.GetBoolean(0);
-            if (!frozen)
-                return PublicReadFreezeState.NotFrozen;
-
             return new PublicReadFreezeState(
-                true,
+                frozen,
                 r.IsDBNull(1) ? null : r.GetDateTime(1),
                 r.IsDBNull(2) ? null : r.GetInt32(2),
-                r.IsDBNull(3) ? null : r.GetString(3));
+                r.IsDBNull(3) ? null : r.GetString(3),
+                r.IsDBNull(4) ? null : r.GetFieldValue<DateTimeOffset>(4));
         }
         catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.UndefinedTable or PostgresErrorCodes.UndefinedColumn)
         {
@@ -6985,7 +6983,32 @@ public sealed partial class MetaDatabase : IMetaDatabase
         }
     }
 
-    public (List<CompositeRankingDto> Entries, int TotalCount) GetCompositeRankings(int page = 1, int pageSize = 50) { using var conn = _ds.OpenConnection(); int total; using (var c = conn.CreateCommand()) { c.CommandText = "SELECT COUNT(*) FROM composite_rankings"; total = Convert.ToInt32(c.ExecuteScalar()); } using var cmd = conn.CreateCommand(); cmd.CommandText = "SELECT account_id, instruments_played, total_songs_played, composite_rating, composite_rank, guitar_adjusted_skill, guitar_skill_rank, bass_adjusted_skill, bass_skill_rank, drums_adjusted_skill, drums_skill_rank, vocals_adjusted_skill, vocals_skill_rank, pro_guitar_adjusted_skill, pro_guitar_skill_rank, pro_bass_adjusted_skill, pro_bass_skill_rank, pro_vocals_adjusted_skill, pro_vocals_skill_rank, pro_cymbals_adjusted_skill, pro_cymbals_skill_rank, pro_drums_adjusted_skill, pro_drums_skill_rank, composite_rating_weighted, composite_rank_weighted, composite_rating_fcrate, composite_rank_fcrate, composite_rating_totalscore, composite_rank_totalscore, composite_rating_maxscore, composite_rank_maxscore, computed_at FROM composite_rankings ORDER BY composite_rank ASC LIMIT @limit OFFSET @offset"; cmd.Parameters.AddWithValue("limit", pageSize); cmd.Parameters.AddWithValue("offset", (page - 1) * pageSize); var list = new List<CompositeRankingDto>(); using var r = cmd.ExecuteReader(); while (r.Read()) list.Add(ReadCompositeRanking(r)); return (list, total); }
+    public (List<CompositeRankingDto> Entries, int TotalCount) GetCompositeRankings(int page = 1, int pageSize = 50) =>
+        GetCompositeRankings("adjusted", page, pageSize);
+
+    /// <summary>Reads composite rankings ordered by the selected published metric.</summary>
+    public (List<CompositeRankingDto> Entries, int TotalCount) GetCompositeRankings(string rankBy, int page = 1, int pageSize = 50)
+    {
+        var rankColumn = (rankBy ?? "adjusted").ToLowerInvariant() switch
+        {
+            "weighted" => "composite_rank_weighted",
+            "fcrate" or "fc" or "fc_rate" => "composite_rank_fcrate",
+            "totalscore" or "total_score" => "composite_rank_totalscore",
+            "maxscore" or "max_score" => "composite_rank_maxscore",
+            _ => "composite_rank",
+        };
+        using var conn = _ds.OpenConnection();
+        int total;
+        using (var c = conn.CreateCommand()) { c.CommandText = "SELECT COUNT(*) FROM composite_rankings"; total = Convert.ToInt32(c.ExecuteScalar()); }
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT account_id, instruments_played, total_songs_played, composite_rating, composite_rank, guitar_adjusted_skill, guitar_skill_rank, bass_adjusted_skill, bass_skill_rank, drums_adjusted_skill, drums_skill_rank, vocals_adjusted_skill, vocals_skill_rank, pro_guitar_adjusted_skill, pro_guitar_skill_rank, pro_bass_adjusted_skill, pro_bass_skill_rank, pro_vocals_adjusted_skill, pro_vocals_skill_rank, pro_cymbals_adjusted_skill, pro_cymbals_skill_rank, pro_drums_adjusted_skill, pro_drums_skill_rank, composite_rating_weighted, composite_rank_weighted, composite_rating_fcrate, composite_rank_fcrate, composite_rating_totalscore, composite_rank_totalscore, composite_rating_maxscore, composite_rank_maxscore, computed_at FROM composite_rankings ORDER BY {rankColumn} ASC NULLS LAST, account_id ASC LIMIT @limit OFFSET @offset";
+        cmd.Parameters.AddWithValue("limit", pageSize);
+        cmd.Parameters.AddWithValue("offset", (page - 1) * pageSize);
+        var list = new List<CompositeRankingDto>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(ReadCompositeRanking(r));
+        return (list, total);
+    }
     public CompositeRankingDto? GetCompositeRanking(string accountId) { using var conn = _ds.OpenConnection(); using var cmd = conn.CreateCommand(); cmd.CommandText = "SELECT account_id, instruments_played, total_songs_played, composite_rating, composite_rank, guitar_adjusted_skill, guitar_skill_rank, bass_adjusted_skill, bass_skill_rank, drums_adjusted_skill, drums_skill_rank, vocals_adjusted_skill, vocals_skill_rank, pro_guitar_adjusted_skill, pro_guitar_skill_rank, pro_bass_adjusted_skill, pro_bass_skill_rank, pro_vocals_adjusted_skill, pro_vocals_skill_rank, pro_cymbals_adjusted_skill, pro_cymbals_skill_rank, pro_drums_adjusted_skill, pro_drums_skill_rank, composite_rating_weighted, composite_rank_weighted, composite_rating_fcrate, composite_rank_fcrate, composite_rating_totalscore, composite_rank_totalscore, composite_rating_maxscore, composite_rank_maxscore, computed_at FROM composite_rankings WHERE account_id = @accountId"; cmd.Parameters.AddWithValue("accountId", accountId); using var r = cmd.ExecuteReader(); return r.Read() ? ReadCompositeRanking(r) : null; }
 
     // ── Solo family rankings ────────────────────────────────────────
@@ -12946,6 +12969,12 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 Rank = reader.GetInt32(8),
                 Percentile = reader.IsDBNull(10) ? 0 : reader.GetDouble(10),
                 EndTime = reader.IsDBNull(11) ? null : reader.GetString(11),
+                OfflineAccuracyKnown = !reader.IsDBNull(3),
+                OfflineFullCombo = reader.IsDBNull(4) ? null : reader.GetBoolean(4),
+                OfflineStars = reader.IsDBNull(5) ? null : reader.GetInt32(5),
+                OfflineSeason = entrySeason,
+                OfflineDifficulty = reader.IsDBNull(6) ? null : reader.GetInt32(6),
+                OfflinePercentile = reader.IsDBNull(10) ? null : reader.GetDouble(10),
             });
         }
 

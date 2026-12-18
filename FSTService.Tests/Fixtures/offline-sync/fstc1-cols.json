@@ -1,0 +1,11 @@
+{
+  "offline-meta": {"key":"string[]","value":"string[]"},
+  "offline-dir": {
+    "acct": {"ord":"int[]","id":"string[]","name":"string[]","fold":"string[]"},
+    "band": {"ord":"int[]","id":"string[]","type":"int[]","teamKey":"string[]","name":"string[]","fold":"string[]","memberStart":"int[]","memberCount":"int[]","member":{"slot":"int[]","account":"int[]"}}
+  },
+  "offline-boards": {"songId":"string[]","reportedTotalEntries":"int[]","localEntries":"int[]","showTotals":"int[]","rawMaxScore":"int?[]","leewayRemovedAbove":"string?[]","leewayExact":"string?[]","rowStart":"int[]","rowCount":"int[]","row":{"account":"int[]","rank":"int[]","apiRank":"int?[]","score":"int[]","accuracy":"int[]","fl":"int[]","season":"int?[]","pct":"int?[]"}},
+  "offline-bandboards": {"songId":"string[]","reportedTotalEntries":"int[]","localEntries":"int[]","showTotals":"int[]","rowStart":"int[]","rowCount":"int[]","row":{"band":"int[]","rank":"int[]","score":"int[]","accuracy":"int[]","fl":"int[]","season":"int?[]","pct":"int?[]","memberStart":"int[]","memberCount":"int[]"},"member":{"slot":"int[]","account":"int[]","instrument":"int[]","score":"int[]","accuracy":"int[]","fl":"int[]","season":"int?[]"}},
+  "offline-rankings": {"scopeKind":"int[]","code":"string[]","metric":"int[]","totalRanked":"int[]","rowStart":"int[]","rowCount":"int[]","stat":{"subject":"int[]","rank":"int[]","score":"long?[]","pct":"int?[]","fc":"int?[]","played":"int?[]","payload":"string?[]"}},
+  "offline-profiles": {"scopeKind":"int[]","code":"string[]","metric":"int[]","totalRanked":"int[]","rowStart":"int[]","rowCount":"int[]","stat":{"subject":"int[]","rank":"int[]","score":"long?[]","pct":"int?[]","fc":"int?[]","played":"int?[]","payload":"string?[]"}}
+}

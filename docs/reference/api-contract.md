@@ -80,9 +80,9 @@ is not a requirement of operational-live `/api/songs` or `/api/paths`.
 
 ## Current surface
 
-The service maps 87 HTTP routes across 16 route-bearing endpoint files plus
+The service maps 88 HTTP routes across 16 route-bearing endpoint files plus
 `/api/ws`. Of those, 52 are `PublicationBound`.
-`/api/songs`, both path artifact routes, and the three versioned-sync routes
+`/api/songs`, both path artifact routes, and the versioned-sync routes
 are `OperationalLive`.
 
 | Group | Main responsibility |
@@ -141,10 +141,24 @@ response and the web merge.
 
 ### Versioned sync
 
+The optional offline global domains are gated by `Sync:Offline:Enabled`
+(default `false`) and `MinAppVersion`. Explicit domain selection supports 16
+domains and 384 characters. `GET /api/sync/offline/v1/{sha256}` is keyless,
+operational, and validates lowercase 64-hex SHA-256. It returns
+`application/vnd.fst.offline+gzip`, exact `Content-Length`, ETag, one-year
+immutable caching, `X-Content-Type-Options: nosniff`, `Accept-Ranges: none`,
+and no `Content-Encoding`; ranges return the full body. Invalid hashes return
+`400 {"status":"invalid_offline_shard"}`, missing blobs return `404`, and
+matching ETags return `304` after disposing the stream. The six offline
+manifest domains share `schemaVersion`, `status`, `reset`, `purge`,
+`publicationId`, `dirEpoch`, `position`, `minIntervalSec`, `retryAfterSec`,
+`shards`, and `removed`; nullable fields are explicitly serialized.
+`GET /api/sync/ws?v=2` adds offline positions, retaining v1's envelope.
+
 `GET /api/sync?appVersion=<version>[&cursor=<cursor>][&domains=<csv>]` is a
 public-rate-limited `OperationalLive` route. Invalid or missing app versions
 return `400 {"status":"invalid_app_version"}`. A supplied `domains` value
-accepts one to eight canonical lowercase identifiers and rejects empty,
+accepts one to sixteen canonical lowercase identifiers and rejects empty,
 malformed, or overlong input with
 `400 {"status":"invalid_sync_domains"}` and `Cache-Control: no-store`.
 Unknown valid IDs and IDs not eligible for the app version are omitted.

@@ -40,16 +40,17 @@ public sealed class ApiClientVersionMiddleware
                 StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments(
                 "/api/sync/artwork",
+                StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments(
+                "/api/sync/offline/v1",
                 StringComparison.OrdinalIgnoreCase))
         {
             await _next(context);
             return;
         }
 
-        var isSyncManifest = string.Equals(
-            path.Value,
-            "/api/sync",
-            StringComparison.OrdinalIgnoreCase);
+        var isSyncManifest = string.Equals(path.Value, "/api/sync", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(path.Value, "/api/sync/subjects", StringComparison.OrdinalIgnoreCase);
 
         if (context.Request.Query.TryGetValue(
                 AppVersionQueryParameter,

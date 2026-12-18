@@ -4,7 +4,8 @@ public sealed record PublicReadFreezeState(
     bool IsFrozen,
     DateTime? FrozenAt,
     long? ScrapeId,
-    string? Reason)
+    string? Reason,
+    DateTimeOffset? StateUpdatedAtUtc = null)
 {
     public const string PublicationCommitIntentReason = "publication-commit";
     public const string PublicationFailureIsolationPendingReason =

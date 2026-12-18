@@ -76,6 +76,30 @@ Frames are at most 1 KiB. Each connection has a one-frame drop-oldest queue and
 a ten-second send timeout. Incoming text or binary data closes with WebSocket
 policy violation.
 
+`Sync:Offline:Enabled` defaults to `false`. When enabled, six opt-in domains
+(`offline-meta`, `offline-dir`, `offline-boards`, `offline-bandboards`,
+`offline-rankings`, `offline-profiles`) expose `fstc/1` manifests. The global
+worker is the sole writer and owns hourly 24-hour post-supersession GC; API
+and frontend readers use a read-only blob store and atomic five-second
+watermark polling. The 24-hour profiles domain has its own publication;
+directory epochs govern ordinal and profile coherence. Profiles contain only
+subjects in the Top-N directory; published account and band rows outside that
+set cannot allocate ordinals. The global builder reads ranking denominators
+without backfilling the count cache. Solo/composite/family/combo rankings emit
+all five metrics; band rankings emit the four metrics supported by their
+published table. A valid zero percentile remains `0`; only missing or negative
+values are `null`. The commit transaction rechecks the pinned publication,
+freeze state and freeze timestamp immediately before commit. Cursors are `e<E>.<R>`
+and retain 96 revisions. The blob route is immutable and explicitly refuses
+ranges; it does not send `Content-Encoding`. The v2 WebSocket retains the v1
+envelope, adds offline positions and `offline-subjects`, uses a 4 KiB safe
+limit, and throttles standalone subject hints to 15 seconds. v1 remains
+artwork/songs only and uses an independent sequence counter.
+
+Configure an additional Cloudflare Cache Rule for extensionless
+`/api/sync/offline/v1/*` paths, respecting origin `Cache-Control`. The
+origin sends one-year immutable caching and `Accept-Ranges: none`.
+
 Connections are capped at 50,000 globally and 64 per IP by default; capacity
 rejections return `503` with `Retry-After: 60`. Publishers trail-debounce for
 two seconds with a ten-second maximum wait and observe replica state every

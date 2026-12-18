@@ -8,6 +8,10 @@ public interface ISyncDomainHandler
 {
     /// <summary>Builds the payload using the parsed client cursor.</summary>
     SyncDomainResponse CreateResponse(SyncCursor cursor);
+
+    /// <summary>Builds a response sharing state with all domains in this request.</summary>
+    SyncDomainResponse CreateResponse(SyncCursor cursor, SyncRequestState state) =>
+        CreateResponse(cursor);
 }
 
 /// <summary>Describes one versioned sync domain implementation.</summary>

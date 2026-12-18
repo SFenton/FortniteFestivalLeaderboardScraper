@@ -94,6 +94,22 @@ update_triggers:
 
 # Data storage
 
+Global offline sync owns `sync_offline_state`, `sync_offline_ordinal`,
+`sync_offline_manifest`, `sync_offline_ledger`, `sync_offline_blob`, and
+`sync_offline_watermark`. PostgreSQL publication IDs are `BIGINT`; the
+ledger epoch is seeded from positive seconds since 2023-11-14 to avoid
+2038 overflow. The ledger retains 96 revisions per domain and epoch. The
+full worker alone writes immutable `<DataDirectory>/sync/offline/v1/<sha[0:2]>/<sha>.bin`
+files, under a shared PostgreSQL GC lock through commit; hourly GC takes the
+exclusive lock and observes 24 hours after supersession. API/front-end roles
+are read-only. Readers take a single repeatable-read transaction for state,
+manifests, ledger and watermark; the builder uses isolated read-only
+published-scope sources and a separate commit data source. Ranking reads on
+the isolated source never backfill `account_ranking_stats`. The commit
+transaction locks and rechecks `scrape_publication_state` immediately before
+commit, so an intervening freeze, release or publication rollover rolls back
+the entire offline state and watermark advance.
+
 ## Authority
 
 PostgreSQL 17, accessed through Npgsql and parameterized SQL, is the service
