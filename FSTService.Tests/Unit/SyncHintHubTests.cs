@@ -8,6 +8,7 @@ using FSTService.Persistence;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
 using FSTService.Sync.Hints;
+using FSTService.Sync.Offline;
 using FSTService.Sync.Songs;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -480,12 +481,82 @@ public sealed class SyncHintHubTests
         }
     }
 
+    [Fact]
+    public async Task Frequent_signals_cannot_starve_subject_watermark_polling()
+    {
+        using var temp = new TemporaryDirectory();
+        var time = new ManualTimeProvider();
+        var artworkOptions = new ArtworkSyncOptions();
+        var songsOptions = new SongsSyncOptions();
+        var artwork = new ArtworkSyncStore(temp.Path, artworkOptions, NullLogger<ArtworkSyncStore>.Instance, time);
+        var songs = new SongsSyncStore(temp.Path, songsOptions, NullLogger<SongsSyncStore>.Instance, time);
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(new PublicationPointerState(null, null, null, null, null));
+        var context = new PublicationReadContextService(meta, (NpgsqlDataSource)null!, Options.Create(new FeatureOptions()));
+        var hub = new SyncHintHub(Options.Create(new SyncHintOptions()), NullLogger<SyncHintHub>.Instance);
+        var reader = Substitute.For<IOfflineSubjectWatermarkReader>();
+        var position = "s1.1";
+        var calls = 0;
+        var secondPoll = new TaskCompletionSource<DateTimeOffset>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thirdPoll = new TaskCompletionSource<DateTimeOffset>(TaskCreationOptions.RunContinuationsAsynchronously);
+        reader.GetSubjectPositionAsync(Arg.Any<CancellationToken>()).Returns(_ =>
+        {
+            var call = Interlocked.Increment(ref calls);
+            if (call == 2) secondPoll.TrySetResult(time.GetUtcNow());
+            if (call == 3) thirdPoll.TrySetResult(time.GetUtcNow());
+            return Task.FromResult<string?>(position);
+        });
+        using var publisher = new SyncHintPublisherService(hub, songs, artwork, Options.Create(artworkOptions),
+            Options.Create(songsOptions), Options.Create(new SyncHintOptions()), context, time, subjectWatermarks: reader);
+        var start = time.GetUtcNow();
+        await publisher.StartAsync(CancellationToken.None);
+        try
+        {
+            Assert.Equal(1, Volatile.Read(ref calls));
+            position = "s1.2";
+            for (var second = 1; second <= 5; second++)
+            {
+                publisher.Notify("songs");
+                time.Advance(TimeSpan.FromSeconds(1));
+                await Task.Delay(20);
+            }
+            Assert.Equal(start.AddSeconds(5), await secondPoll.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+            using (var hello = JsonDocument.Parse(publisher.CreateHelloFrame(2)))
+                Assert.Equal("s1.2", hello.RootElement.GetProperty("domains").GetProperty("offline-subjects").GetString());
+            for (var second = 6; second <= 10; second++)
+            {
+                publisher.Notify("songs");
+                time.Advance(TimeSpan.FromSeconds(1));
+                await Task.Delay(20);
+            }
+            Assert.Equal(start.AddSeconds(10), await thirdPoll.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+
+            // Backward wall-clock jump must not postpone monotonic watermark polling.
+            time.ShiftWallClock(TimeSpan.FromMinutes(-10));
+            var fourthPoll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            reader.GetSubjectPositionAsync(Arg.Any<CancellationToken>()).Returns(_ =>
+            {
+                if (Interlocked.Increment(ref calls) == 4) fourthPoll.TrySetResult();
+                return Task.FromResult<string?>("s1.3");
+            });
+            for (var second = 1; second <= 5; second++)
+            {
+                time.Advance(TimeSpan.FromSeconds(1));
+                await Task.Delay(20);
+            }
+            await fourthPoll.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        finally { await publisher.StopAsync(CancellationToken.None); }
+    }
+
     private sealed class ManualTimeProvider : TimeProvider
     {
         private readonly object _gate = new();
         private readonly List<ManualTimer> _timers = [];
         private DateTimeOffset _utcNow =
             new(2026, 12, 15, 12, 0, 0, TimeSpan.Zero);
+        private long _monotonicTicks =
+            new DateTimeOffset(2026, 12, 15, 12, 0, 0, TimeSpan.Zero).UtcTicks;
 
         public override DateTimeOffset GetUtcNow()
         {
@@ -496,7 +567,7 @@ public sealed class SyncHintHubTests
         public override long GetTimestamp()
         {
             lock (_gate)
-                return _utcNow.UtcTicks;
+                return _monotonicTicks;
         }
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
@@ -514,13 +585,20 @@ public sealed class SyncHintHubTests
             return timer;
         }
 
+        internal void ShiftWallClock(TimeSpan delta)
+        {
+            lock (_gate)
+                _utcNow += delta;
+        }
+
         internal void Advance(TimeSpan delta)
         {
             List<ManualTimer> due;
             lock (_gate)
             {
                 _utcNow += delta;
-                var now = _utcNow;
+                _monotonicTicks += delta.Ticks;
+                var now = _monotonicTicks;
                 due = _timers
                     .Where(t => t.IsDue(now))
                     .ToList();
@@ -537,7 +615,7 @@ public sealed class SyncHintHubTests
             private readonly ManualTimeProvider _owner;
             private readonly TimerCallback _callback;
             private readonly object? _state;
-            private DateTimeOffset? _dueAt;
+            private long? _dueAtTicks;
             private bool _disposed;
 
             internal ManualTimer(
@@ -550,10 +628,10 @@ public sealed class SyncHintHubTests
                 _state = state;
             }
 
-            internal bool IsDue(DateTimeOffset now) =>
-                !_disposed && _dueAt.HasValue && _dueAt.Value <= now;
+            internal bool IsDue(long nowTicks) =>
+                !_disposed && _dueAtTicks.HasValue && _dueAtTicks.Value <= nowTicks;
 
-            internal void MarkFired() => _dueAt = null;
+            internal void MarkFired() => _dueAtTicks = null;
 
             internal void Fire() => _callback(_state);
 
@@ -561,16 +639,16 @@ public sealed class SyncHintHubTests
             {
                 if (_disposed)
                     return false;
-                _dueAt = dueTime == Timeout.InfiniteTimeSpan
+                _dueAtTicks = dueTime == Timeout.InfiniteTimeSpan
                     ? null
-                    : _owner.GetUtcNow() + dueTime;
+                    : _owner.GetTimestamp() + dueTime.Ticks;
                 return true;
             }
 
             public void Dispose()
             {
                 _disposed = true;
-                _dueAt = null;
+                _dueAtTicks = null;
             }
 
             public ValueTask DisposeAsync()

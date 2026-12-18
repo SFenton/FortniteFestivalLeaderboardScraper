@@ -400,6 +400,7 @@ public sealed class ApiPublicationClassificationTests
         new(HttpMethods.Get, "/api/version"),
         new(HttpMethods.Get, "/api/songs"),
         new(HttpMethods.Get, "/api/sync"),
+        new(HttpMethods.Get, "/api/sync/subjects"),
         new(HttpMethods.Get, "/api/sync/artwork/{sha256}"),
         new(HttpMethods.Get, "/api/sync/offline/v1/{sha256}"),
         new(HttpMethods.Get, "/api/sync/ws"),

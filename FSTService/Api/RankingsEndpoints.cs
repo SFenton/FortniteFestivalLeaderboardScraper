@@ -286,44 +286,11 @@ public static partial class ApiEndpoints
             var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(httpContext, publicationCache);
             if (frozenMiss is not null) return frozenMiss;
 
-            var db = persistence.GetOrCreateInstrumentDb(instrument);
             _ = rankBy;
-            var ranking = db.GetAccountRanking(accountId);
-            if (ranking is null)
+            var payload = SubjectArtifactResponses.AccountRanking(persistence, metaDb, instrument, accountId, leeway);
+            if (payload is null)
                 return Results.NotFound(new { error = "Account not found in rankings for this instrument." });
-
-            var totalRanked = db.GetRankedAccountCount();
-
-            return Results.Ok(new
-            {
-                ranking.AccountId,
-                displayName = metaDb.GetDisplayName(accountId),
-                ranking.Instrument,
-                ranking.SongsPlayed,
-                ranking.TotalChartedSongs,
-                ranking.Coverage,
-                ranking.RawSkillRating,
-                ranking.AdjustedSkillRating,
-                ranking.AdjustedSkillRank,
-                ranking.WeightedRating,
-                ranking.WeightedRank,
-                ranking.FcRate,
-                ranking.FcRateRank,
-                ranking.TotalScore,
-                ranking.TotalScoreRank,
-                ranking.MaxScorePercent,
-                ranking.MaxScorePercentRank,
-                ranking.AvgAccuracy,
-                ranking.FullComboCount,
-                ranking.AvgStars,
-                ranking.BestRank,
-                ranking.AvgRank,
-                ranking.RawMaxScorePercent,
-                ranking.RawWeightedRating,
-                ranking.ComputedAt,
-                totalRankedAccounts = totalRanked,
-                leeway = leeway,
-            });
+            return Results.Ok(payload);
         })
         .WithTags("Rankings")
         .RequireRateLimiting("public");
@@ -405,10 +372,8 @@ public static partial class ApiEndpoints
             var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(httpContext, publicationCache);
             if (frozenMiss is not null) return frozenMiss;
 
-            var db = persistence.GetOrCreateInstrumentDb(instrument);
             _ = leeway;
-            var history = db.GetRankHistory(accountId, days ?? 30);
-            return Results.Ok(new { instrument, accountId, history });
+            return Results.Ok(SubjectArtifactResponses.RankHistory(persistence, instrument, accountId, days ?? 30));
         })
         .WithTags("Rankings")
         .RequireRateLimiting("public");
@@ -874,22 +839,7 @@ public static partial class ApiEndpoints
             var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(httpContext, publicationCache);
             if (frozenMiss is not null) return frozenMiss;
 
-            var history = metaDb.GetBandRankHistory(bandType, teamKey, comboValidation.ComboId, effectiveDays);
-            var freshness = metaDb.GetBandRankHistoryStatus(bandType, comboValidation.ComboId);
-
-            return Results.Ok(new
-            {
-                bandType,
-                teamKey,
-                comboId = comboValidation.ComboId,
-                days = effectiveDays,
-                history,
-                historyStatus = freshness.HistoryStatus,
-                currentRankingsComputedAt = freshness.CurrentRankingsComputedAt,
-                historyComputedThrough = freshness.HistoryComputedThrough,
-                historyJobUpdatedAt = freshness.HistoryJobUpdatedAt,
-                historyMessage = freshness.HistoryMessage,
-            });
+            return Results.Ok(SubjectArtifactResponses.BandRankHistory(metaDb, bandType, teamKey, comboValidation.ComboId, effectiveDays));
         })
         .WithTags("Rankings")
         .RequireRateLimiting("public");
@@ -918,36 +868,14 @@ public static partial class ApiEndpoints
             var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(httpContext, publicationCache);
             if (frozenMiss is not null) return frozenMiss;
 
-            var extremes = metaDb.GetBandSongPerformanceExtremes(
-                bandType,
-                teamKey,
-                comboValidation.ComboId,
-                effectiveLimit,
-                BandSongPerformanceReadMode.Published);
-            if (!extremes.IsAvailable)
+            var payload = SubjectArtifactResponses.BandExtremes(metaDb, bandType, teamKey, comboValidation.ComboId, effectiveLimit);
+            if (payload is null)
             {
                 httpContext.Response.Headers.CacheControl =
                     "no-store";
-                return Results.Ok(new
-                {
-                    bandType,
-                    teamKey,
-                    comboId = comboValidation.ComboId,
-                    limit = effectiveLimit,
-                    best = Array.Empty<object>(),
-                    worst = Array.Empty<object>(),
-                });
             }
-
-            return Results.Ok(new
-            {
-                bandType,
-                teamKey,
-                comboId = comboValidation.ComboId,
-                limit = effectiveLimit,
-                extremes.Best,
-                extremes.Worst,
-            });
+            return Results.Ok(payload ?? SubjectArtifactResponses.BandExtremesPayload(bandType, teamKey, comboValidation.ComboId, effectiveLimit,
+                new(false, [], [])));
         })
         .WithTags("Rankings")
         .RequireRateLimiting("public");
@@ -974,32 +902,13 @@ public static partial class ApiEndpoints
             var frozenMiss = CacheHelper.ServeUnavailableIfFrozen(httpContext, publicationCache);
             if (frozenMiss is not null) return frozenMiss;
 
-            var published = metaDb.GetPublishedBandSongPerformances(
-                bandType,
-                teamKey,
-                comboValidation.ComboId);
-            if (!published.IsAvailable)
+            var payload = SubjectArtifactResponses.BandSongRows(metaDb, bandType, teamKey, comboValidation.ComboId);
+            if (payload is null)
             {
                 httpContext.Response.Headers.CacheControl =
                     "no-store";
-                return Results.Ok(new
-                {
-                    bandType,
-                    teamKey,
-                    comboId = comboValidation.ComboId,
-                    count = 0,
-                    entries = Array.Empty<object>(),
-                });
             }
-
-            return Results.Ok(new
-            {
-                bandType,
-                teamKey,
-                comboId = comboValidation.ComboId,
-                count = published.Entries.Count,
-                entries = published.Entries,
-            });
+            return Results.Ok(payload ?? SubjectArtifactResponses.BandSongRowsPayload(bandType, teamKey, comboValidation.ComboId, new(false, [])));
         })
         .WithTags("Rankings")
         .RequireRateLimiting("public");
@@ -1032,53 +941,10 @@ public static partial class ApiEndpoints
 
             var publicReadState = publicReadGate.GetState();
             var usePublishedSnapshot = publicReadState.IsFrozen && string.Equals(publicReadState.Reason, "publish", StringComparison.OrdinalIgnoreCase);
-            var ranking = metaDb.GetBandTeamRanking(bandType, teamKey, comboValidation.ComboId, usePublishedSnapshot: usePublishedSnapshot);
-            if (ranking is null)
+            var payload = SubjectArtifactResponses.BandProfile(metaDb, persistence, bandType, teamKey, comboValidation.ComboId, metric, usePublishedSnapshot);
+            if (payload is null)
                 return Results.NotFound(new { error = "Team not found in this band ranking." });
-            ranking.Configurations.AddRange(persistence.GetBandConfigurations(bandType, teamKey));
-
-            var names = metaDb.GetDisplayNames(ranking.TeamMembers);
-
-            return Results.Ok(new
-            {
-                ranking.BandId,
-                bandType,
-                comboId = comboValidation.ComboId,
-                rankBy = metric,
-                ranking.TeamKey,
-                teamMembers = ranking.TeamMembers.Select(accountId => new
-                {
-                    accountId,
-                    displayName = names.GetValueOrDefault(accountId),
-                }).ToList(),
-                members = ranking.Members.Select(member => new
-                {
-                    member.AccountId,
-                    displayName = names.GetValueOrDefault(member.AccountId),
-                    member.Instruments,
-                }).ToList(),
-                configurations = MapBandConfigurations(ranking),
-                ranking.SongsPlayed,
-                ranking.TotalChartedSongs,
-                ranking.Coverage,
-                ranking.RawSkillRating,
-                ranking.AdjustedSkillRating,
-                ranking.AdjustedSkillRank,
-                ranking.WeightedRating,
-                ranking.WeightedRank,
-                ranking.FcRate,
-                ranking.FcRateRank,
-                ranking.TotalScore,
-                ranking.TotalScoreRank,
-                ranking.AvgAccuracy,
-                ranking.FullComboCount,
-                ranking.AvgStars,
-                ranking.BestRank,
-                ranking.AvgRank,
-                ranking.RawWeightedRating,
-                totalRankedTeams = ranking.TotalRankedTeams,
-                ranking.ComputedAt,
-            });
+            return Results.Ok(payload);
         })
         .WithTags("Rankings")
         .RequireRateLimiting("public");
@@ -1375,14 +1241,6 @@ public static partial class ApiEndpoints
         ranking.ComputedAt,
     };
 
-    private static List<object> MapBandConfigurations(BandTeamRankingDto ranking) => ranking.Configurations.Select(configuration => (object)new
-    {
-        configuration.RawInstrumentCombo,
-        configuration.ComboId,
-        configuration.Instruments,
-        configuration.AssignmentKey,
-        configuration.AppearanceCount,
-        configuration.MemberInstruments,
-    }).ToList();
+    private static List<object> MapBandConfigurations(BandTeamRankingDto ranking) => SubjectArtifactResponses.MapBandConfigurations(ranking);
 
 }

@@ -316,7 +316,10 @@ After startup the worker:
    advance while every child remains fail-closed.
 
 Background registration and band work is paused and drained at scrape
-boundaries so it cannot race publication-critical work.
+boundaries so it cannot race publication-critical work. Global offline sync,
+registered-subject builds and shared offline blob GC participate in the same
+background-quiescence fence; an active operation must exit before retention
+can observe quiescence.
 
 An external maintenance owner must not infer a stop boundary from retention
 cycle persistence: continuous-mode draining immediately precedes the next

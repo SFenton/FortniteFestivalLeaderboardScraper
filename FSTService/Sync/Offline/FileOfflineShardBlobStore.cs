@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using FSTService.Persistence;
 using FSTService.Sync.Offline.Format;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -16,21 +17,27 @@ public sealed class FileOfflineShardBlobStore : IOfflineShardBlobStore
     private static readonly Regex ShaPattern = new("^[0-9a-f]{64}$", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private readonly ConcurrentDictionary<string, (long Length, long Ticks)> _verified = new(StringComparer.Ordinal);
     private readonly OfflineShardBlobStoreMode _mode;
-    private readonly string _connection;
+    private readonly Func<NpgsqlConnection> _connection;
     private readonly ILogger<FileOfflineShardBlobStore> _log;
 
     public FileOfflineShardBlobStore(IOptions<ScraperOptions> options, NpgsqlDataSource source,
-        ILogger<FileOfflineShardBlobStore> log, OfflineShardBlobStoreMode mode = OfflineShardBlobStoreMode.ReadOnly)
-        : this(options.Value.DataDirectory, source.ConnectionString, log, mode) { }
+        ILogger<FileOfflineShardBlobStore> log, OfflineShardBlobStoreMode mode = OfflineShardBlobStoreMode.ReadOnly,
+        PostgresUnpooledConnectionFactory? unpooled = null)
+        : this(options.Value.DataDirectory, () => OfflineAdvisoryConnections.Create(source, unpooled), log, mode) { }
 
     public FileOfflineShardBlobStore(string dataDirectory, string connection, ILogger<FileOfflineShardBlobStore> log,
         OfflineShardBlobStoreMode mode = OfflineShardBlobStoreMode.ReadOnly)
+        : this(dataDirectory, () => OfflineAdvisoryConnections.FromConnectionString(connection), log, mode) { }
+
+    private FileOfflineShardBlobStore(string dataDirectory, Func<NpgsqlConnection> connection, ILogger<FileOfflineShardBlobStore> log,
+        OfflineShardBlobStoreMode mode)
     {
         Root = Path.Combine(Path.GetFullPath(dataDirectory), "sync", "offline", "v1");
         _connection = connection; _log = log; _mode = mode;
     }
 
     public string Root { get; }
+    internal NpgsqlConnection CreateLeaseConnection() => _connection();
     public static bool IsValidSha(string? sha) => sha is not null && ShaPattern.IsMatch(sha);
     private string PathFor(string sha) => Path.Combine(Root, sha[..2], sha + ".bin");
     private void RequireWriter()
@@ -53,7 +60,7 @@ public sealed class FileOfflineShardBlobStore : IOfflineShardBlobStore
 
     private async Task<IAsyncDisposable> AcquireLeaseAsync(bool shared, CancellationToken ct)
     {
-        var connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(_connection) { Pooling = false }.ConnectionString);
+        var connection = CreateLeaseConnection();
         try
         {
             await connection.OpenAsync(ct);

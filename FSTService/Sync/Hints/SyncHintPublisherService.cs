@@ -44,8 +44,10 @@ public sealed class SyncHintPublisherService
     private readonly OfflineSyncManifestCache? _offline;
     private readonly OfflineSyncOptions _offlineOptions;
     private readonly ILogger<SyncHintPublisherService>? _log;
+    private readonly IOfflineSubjectWatermarkReader? _subjectWatermarks;
+    private string? _cachedSubjectPosition;
     private long _v1Sequence, _v2Sequence;
-    private DateTimeOffset _lastSubjectsBroadcastUtc = DateTimeOffset.MinValue;
+    private long? _lastSubjectsBroadcastTimestamp;
     private bool _subjectsDirty;
 
     public SyncHintPublisherService(
@@ -60,7 +62,8 @@ public sealed class SyncHintPublisherService
         StartupInitializer? startup = null,
         OfflineSyncManifestCache? offline = null,
         IOptions<OfflineSyncOptions>? offlineOptions = null,
-        ILogger<SyncHintPublisherService>? log = null)
+        ILogger<SyncHintPublisherService>? log = null,
+        IOfflineSubjectWatermarkReader? subjectWatermarks = null)
     {
         _hub = hub;
         _songs = songs;
@@ -74,6 +77,7 @@ public sealed class SyncHintPublisherService
         _offline = offline;
         _offlineOptions = offlineOptions?.Value ?? new();
         _log = log;
+        _subjectWatermarks = subjectWatermarks;
     }
 
     public void Notify(string reason)
@@ -106,70 +110,77 @@ public sealed class SyncHintPublisherService
 
             _artwork.SnapshotChanged += OnArtworkSnapshotChanged;
             subscribed = true;
+            await RefreshSubjectWatermarkAsync(stoppingToken);
             var observerState = GetObserverState();
+            var nextObserverTimestamp = _timeProvider.GetTimestamp() + ToTimestampTicks(ObserverInterval);
+
+            async Task ObserveIfDueAsync(CancellationToken ct)
+            {
+                if (_timeProvider.GetTimestamp() < nextObserverTimestamp) return;
+                await RefreshSubjectWatermarkAsync(ct);
+                var nextState = GetObserverState();
+                foreach (var reason in CompareObserverState(observerState, nextState))
+                    AddPending(reason);
+                observerState = nextState;
+                nextObserverTimestamp = _timeProvider.GetTimestamp() + ToTimestampTicks(ObserverInterval);
+                if (!HasPending() && _subjectsDirty && IsSubjectsBroadcastReady())
+                    PublishChanged(["offline-subjects"]);
+            }
+
             while (!stoppingToken.IsCancellationRequested)
             {
-                using var waitCancellation =
-                    CancellationTokenSource
-                        .CreateLinkedTokenSource(stoppingToken);
-                var observer = Task.Delay(
-                    ObserverInterval,
-                    _timeProvider,
-                    waitCancellation.Token);
-                var waitSignal = _signals.Reader
-                    .WaitToReadAsync(waitCancellation.Token)
-                    .AsTask();
-                var completed =
-                    await Task.WhenAny(observer, waitSignal);
-                waitCancellation.Cancel();
-                if (completed == observer)
+                await ObserveIfDueAsync(stoppingToken);
+                if (!HasPending())
                 {
-                    try
+                    using var waitCancellation =
+                        CancellationTokenSource
+                            .CreateLinkedTokenSource(stoppingToken);
+                    var remainingTicks = nextObserverTimestamp - _timeProvider.GetTimestamp();
+                    var remaining = remainingTicks > 0 ? FromTimestampTicks(remainingTicks) : TimeSpan.Zero;
+                    var observer = Task.Delay(
+                        remaining,
+                        _timeProvider,
+                        waitCancellation.Token);
+                    var waitSignal = _signals.Reader
+                        .WaitToReadAsync(waitCancellation.Token)
+                        .AsTask();
+                    var completed =
+                        await Task.WhenAny(observer, waitSignal);
+                    waitCancellation.Cancel();
+                    if (completed == observer)
                     {
-                        await waitSignal;
-                    }
-                    catch (OperationCanceledException)
-                        when (!stoppingToken.IsCancellationRequested)
-                    {
-                    }
-
-                    var nextState = GetObserverState();
-                    foreach (var reason in
-                             CompareObserverState(
-                                 observerState,
-                                 nextState))
-                    {
-                        AddPending(reason);
-                    }
-
-                    observerState = nextState;
-                    if (!HasPending())
-                    {
-                        if (_subjectsDirty && _timeProvider.GetUtcNow() - _lastSubjectsBroadcastUtc >= TimeSpan.FromSeconds(15))
-                            PublishChanged(["offline-subjects"]);
+                        try
+                        {
+                            await waitSignal;
+                        }
+                        catch (OperationCanceledException)
+                            when (!stoppingToken.IsCancellationRequested)
+                        {
+                        }
                         continue;
                     }
-                }
-                else
-                {
-                    try
+                    else
                     {
-                        await observer;
-                    }
-                    catch (OperationCanceledException)
-                        when (!stoppingToken.IsCancellationRequested)
-                    {
-                    }
+                        try
+                        {
+                            await observer;
+                        }
+                        catch (OperationCanceledException)
+                            when (!stoppingToken.IsCancellationRequested)
+                        {
+                        }
 
-                    if (!await waitSignal)
-                        break;
-                    while (_signals.Reader.TryRead(out _))
-                    {
+                        if (!await waitSignal)
+                            break;
+                        while (_signals.Reader.TryRead(out _))
+                        {
+                        }
                     }
+                    await ObserveIfDueAsync(stoppingToken);
                 }
 
                 var changed = await CoalesceAsync(
-                    stoppingToken);
+                    stoppingToken, () => nextObserverTimestamp, ObserveIfDueAsync);
                 if (changed.Contains(
                         "publication",
                         StringComparer.Ordinal))
@@ -204,7 +215,9 @@ public sealed class SyncHintPublisherService
     }
 
     internal async Task<string[]> CoalesceAsync(
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<long>? observerDeadlineTimestamp = null,
+        Func<CancellationToken, Task>? observe = null)
     {
         var started = _timeProvider.GetTimestamp();
         var trailing = _timeProvider.GetTimestamp()
@@ -212,18 +225,27 @@ public sealed class SyncHintPublisherService
         var maximum = started + ToTimestampTicks(MaximumWait);
         while (true)
         {
+            if (observe is not null) await observe(cancellationToken);
             var now = _timeProvider.GetTimestamp();
             var remaining = Math.Min(trailing, maximum) - now;
             if (remaining <= 0)
                 return TakePending();
 
+            var delayTime = FromTimestampTicks(remaining);
+            if (observerDeadlineTimestamp is not null)
+            {
+                var observerRemainingTicks = observerDeadlineTimestamp() - now;
+                var observerRemaining = observerRemainingTicks > 0
+                    ? FromTimestampTicks(observerRemainingTicks)
+                    : TimeSpan.Zero;
+                if (observerRemaining < delayTime)
+                    delayTime = observerRemaining;
+            }
             using var waitCancellation =
                 CancellationTokenSource
                     .CreateLinkedTokenSource(cancellationToken);
             var delay = Task.Delay(
-                TimeSpan.FromSeconds(
-                    remaining
-                    / (double)_timeProvider.TimestampFrequency),
+                delayTime,
                 _timeProvider,
                 waitCancellation.Token);
             var waitSignal = _signals.Reader
@@ -242,7 +264,7 @@ public sealed class SyncHintPublisherService
                 {
                 }
 
-                return TakePending();
+                continue;
             }
 
             try
@@ -272,9 +294,8 @@ public sealed class SyncHintPublisherService
             _readContext.GetPointers().CurrentPublicationId;
         if (!publicationId.HasValue)
             return;
-        var deadline =
-            _timeProvider.GetUtcNow() + AlignmentWait;
-        while (_timeProvider.GetUtcNow() < deadline)
+        var started = _timeProvider.GetTimestamp();
+        while (_timeProvider.GetElapsedTime(started) < AlignmentWait)
         {
             var songs = _songs.GetView();
             if (songs?.PublicationId >= publicationId)
@@ -323,12 +344,11 @@ public sealed class SyncHintPublisherService
         var subjects = changed.Contains("offline-subjects", StringComparer.Ordinal) || _subjectsDirty;
         if (subjects) _subjectsDirty = true;
         var other = changed.Any(x => x != "offline-subjects");
-        var now = _timeProvider.GetUtcNow();
-        var canSubjects = other || now - _lastSubjectsBroadcastUtc >= TimeSpan.FromSeconds(15);
+        var canSubjects = other || IsSubjectsBroadcastReady();
         if (subjects && !canSubjects) return;
-        if (subjects && canSubjects) { _lastSubjectsBroadcastUtc = now; _subjectsDirty = false; }
+        if (subjects && canSubjects) { _lastSubjectsBroadcastTimestamp = _timeProvider.GetTimestamp(); _subjectsDirty = false; }
         if (subjects && !changed.Contains("offline-subjects",StringComparer.Ordinal)) changed=changed.Append("offline-subjects").ToArray();
-        if (!_offlineOptions.Enabled) changed=changed.Where(x=>!x.StartsWith("offline-",StringComparison.Ordinal)).ToArray();
+        if (!_offlineOptions.Enabled) changed=changed.Where(x=>x=="offline-subjects" || !x.StartsWith("offline-",StringComparison.Ordinal)).ToArray();
         if (changed.Length > 0)
         {
             var frame = SerializeFrame("sync_changed", changed, GetSpreadMs(), 2);
@@ -408,15 +428,24 @@ public sealed class SyncHintPublisherService
             }
         }
 
-        if (version == 2 && _offlineOptions.Enabled && _offline is not null)
+        if (version == 2)
         {
-            var snapshot = _offline.Current;
-            if (snapshot.State is not null && !snapshot.RefreshFailed)
+            var snapshot = _offline?.Current;
+            if (_offlineOptions.Enabled && snapshot is { State: not null, RefreshFailed: false })
                 foreach (var pair in snapshot.Manifests.Where(x => x.Value.Epoch == snapshot.State.LedgerEpoch))
                     result[pair.Key] = $"e{pair.Value.Epoch}.{pair.Value.Revision}";
-            if (snapshot.SubjectsPosition is not null) result["offline-subjects"] = snapshot.SubjectsPosition;
+            var subject = _subjectWatermarks is null ? snapshot?.SubjectsPosition : _cachedSubjectPosition ?? snapshot?.SubjectsPosition;
+            if (subject is not null) result["offline-subjects"] = subject;
         }
         return result;
+    }
+
+    private async Task RefreshSubjectWatermarkAsync(CancellationToken ct)
+    {
+        if (_subjectWatermarks is null) return;
+        try { _cachedSubjectPosition = await _subjectWatermarks.GetSubjectPositionAsync(ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception exception) { _log?.LogWarning(exception, "Subject sync watermark refresh failed."); }
     }
 
     private int GetSpreadMs()
@@ -439,7 +468,7 @@ public sealed class SyncHintPublisherService
                 ? $"{songs.Epoch}.{songs.Revision}"
                 : null,
             _offline?.Current.Manifests.ToDictionary(x => x.Key, x => $"{x.Value.Epoch}.{x.Value.Revision}", StringComparer.Ordinal) ?? new(StringComparer.Ordinal),
-            _offline?.Current.SubjectsPosition);
+            _subjectWatermarks is null ? _offline?.Current.SubjectsPosition : _cachedSubjectPosition);
 
     private static IEnumerable<string> CompareObserverState(
         ObserverState previous,
@@ -468,10 +497,17 @@ public sealed class SyncHintPublisherService
         if (previous.Subjects != next.Subjects && next.Subjects is not null) yield return "offline-subjects";
     }
 
+    private bool IsSubjectsBroadcastReady() =>
+        _lastSubjectsBroadcastTimestamp is not { } last
+        || _timeProvider.GetElapsedTime(last) >= TimeSpan.FromSeconds(15);
+
     private long ToTimestampTicks(TimeSpan duration) =>
         checked((long)(
             _timeProvider.TimestampFrequency
             * duration.TotalSeconds));
+
+    private TimeSpan FromTimestampTicks(long ticks) =>
+        TimeSpan.FromSeconds(ticks / (double)_timeProvider.TimestampFrequency);
 
     private sealed record ObserverState(
         long? PublicationId,

@@ -110,6 +110,16 @@ transaction locks and rechecks `scrape_publication_state` immediately before
 commit, so an intervening freeze, release or publication rollover rolls back
 the entire offline state and watermark advance.
 
+Subject sync adds `sync_offline_subject` (one ready manifest per registered
+player/band) and `sync_offline_subject_queue` (cross-process priority queue),
+and seeds `offline-subjects` in the shared watermark table. Publication IDs
+are `BIGINT`; subject positions use `s<epoch>.<revision>` and never directory
+epochs. Queue timestamps invalidate in-flight claims; subject cleanup deletes
+orphaned manifests and queues and bumps the watermark atomically only when a
+ready row was removed. The GC reference provider unions each live manifest's
+shard SHA. Subject blobs share the global store and 24-hour post-supersession
+grace; mandatory player/overall-band cache misses are deferrals, not commits.
+
 ## Authority
 
 PostgreSQL 17, accessed through Npgsql and parameterized SQL, is the service

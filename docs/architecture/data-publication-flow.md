@@ -316,7 +316,8 @@ read-serving health does not admit the next scrape or imply source readiness.
       still runnable, the FIFO remains intact and the scheduled scrape may
       proceed; no cycle is recorded. Once the durable drain is complete, or a
       terminal registration blocker exists, background work is paused and
-      quiesced exactly once for planning. Retryable planner results stay at the
+      quiesced exactly once for planning. Global offline sync, subject builds
+      and offline blob GC are part of that fence. Retryable planner results stay at the
       head. Non-runnable missing or terminal-error registration state persists
       as a blocked cycle instead of retrying forever, so the FIFO advances
       without producing candidates.

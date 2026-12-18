@@ -82,6 +82,12 @@ public sealed class MaxScoreMaintenanceLeaseLostException
     }
 }
 
+/// <summary>Blocks an offline materialization when a general publication freeze owns the fence.</summary>
+public sealed class PublicationFreezeBlockedException : InvalidOperationException
+{
+    public PublicationFreezeBlockedException() : base("Offline materialization is paused while publication reads are frozen.") { }
+}
+
 internal static class RegistrationMutationGate
 {
     public const long AdvisoryLockKey =
@@ -93,6 +99,15 @@ internal static class RegistrationMutationGate
            && exception.MessageText.StartsWith(
                "Registration mutation rejected ",
                StringComparison.Ordinal);
+
+    internal static void AssertPublicationNotFrozen(NpgsqlConnection connection, NpgsqlTransaction transaction)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandTimeout = 5;
+        command.CommandText = "SELECT public_reads_frozen FROM scrape_publication_state WHERE id = TRUE FOR SHARE";
+        if (command.ExecuteScalar() is true) throw new PublicationFreezeBlockedException();
+    }
 
     public static void AssertTransactionAllowed(
         NpgsqlConnection connection,

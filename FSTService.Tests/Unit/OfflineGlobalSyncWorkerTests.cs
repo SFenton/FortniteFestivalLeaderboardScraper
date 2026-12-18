@@ -1,11 +1,96 @@
 using FSTService.Persistence;
+using FSTService.Scraping;
 using FSTService.Sync.Offline;
 using FSTService.Sync.Offline.Format;
+using FSTService.Tests.Helpers;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Npgsql;
+using NSubstitute;
 
 namespace FSTService.Tests.Unit;
 
 public sealed class OfflineGlobalSyncWorkerTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Blob_gc_hosts_and_executes_once_for_both_global_settings(bool enabled)
+    {
+        Assert.True(OfflineSyncRole.RunsBlobGc(HostedWorkerMode.FullWorker, false));
+        Assert.False(OfflineSyncRole.RunsBlobGc(HostedWorkerMode.FullWorker, true));
+        Assert.False(OfflineSyncRole.RunsBlobGc(HostedWorkerMode.ApiOnly, false));
+        Assert.Equal(enabled, OfflineSyncRole.RunsWorker(HostedWorkerMode.FullWorker, false, enabled));
+        using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused");
+        var store = Substitute.For<IOfflineShardBlobStore>();
+        var references = Substitute.For<IOfflineBlobReferenceSource>();
+        var log = new TestLogger<OfflineBlobGcWorker>();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        using var gc = new OfflineBlobGcWorker(new OfflineSyncRepository(source), store, [references], new(),
+            Options.Create(new OfflineSyncOptions { Enabled = enabled }), log, clock);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(source);
+        services.AddSingleton(gc);
+        services.AddSingleton(StartupPublicationReadOnlyState.ForInitializedDatabase(false));
+        OfflineSyncRole.RegisterBlobGc(services, HostedWorkerMode.FullWorker, false);
+        using var provider = services.BuildServiceProvider();
+        Assert.Same(gc, Assert.Single(provider.GetServices<IHostedService>()));
+        var readOnly = new ServiceCollection();
+        OfflineSyncRole.RegisterBlobGc(readOnly, HostedWorkerMode.FullWorker, true);
+        Assert.Empty(readOnly);
+        await gc.StartAsync(CancellationToken.None);
+        try
+        {
+            await Task.Delay(50);
+            var entry = Assert.Single(log.Entries);
+            Assert.Equal(LogLevel.Warning, entry.Level);
+            Assert.IsType<InvalidOperationException>(entry.Exception);
+            Assert.Equal("Offline blob GC requires the file store.", entry.Exception.Message);
+            await references.DidNotReceive().GetReferencedSha256sAsync(Arg.Any<CancellationToken>());
+        }
+        finally { await gc.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task Blob_gc_pauses_at_quiescence_and_cancels_inflight_work_before_releasing_the_fence()
+    {
+        using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused");
+        var store = Substitute.For<IOfflineShardBlobStore>();
+        var background = new BackgroundWorkCoordinator();
+        using var gc = new OfflineBlobGcWorker(new OfflineSyncRepository(source), store, [], background,
+            Options.Create(new OfflineSyncOptions()), NullLogger<OfflineBlobGcWorker>.Instance);
+        background.RequestPauseForScrape();
+        await background.WaitForBackgroundQuiescenceAsync();
+        Assert.False(await gc.SweepAsync(CancellationToken.None, _ => throw new InvalidOperationException("paused")));
+        store.DidNotReceive().TryDelete(Arg.Any<string>());
+        background.ResumeAfterScrape();
+
+        var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = gc.SweepAsync(CancellationToken.None, async token =>
+        {
+            entered.TrySetResult(token);
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+            catch (OperationCanceledException) { await hold.Task; throw; }
+        });
+        var operationToken = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var quiescence = background.WaitForBackgroundQuiescenceAsync();
+        Assert.False(quiescence.IsCompleted);
+        background.RequestPauseForScrape();
+        Assert.True(operationToken.IsCancellationRequested);
+        Assert.False(quiescence.IsCompleted);
+        hold.SetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+        await quiescence.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.False(await gc.SweepAsync(CancellationToken.None, _ => throw new InvalidOperationException("paused")));
+        background.ResumeAfterScrape();
+        Assert.True(await gc.SweepAsync(CancellationToken.None, _ => Task.CompletedTask));
+    }
+
     [Fact]
     public void OfflineSync_worker_freeze_release_rollover_and_generation_invalidate_pinned_builds()
     {

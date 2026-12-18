@@ -24,4 +24,13 @@ internal static class OfflineSyncRole
 
     internal static bool RunsWorker(HostedWorkerMode mode,bool rolloutReadOnly,bool enabled) =>
         enabled && CanWrite(mode,rolloutReadOnly);
+
+    internal static bool RunsBlobGc(HostedWorkerMode mode,bool rolloutReadOnly) =>
+        CanWrite(mode,rolloutReadOnly);
+
+    internal static void RegisterBlobGc(IServiceCollection services, HostedWorkerMode mode, bool rolloutReadOnly)
+    {
+        if (RunsBlobGc(mode, rolloutReadOnly))
+            services.AddPublicationStartupGatedHostedService<OfflineBlobGcWorker>();
+    }
 }

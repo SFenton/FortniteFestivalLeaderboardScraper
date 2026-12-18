@@ -164,7 +164,7 @@ public sealed class OfflineSyncRepository(NpgsqlDataSource source) : IOfflineSub
             cmd.Parameters.AddWithValue("raw", blob.Shard.RawBytes); cmd.Parameters.AddWithValue("rows", blob.Shard.Rows);
             await cmd.ExecuteNonQueryAsync(ct);
         }
-        await using (var cmd = new NpgsqlCommand("UPDATE sync_offline_blob SET unreferenced_since=COALESCE(unreferenced_since,now()) WHERE domain LIKE 'offline-%' AND NOT (sha256=ANY(@live))", conn, tx))
+        await using (var cmd = new NpgsqlCommand("UPDATE sync_offline_blob SET unreferenced_since=COALESCE(unreferenced_since,now()) WHERE domain LIKE 'offline-%' AND domain <> 'offline-subjects' AND NOT (sha256=ANY(@live))", conn, tx))
         { cmd.Parameters.AddWithValue("live", all.Select(x => x.Shard.Sha256).Distinct().ToArray()); await cmd.ExecuteNonQueryAsync(ct); }
         await using (var cmd = new NpgsqlCommand(anyManifestUpdated
             ? """UPDATE sync_offline_state SET ledger_epoch=@e,dir_epoch=@dir,format_version=@f,last_build_publication_id=@p,last_build_fingerprint=@finger,dead_ordinal_ratio=@dead,profiles_publication_id=CASE WHEN @profiles THEN @p ELSE profiles_publication_id END,profiles_dir_epoch=CASE WHEN @profiles THEN @dir ELSE profiles_dir_epoch END,profiles_built_at=CASE WHEN @profiles THEN @built ELSE profiles_built_at END,updated_at=now() WHERE id; INSERT INTO sync_offline_watermark(key,epoch,revision,updated_at) VALUES('offline-global',@e,1,now()) ON CONFLICT(key) DO UPDATE SET epoch=excluded.epoch,revision=sync_offline_watermark.revision+1,updated_at=now()"""
@@ -248,6 +248,11 @@ public sealed class OfflineSyncRepository(NpgsqlDataSource source) : IOfflineSub
         await using var conn = await source.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
         await using (var cmd = new NpgsqlCommand("UPDATE sync_offline_blob SET unreferenced_since=NULL WHERE sha256=ANY(@live) AND unreferenced_since IS NOT NULL", conn, tx))
+        { cmd.Parameters.AddWithValue("live", live.ToArray()); await cmd.ExecuteNonQueryAsync(ct); }
+        await using (var cmd = new NpgsqlCommand("""
+            UPDATE sync_offline_blob SET unreferenced_since=COALESCE(unreferenced_since,now())
+            WHERE domain='offline-subjects' AND NOT (sha256=ANY(@live))
+            """, conn, tx))
         { cmd.Parameters.AddWithValue("live", live.ToArray()); await cmd.ExecuteNonQueryAsync(ct); }
         foreach (var file in files.Where(x => !live.Contains(x.Sha256) && x.Length is > 0 and <= 4_194_304))
         {

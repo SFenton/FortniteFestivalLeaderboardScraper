@@ -9,6 +9,7 @@ public sealed class SelectedProfileActivityMiddlewareTests
 {
     [Theory]
     [InlineData("/api/sync")]
+    [InlineData("/api/sync/subjects")]
     [InlineData("/api/sync/offline/v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
     [InlineData("/api/sync/ws?v=2")]
     public async Task All_three_valid_selected_header_shapes_never_write_on_sync(string path)

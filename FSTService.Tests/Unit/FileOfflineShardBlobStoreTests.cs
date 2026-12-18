@@ -1,11 +1,37 @@
 using FSTService.Sync.Offline;
+using FSTService.Persistence;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Npgsql;
 
 namespace FSTService.Tests.Unit;
 
 public sealed class FileOfflineShardBlobStoreTests
 {
+    [Fact]
+    public void Advisory_connections_retain_redacted_data_source_credentials_and_never_pool()
+    {
+        using var temp = new TemporaryDirectory();
+        using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused;Pooling=true;Password=private-test-value");
+        Assert.Null(new NpgsqlConnectionStringBuilder(source.ConnectionString).Password);
+        var writer = new FileOfflineShardBlobStore(Options.Create(new ScraperOptions { DataDirectory = temp.Path }), source,
+            NullLogger<FileOfflineShardBlobStore>.Instance, OfflineShardBlobStoreMode.Writer);
+        using var connection = writer.CreateLeaseConnection();
+        var settings = new NpgsqlConnectionStringBuilder(connection.ConnectionString);
+        Assert.False(settings.Pooling);
+        Assert.False(settings.Multiplexing);
+        Assert.Equal("private-test-value", settings.Password);
+        var fromFactory = new FileOfflineShardBlobStore(Options.Create(new ScraperOptions { DataDirectory = temp.Path }), source,
+            NullLogger<FileOfflineShardBlobStore>.Instance, OfflineShardBlobStoreMode.Writer,
+            new PostgresUnpooledConnectionFactory("Host=localhost;Database=unused;Password=private-test-value"));
+        using var configured = fromFactory.CreateLeaseConnection();
+        Assert.Equal("private-test-value", new NpgsqlConnectionStringBuilder(configured.ConnectionString).Password);
+        var raw = new FileOfflineShardBlobStore(temp.Path, "Host=localhost;Database=unused;Password=private-test-value",
+            NullLogger<FileOfflineShardBlobStore>.Instance, OfflineShardBlobStoreMode.Writer);
+        using var rawConnection = raw.CreateLeaseConnection();
+        Assert.Equal("private-test-value", new NpgsqlConnectionStringBuilder(rawConnection.ConnectionString).Password);
+    }
+
     [Fact]
     public async Task Writer_is_atomic_idempotent_and_readonly_rejects_mutations()
     {

@@ -4196,12 +4196,18 @@ public sealed class GlobalLeaderboardPersistence : IDisposable
         };
     }
 
-    public List<BandConfigurationDto> GetBandConfigurations(string bandType, string teamKey)
+    public List<BandConfigurationDto> GetBandConfigurations(string bandType, string teamKey, bool requirePublicationUnfrozen = false)
     {
         using var conn = _pgDataSource.OpenConnection();
-        EnsureBandTeamConfigurations(conn, bandType, teamKey);
+        EnsureBandTeamConfigurations(conn, bandType, teamKey, requirePublicationUnfrozen);
 
+        return ReadBandConfigurations(conn, null, bandType, teamKey);
+    }
+
+    private static List<BandConfigurationDto> ReadBandConfigurations(NpgsqlConnection conn, NpgsqlTransaction? tx, string bandType, string teamKey)
+    {
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = $"""
             SELECT instrument_combo, assignment_key, appearance_count, member_assignments_json::text
             FROM {BandLeaderboardPersistence.BandTeamConfigurationTable}
@@ -4231,20 +4237,33 @@ public sealed class GlobalLeaderboardPersistence : IDisposable
         return configurations;
     }
 
-    private void EnsureBandTeamConfigurations(NpgsqlConnection conn, string bandType, string teamKey)
+    private static void EnsureBandTeamConfigurations(NpgsqlConnection conn, string bandType, string teamKey, bool requirePublicationUnfrozen)
+    {
+        if (requirePublicationUnfrozen)
+        {
+            using var tx = conn.BeginTransaction();
+            RegistrationMutationGate.AssertPublicationNotFrozen(conn, tx);
+            if (!BandTeamConfigurationsExist(conn, tx, bandType, teamKey))
+                BandLeaderboardPersistence.RebuildBandTeamConfigurationsForTeams(conn, tx, bandType, [teamKey]);
+            tx.Commit();
+            return;
+        }
+        if (BandTeamConfigurationsExist(conn, null, bandType, teamKey)) return;
+        using var liveTx = conn.BeginTransaction();
+        BandLeaderboardPersistence.RebuildBandTeamConfigurationsForTeams(conn, liveTx, bandType, [teamKey]);
+        liveTx.Commit();
+    }
+
+    private static bool BandTeamConfigurationsExist(NpgsqlConnection conn, NpgsqlTransaction? tx, string bandType, string teamKey)
     {
         using (var existsCmd = conn.CreateCommand())
         {
+            existsCmd.Transaction = tx;
             existsCmd.CommandText = $"SELECT EXISTS(SELECT 1 FROM {BandLeaderboardPersistence.BandTeamConfigurationTable} WHERE band_type = @bandType AND team_key = @teamKey)";
             existsCmd.Parameters.AddWithValue("bandType", bandType);
             existsCmd.Parameters.AddWithValue("teamKey", teamKey);
-            if (Convert.ToBoolean(existsCmd.ExecuteScalar()))
-                return;
+            return Convert.ToBoolean(existsCmd.ExecuteScalar());
         }
-
-        using var tx = conn.BeginTransaction();
-        BandLeaderboardPersistence.RebuildBandTeamConfigurationsForTeams(conn, tx, bandType, [teamKey]);
-        tx.Commit();
     }
 
     private PlayerBandGroupDto GetPlayerBandProjectionGroup(NpgsqlConnection conn, string accountId, string? bandTypeFilter, int previewCount)

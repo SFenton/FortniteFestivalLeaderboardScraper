@@ -483,6 +483,7 @@ public interface IMetaDatabase : IDisposable
     BandRankHistoryStatusDto GetBandRankHistoryStatus(string bandType, string? comboId = null);
     (List<BandTeamRankingDto> Entries, int TotalTeams) GetBandTeamRankings(string bandType, string? comboId = null, string rankBy = "adjusted", int page = 1, int pageSize = 50, bool usePublishedSnapshot = false);
     BandTeamRankingDto? GetBandTeamRanking(string bandType, string teamKey, string? comboId = null, bool usePublishedSnapshot = false);
+    IReadOnlyList<string> GetBandTeamScopeCombos(string bandType, string teamKey);
     BandTeamRankingDto? GetBandTeamRankingForAccount(string bandType, string accountId, string? comboId = null, string rankBy = "adjusted", bool usePublishedSnapshot = false);
     List<BandRankHistoryDto> GetBandRankHistory(string bandType, string teamKey, string? comboId = null, int days = 30);
     BandRankHistoryDailyWriteResult WriteBandRankHistoryCompactDaily(string bandType, long scrapeId, DateOnly snapshotDate, int commandTimeoutSeconds = 0, CancellationToken ct = default);

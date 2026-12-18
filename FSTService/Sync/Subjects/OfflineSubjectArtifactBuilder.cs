@@ -1,0 +1,140 @@
+using System.Text;
+using System.Text.Json;
+using FSTService.Api;
+using FSTService.Persistence;
+using FSTService.Scraping;
+using FSTService.Sync.Offline;
+using Microsoft.AspNetCore.Http.Json;
+using Microsoft.Extensions.Options;
+using Npgsql;
+
+namespace FSTService.Sync.Subjects;
+
+/// <summary>Builds publication-pinned subject artifacts outside the commit transaction.</summary>
+public sealed class OfflineSubjectArtifactBuilder(NpgsqlDataSource source, IMetaDatabase meta, GlobalLeaderboardPersistence persistence,
+    IOptions<JsonOptions> json, PublicReadGateService gate)
+{
+    public sealed record Artifact(string Key, byte[] Json, int Rows);
+    public sealed record BuildResult(string Status, long? Publication, Artifact[] Artifacts, DateTimeOffset? StartFreeze = null);
+    public const string Built = "built", NotRegistered = "not_registered", SourceNotPublished = "source_not_published", PointerMoved = "pointer_moved";
+
+    internal bool IsPublicationCurrent(long publication) =>
+        !gate.IsFrozen && meta.GetPublicationPointerState().CurrentPublicationId == publication && !meta.GetPublicReadFreezeState().IsFrozen;
+
+    private bool StillPinned(long publication, DateTimeOffset? startFreeze)
+    {
+        var freeze = meta.GetPublicReadFreezeState();
+        return !gate.IsFrozen && !freeze.IsFrozen && freeze.StateUpdatedAtUtc == startFreeze
+            && meta.GetPublicationPointerState().CurrentPublicationId == publication;
+    }
+
+    public BuildResult Build(OfflineSubjectKey subject, CancellationToken ct)
+    {
+        if (gate.IsFrozen) return new(PointerMoved, null, []);
+        var publication = meta.GetPublicationPointerState().CurrentPublicationId;
+        var startFreeze = meta.GetPublicReadFreezeState();
+        if (startFreeze.IsFrozen || !publication.HasValue) return new(PointerMoved, null, []);
+        var pin = publication.Value;
+        var artifacts = new List<Artifact>();
+        if (subject.Kind == 0)
+        {
+            if (!meta.IsAccountRegistered(subject.Id)) return new(NotRegistered, pin, [], startFreeze.StateUpdatedAtUtc);
+            var player = meta.GetCachedResponse(pin, $"player:{subject.Id}:::");
+            if (player is null) return new(StillPinned(pin, startFreeze.StateUpdatedAtUtc) ? SourceNotPublished : PointerMoved, pin, [], startFreeze.StateUpdatedAtUtc);
+            var scores = PlayerScoresFstcEncoder.Encode(player.Value.Json, pin, json.Value.SerializerOptions);
+            artifacts.Add(new("p.scores", scores.Json, scores.Rows));
+            var rankings = new Dictionary<string, object>();
+            var histories = new Dictionary<string, object>();
+            var rivals = new Dictionary<string, Dictionary<string, JsonElement>>();
+            foreach (var instrument in ComboIds.CanonicalOrder)
+            {
+                ct.ThrowIfCancellationRequested();
+                var ranking = SubjectArtifactResponses.AccountRanking(persistence, meta, instrument, subject.Id);
+                if (ranking is not null) rankings[instrument] = ranking;
+                histories[instrument] = SubjectArtifactResponses.RankHistory(persistence, instrument, subject.Id);
+                var methods = new Dictionary<string, JsonElement>();
+                foreach (var method in LeaderboardRivalsCalculator.RankMethods)
+                {
+                    var cached = meta.GetCachedResponse(pin, $"lb-rivals:{subject.Id}:{instrument}:{method}");
+                    if (cached is not null) methods[method] = Raw(cached.Value.Json);
+                }
+                if (methods.Count > 0) rivals[instrument] = methods;
+            }
+            Add(artifacts, "p.rankings", new { instruments = rankings }, pin);
+            Add(artifacts, "p.rank_history", new { days = 30, instruments = histories }, pin);
+            var history = meta.GetCachedResponse(pin, $"history:v2:{subject.Id}");
+            if (history is not null) Add(artifacts, "p.score_history", Raw(history.Value.Json), pin);
+            var groups = new Dictionary<string, object>();
+            foreach (var group in new[] { "all", "duos", "trios", "quads" })
+                groups[group] = persistence.GetPlayerBandsList(subject.Id, group, 1, null);
+            Add(artifacts, "p.bands", new { groups }, pin);
+            var all = meta.GetCachedResponse(pin, $"rivals-all:{subject.Id}");
+            if (all is not null) Add(artifacts, "p.rivals_all", Raw(all.Value.Json), pin);
+            if (rivals.Count > 0) Add(artifacts, "p.rivals_lb", new { instruments = rivals }, pin);
+        }
+        else
+        {
+            var band = ResolveBand(subject.Id);
+            if (band is null) return new(NotRegistered, pin, [], startFreeze.StateUpdatedAtUtc);
+            var (bandType, teamKey) = band.Value;
+            var scopes = new[] { "" }.Concat(meta.GetBandTeamScopeCombos(bandType, teamKey)).Distinct(StringComparer.Ordinal).ToArray();
+            var profiles = new Dictionary<string, object>();
+            var rows = new Dictionary<string, object>();
+            var histories = new Dictionary<string, object>();
+            var extremes = new Dictionary<string, object>();
+            foreach (var scope in scopes)
+            {
+                ct.ThrowIfCancellationRequested();
+                var combo = scope == "" ? null : scope;
+                if (gate.IsFrozen) return new(PointerMoved, pin, [], startFreeze.StateUpdatedAtUtc);
+                object? profile;
+                try { profile = SubjectArtifactResponses.BandProfile(meta, persistence, bandType, teamKey, combo, requirePublicationUnfrozen: true); }
+                catch (PublicationFreezeBlockedException) { return new(PointerMoved, pin, [], startFreeze.StateUpdatedAtUtc); }
+                if (profile is not null) profiles[scope] = profile;
+                var songRows = SubjectArtifactResponses.BandSongRows(meta, bandType, teamKey, combo);
+                if (songRows is not null) rows[scope] = songRows;
+                else if (scope == "") return new(StillPinned(pin, startFreeze.StateUpdatedAtUtc) ? SourceNotPublished : PointerMoved, pin, [], startFreeze.StateUpdatedAtUtc);
+                histories[scope] = SubjectArtifactResponses.BandRankHistory(meta, bandType, teamKey, combo);
+                var bestWorst = SubjectArtifactResponses.BandExtremes(meta, bandType, teamKey, combo);
+                if (bestWorst is not null) extremes[scope] = bestWorst;
+            }
+            if (profiles.Count > 0) Add(artifacts, "b.profile", new { bandType, teamKey, scopes = profiles }, pin);
+            Add(artifacts, "b.song_rows", new { bandType, teamKey, scopes = rows }, pin);
+            Add(artifacts, "b.rank_history", new { days = 30, bandType, teamKey, scopes = histories }, pin);
+            if (extremes.Count > 0) Add(artifacts, "b.extremes", new { limit = 5, bandType, teamKey, scopes = extremes }, pin);
+        }
+        if (!StillPinned(pin, startFreeze.StateUpdatedAtUtc)) return new(PointerMoved, pin, [], startFreeze.StateUpdatedAtUtc);
+        return new(Built, pin, artifacts.ToArray(), startFreeze.StateUpdatedAtUtc);
+    }
+
+    private (string, string)? ResolveBand(string id)
+    {
+        using var conn = source.OpenConnection();
+        using var cmd = new NpgsqlCommand("SELECT band_type,team_key FROM registered_bands WHERE band_id=@id LIMIT 1", conn);
+        cmd.Parameters.AddWithValue("id", id);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        var bandType = reader.GetString(0); var teamKey = reader.GetString(1);
+        if (BandIdentity.CreateBandId(bandType, teamKey) != id) throw new InvalidDataException($"Registered band ID mismatch: {id}");
+        return (bandType, teamKey);
+    }
+
+    private static JsonElement Raw(byte[] value) => JsonSerializer.Deserialize<JsonElement>(value);
+    internal static byte[] SerializeArtifact(string key, object body, long publication, JsonSerializerOptions options)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Encoder = options.Encoder }))
+        {
+            writer.WriteStartObject(); writer.WriteString("fmt", "fstc/1"); writer.WriteString("domain", "offline-subjects");
+            writer.WriteString("shard", key); writer.WriteNumber("pub", publication); writer.WriteNull("dirEpoch");
+            writer.WritePropertyName("doc");
+            if (body is JsonElement raw) writer.WriteRawValue(raw.GetRawText(), skipInputValidation: true);
+            else JsonSerializer.Serialize(writer, body, options);
+            writer.WriteEndObject();
+        }
+        return stream.ToArray();
+    }
+
+    private void Add(List<Artifact> artifacts, string key, object body, long publication) =>
+        artifacts.Add(new(key, SerializeArtifact(key, body, publication, json.Value.SerializerOptions), 1));
+}

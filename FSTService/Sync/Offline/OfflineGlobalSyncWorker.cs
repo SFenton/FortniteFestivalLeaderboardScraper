@@ -5,7 +5,7 @@ using Microsoft.Extensions.Options;
 
 namespace FSTService.Sync.Offline;
 
-/// <summary>Full-worker publication builder and shared hourly 24-hour blob GC.</summary>
+/// <summary>Full-worker publication builder for the enabled global offline domains.</summary>
 public sealed class OfflineGlobalSyncWorker(IMetaDatabase meta, OfflineSyncRepository repository, OfflineGlobalSyncBuilder builder,
     IOfflineShardBlobStore store, IEnumerable<IOfflineBlobReferenceSource> references, BackgroundWorkCoordinator background,
     IOptions<OfflineSyncOptions> options, ILogger<OfflineGlobalSyncWorker> log, TimeProvider? time = null)
@@ -19,7 +19,7 @@ public sealed class OfflineGlobalSyncWorker(IMetaDatabase meta, OfflineSyncRepos
         current==pinned && !freeze.IsFrozen && freeze.StateUpdatedAtUtc==start && generation==dirtyGeneration;
 
     internal static bool IsCorruptOrphan(OfflineBlobFile file,IReadOnlySet<string> live) =>
-        !live.Contains(file.Sha256) && (file.Length<=0 || file.Length>Format.OfflineSyncLimits.MaxWireBytes);
+        OfflineBlobGcWorker.IsCorruptOrphan(file,live);
 
     internal static DateTimeOffset? ComputeNextProfilesDue(DateTimeOffset? profilesBuiltAt, DateTimeOffset now, TimeSpan interval, bool rebuiltProfiles) =>
         rebuiltProfiles ? now + interval : (profilesBuiltAt.HasValue ? profilesBuiltAt.Value + interval : now);
@@ -29,7 +29,7 @@ public sealed class OfflineGlobalSyncWorker(IMetaDatabase meta, OfflineSyncRepos
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var clock=time??TimeProvider.System; var nextGc=DateTimeOffset.MinValue; var nextReconcile=DateTimeOffset.MinValue;
+        var clock=time??TimeProvider.System; var nextReconcile=DateTimeOffset.MinValue;
         DateTimeOffset? nextProfilesDue=null;
         DateTimeOffset? priorFreeze=null; var priorFrozen=false; long? priorPublication=null;
         while(!stoppingToken.IsCancellationRequested)
@@ -44,10 +44,6 @@ public sealed class OfflineGlobalSyncWorker(IMetaDatabase meta, OfflineSyncRepos
                 if(changed) Request("publication-or-freeze");
                 if(now>=nextReconcile) { Request("reconcile"); nextReconcile=now+options.Value.ReconcileInterval; }
                 if(IsProfilesRefreshDue(nextProfilesDue,now)) { Request("profiles-due"); nextProfilesDue=null; }
-                if(now>=nextGc)
-                {
-                    await SweepAsync(stoppingToken); nextGc=now+TimeSpan.FromHours(1);
-                }
                 if(!freeze.IsFrozen && pointer.CurrentPublicationId.HasValue && _signals.Reader.TryRead(out _))
                 {
                     if(!background.TryBeginBackgroundOperation(out var operation)) { Request("paused"); }
@@ -83,17 +79,10 @@ public sealed class OfflineGlobalSyncWorker(IMetaDatabase meta, OfflineSyncRepos
 
     internal async Task SweepAsync(CancellationToken ct)
     {
-        if(store is not FileOfflineShardBlobStore file) throw new InvalidOperationException("Global offline GC requires the file store.");
-        await using var lease=await file.AcquireExclusiveGcLeaseAsync(ct);
-        var live=new HashSet<string>(StringComparer.Ordinal);
-        foreach(var reference in references) live.UnionWith(await reference.GetReferencedSha256sAsync(ct));
-        var files=new List<OfflineBlobFile>();
-        await foreach(var item in store.EnumerateAsync(ct)) files.Add(item);
-        foreach(var item in files.Where(x=>IsCorruptOrphan(x,live)))
-        { log.LogWarning("Deleting corrupt orphan offline shard {Sha}.",item.Sha256); store.TryDelete(item.Sha256); await repository.DeleteBlobRowAsync(item.Sha256,ct); }
-        await repository.SweepAsync(live,files,options.Value.BlobGracePeriod,ct);
-        foreach(var sha in await repository.ExpiredAsync(live,options.Value.BlobGracePeriod,ct))
-        { store.TryDelete(sha); await repository.DeleteBlobRowAsync(sha,ct); }
-        store.SweepStaleTempFiles(TimeSpan.FromHours(1));
+        ct.ThrowIfCancellationRequested();
+        if (!background.TryBeginBackgroundOperation(out var operation)) return;
+        using (operation)
+        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, background.BackgroundToken))
+            await OfflineBlobGcWorker.SweepAsync(repository,store,references,options.Value.BlobGracePeriod,log,linked.Token);
     }
 }

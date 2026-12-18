@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using FortniteFestival.Core.Persistence;
 using FSTService.Scraping;
+using FSTService.Sync.Subjects;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using NpgsqlTypes;
@@ -4165,19 +4166,26 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 RandomNumberGenerator.GetBytes(32))
             .ToLowerInvariant();
 
-    public bool IsAccountRegistered(string accountId) { using var conn = _ds.OpenConnection(); using var cmd = conn.CreateCommand(); cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM registered_users WHERE account_id = @accountId)"; cmd.Parameters.AddWithValue("accountId", accountId); return Convert.ToBoolean(cmd.ExecuteScalar() ?? false); }
+    public bool IsAccountRegistered(string accountId) { using var conn = _ds.OpenConnection(); using var cmd = conn.CreateCommand(); cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM registered_users WHERE account_id = @accountId)"; cmd.Parameters.AddWithValue("accountId", OfflineSubjectKey.Normalize(accountId)); return Convert.ToBoolean(cmd.ExecuteScalar() ?? false); }
     public bool RegisterUser(string deviceId, string accountId)
     {
+        accountId = OfflineSubjectKey.Normalize(accountId);
         using var conn = _ds.OpenConnection();
+        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = "INSERT INTO registered_users (device_id, account_id, registered_at, last_activity_at) VALUES (@deviceId, @accountId, @now, @now) ON CONFLICT DO NOTHING";
         cmd.Parameters.AddWithValue("deviceId", deviceId);
         cmd.Parameters.AddWithValue("accountId", accountId);
         cmd.Parameters.AddWithValue("now", DateTime.UtcNow);
-        return cmd.ExecuteNonQuery() > 0;
+        var inserted = cmd.ExecuteNonQuery() > 0;
+        if (inserted) OfflineSubjectSql.Enqueue(conn, tx, 0, [0], [accountId]);
+        tx.Commit();
+        return inserted;
     }
     public bool UnregisterUser(string deviceId, string accountId)
     {
+        accountId = OfflineSubjectKey.Normalize(accountId);
         using var conn = _ds.OpenConnection();
         using var tx = conn.BeginTransaction();
         using var delCmd = conn.CreateCommand();
@@ -4203,6 +4211,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 { using var c = conn.CreateCommand(); c.Transaction = tx; c.CommandText = $"DELETE FROM {t} WHERE user_id = @id"; c.Parameters.AddWithValue("id", accountId); c.ExecuteNonQuery(); }
             }
         }
+        OfflineSubjectSql.CleanupUnregistered(conn, tx, [accountId]);
         tx.Commit();
         return removed;
     }
@@ -4213,7 +4222,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE registered_users SET last_activity_at = @now WHERE device_id = @deviceId AND account_id = @accountId";
         cmd.Parameters.AddWithValue("deviceId", WebTrackerDeviceId);
-        cmd.Parameters.AddWithValue("accountId", accountId);
+        cmd.Parameters.AddWithValue("accountId", OfflineSubjectKey.Normalize(accountId));
         cmd.Parameters.AddWithValue("now", DateTime.UtcNow);
         cmd.ExecuteNonQuery();
     }
@@ -4233,12 +4242,15 @@ public sealed partial class MetaDatabase : IMetaDatabase
         }
 
         using var conn = _ds.OpenConnection();
-        var memberAccountIds = GetBandMemberAccountIds(conn, normalizedBandType, normalizedTeamKey);
+        var memberAccountIds = GetBandMemberAccountIds(conn, normalizedBandType, normalizedTeamKey)
+            .Select(OfflineSubjectKey.Normalize).Distinct(StringComparer.Ordinal).ToList();
         if (memberAccountIds.Count == 0)
             return new SelectedBandRegistrationResult(false, canonicalBandId, []);
 
         using var tx = conn.BeginTransaction();
         var now = DateTime.UtcNow;
+        var newKinds = new List<short>();
+        var newIds = new List<string>();
 
         using (var bandCmd = conn.CreateCommand())
         {
@@ -4250,13 +4262,15 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 DO UPDATE SET band_id = EXCLUDED.band_id,
                               last_activity_at = EXCLUDED.last_activity_at,
                               last_member_sync_at = EXCLUDED.last_member_sync_at
+                RETURNING band_id,(xmax=0)
                 """;
             bandCmd.Parameters.AddWithValue("sourceId", WebBandTrackerDeviceId);
             bandCmd.Parameters.AddWithValue("bandType", normalizedBandType);
             bandCmd.Parameters.AddWithValue("teamKey", normalizedTeamKey);
             bandCmd.Parameters.AddWithValue("bandId", canonicalBandId);
             bandCmd.Parameters.AddWithValue("now", now);
-            bandCmd.ExecuteNonQuery();
+            using var reader = bandCmd.ExecuteReader();
+            if (reader.Read() && reader.GetBoolean(1)) { newKinds.Add(1); newIds.Add(reader.GetString(0)); }
         }
 
         if (TableExists(conn, tx, BandIdentityPersistence.TableName))
@@ -4292,6 +4306,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 CROSS JOIN unnest(@deviceIds::text[]) AS selected_device(device_id)
                 ON CONFLICT (device_id, account_id)
                 DO UPDATE SET last_activity_at = EXCLUDED.last_activity_at
+                RETURNING account_id,(xmax=0)
                 """;
             membersCmd.Parameters.Add("deviceIds", NpgsqlDbType.Array | NpgsqlDbType.Text).Value = new[]
             {
@@ -4300,7 +4315,8 @@ public sealed partial class MetaDatabase : IMetaDatabase
             };
             membersCmd.Parameters.AddWithValue("now", now);
             membersCmd.Parameters.Add("memberAccountIds", NpgsqlDbType.Array | NpgsqlDbType.Text).Value = memberAccountIds.ToArray();
-            membersCmd.ExecuteNonQuery();
+            using var reader = membersCmd.ExecuteReader();
+            while (reader.Read()) if (reader.GetBoolean(1)) { newKinds.Add(0); newIds.Add(reader.GetString(0)); }
         }
 
         using (var backfillCmd = conn.CreateCommand())
@@ -4339,6 +4355,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
             processingCmd.ExecuteNonQuery();
         }
 
+        OfflineSubjectSql.Enqueue(conn, tx, 0, newKinds, newIds);
         tx.Commit();
         return new SelectedBandRegistrationResult(true, canonicalBandId, memberAccountIds);
     }
@@ -4352,7 +4369,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
 
         var normalizedAccountIds = accountIds
             .Where(static accountId => !string.IsNullOrWhiteSpace(accountId))
-            .Select(static accountId => accountId.Trim())
+            .Select(static accountId => OfflineSubjectKey.Normalize(accountId.Trim()))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         if (normalizedAccountIds.Length == 0)
@@ -4406,6 +4423,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
         using var tx = conn.BeginTransaction();
         var now = DateTime.UtcNow;
         var registered = 0;
+        var newIds = new List<string>();
 
         foreach (var (bandType, teamKey) in knownBands)
         {
@@ -4422,13 +4440,15 @@ public sealed partial class MetaDatabase : IMetaDatabase
                     DO UPDATE SET band_id = EXCLUDED.band_id,
                                   last_activity_at = EXCLUDED.last_activity_at,
                                   last_member_sync_at = EXCLUDED.last_member_sync_at
+                    RETURNING band_id,(xmax=0)
                     """;
                 bandCmd.Parameters.AddWithValue("sourceId", WebBandTrackerDeviceId);
                 bandCmd.Parameters.AddWithValue("bandType", bandType);
                 bandCmd.Parameters.AddWithValue("teamKey", teamKey);
                 bandCmd.Parameters.AddWithValue("bandId", bandId);
                 bandCmd.Parameters.AddWithValue("now", now);
-                bandCmd.ExecuteNonQuery();
+                using var reader = bandCmd.ExecuteReader();
+                if (reader.Read() && reader.GetBoolean(1)) newIds.Add(reader.GetString(0));
             }
 
             if (TableExists(conn, tx, BandIdentityPersistence.TableName))
@@ -4471,6 +4491,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
             registered++;
         }
 
+        OfflineSubjectSql.Enqueue(conn, tx, 0, newIds.Select(_ => (short)1), newIds);
         tx.Commit();
         return registered;
     }
@@ -4484,7 +4505,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
 
         var members = memberAccountIds
             .Where(static accountId => !string.IsNullOrWhiteSpace(accountId))
-            .Select(static accountId => accountId.Trim())
+            .Select(static accountId => OfflineSubjectKey.Normalize(accountId.Trim()))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         if (members.Length == 0)
@@ -4494,6 +4515,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
         using var conn = _ds.OpenConnection();
         using var tx = conn.BeginTransaction();
         var now = DateTime.UtcNow;
+        var newBand = false;
 
         using (var bandCmd = conn.CreateCommand())
         {
@@ -4505,13 +4527,15 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 DO UPDATE SET band_id = EXCLUDED.band_id,
                               last_activity_at = EXCLUDED.last_activity_at,
                               last_member_sync_at = EXCLUDED.last_member_sync_at
+                RETURNING band_id,(xmax=0)
                 """;
             bandCmd.Parameters.AddWithValue("sourceId", WebBandTrackerDeviceId);
             bandCmd.Parameters.AddWithValue("bandType", normalizedBandType);
             bandCmd.Parameters.AddWithValue("teamKey", normalizedTeamKey);
             bandCmd.Parameters.AddWithValue("bandId", bandId);
             bandCmd.Parameters.AddWithValue("now", now);
-            bandCmd.ExecuteNonQuery();
+            using var reader = bandCmd.ExecuteReader();
+            if (reader.Read()) newBand = reader.GetBoolean(1);
         }
 
         if (TableExists(conn, tx, BandIdentityPersistence.TableName))
@@ -4551,6 +4575,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
             processingCmd.ExecuteNonQuery();
         }
 
+        if (newBand) OfflineSubjectSql.Enqueue(conn, tx, 0, [1], [bandId]);
         tx.Commit();
     }
 
@@ -4672,18 +4697,24 @@ public sealed partial class MetaDatabase : IMetaDatabase
     public void CompleteRegisteredBandProcessing(string sourceId, string bandType, string teamKey, int lookupsChecked, int entriesFound)
     {
         using var conn = _ds.OpenConnection();
+        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
-            UPDATE registered_band_processing_status
+            UPDATE registered_band_processing_status t
             SET status = 'complete', lookups_checked = @checked, entries_found = @found,
                 completed_at = @now, error_message = NULL
-            WHERE source_id = @sourceId AND band_type = @bandType AND team_key = @teamKey
+            FROM (SELECT status FROM registered_band_processing_status
+                  WHERE source_id = @sourceId AND band_type = @bandType AND team_key = @teamKey FOR UPDATE) prior
+            WHERE t.source_id = @sourceId AND t.band_type = @bandType AND t.team_key = @teamKey
+            RETURNING (prior.status IS DISTINCT FROM 'complete')
             """;
         AddRegisteredBandKeyParameters(cmd, sourceId, bandType, teamKey);
         cmd.Parameters.AddWithValue("checked", lookupsChecked);
         cmd.Parameters.AddWithValue("found", entriesFound);
         cmd.Parameters.AddWithValue("now", DateTime.UtcNow);
-        cmd.ExecuteNonQuery();
+        if (cmd.ExecuteScalar() is true) OfflineSubjectSql.Enqueue(conn, tx, 0, [1], [BandIdentity.CreateBandId(bandType, teamKey)]);
+        tx.Commit();
     }
 
     public void FailRegisteredBandProcessing(string sourceId, string bandType, string teamKey, string errorMessage)
@@ -4910,6 +4941,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
             statusCleanupCmd.ExecuteNonQuery();
         }
 
+        OfflineSubjectSql.CleanupUnregistered(conn, tx, null);
         tx.Commit();
         return prunedUsers + prunedBands;
     }
@@ -5119,7 +5151,19 @@ public sealed partial class MetaDatabase : IMetaDatabase
             BackfillDeferredReasons.CatalogRefreshQueue);
         cmd.ExecuteNonQuery();
     }
-    public void CompleteBackfill(string accountId, bool rankingsPending = false) { using var conn = _ds.OpenConnection(); using var cmd = conn.CreateCommand(); cmd.CommandText = "UPDATE backfill_status SET status = 'complete', completed_at = @now, rankings_pending = rankings_pending OR @rankingsPending, deferred_reason = CASE WHEN deferred_reason = @catalogRefreshReason THEN deferred_reason ELSE NULL END WHERE account_id = @id"; cmd.Parameters.AddWithValue("id", accountId); cmd.Parameters.AddWithValue("now", DateTime.UtcNow); cmd.Parameters.AddWithValue("rankingsPending", rankingsPending); cmd.Parameters.AddWithValue("catalogRefreshReason", BackfillDeferredReasons.CatalogRefreshQueue); cmd.ExecuteNonQuery(); }
+    public void CompleteBackfill(string accountId, bool rankingsPending = false)
+    {
+        accountId = OfflineSubjectKey.Normalize(accountId);
+        using var conn = _ds.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE backfill_status t SET status = 'complete', completed_at = @now, rankings_pending = rankings_pending OR @rankingsPending, deferred_reason = CASE WHEN deferred_reason = @catalogRefreshReason THEN deferred_reason ELSE NULL END FROM (SELECT status FROM backfill_status WHERE account_id = @id FOR UPDATE) prior WHERE t.account_id = @id RETURNING (prior.status IS DISTINCT FROM 'complete')";
+        cmd.Parameters.AddWithValue("id", accountId); cmd.Parameters.AddWithValue("now", DateTime.UtcNow);
+        cmd.Parameters.AddWithValue("rankingsPending", rankingsPending); cmd.Parameters.AddWithValue("catalogRefreshReason", BackfillDeferredReasons.CatalogRefreshQueue);
+        if (cmd.ExecuteScalar() is true) OfflineSubjectSql.Enqueue(conn, tx, 0, [0], [accountId]);
+        tx.Commit();
+    }
     public IReadOnlyList<SoloCurrentProjectionScopeKey> GetBackfillProjectionScopesCompletedBefore(
         IEnumerable<string> accountIds,
         DateTime completedBeforeUtc)
@@ -11639,6 +11683,28 @@ public sealed partial class MetaDatabase : IMetaDatabase
         AttachBandRankingConfigurations(conn, entries, bandType, normalizedComboId);
 
         return (entries, totalTeams);
+    }
+
+    public IReadOnlyList<string> GetBandTeamScopeCombos(string bandType, string teamKey)
+    {
+        using var conn = _ds.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT DISTINCT e.scope_combo_id FROM current_band_leaderboard_entries e
+            JOIN band_current_projection_scope s ON s.song_id=e.song_id AND s.band_type=e.band_type
+              AND s.ranking_scope=e.ranking_scope AND s.scope_combo_id=e.scope_combo_id
+              AND s.published_generation IS NOT NULL AND s.published_generation=e.projection_generation
+            WHERE e.band_type=@bandType AND e.team_key=@teamKey AND e.ranking_scope='combo'
+            """;
+        cmd.Parameters.AddWithValue("bandType", bandType); cmd.Parameters.AddWithValue("teamKey", teamKey);
+        var scopes = new SortedSet<string>(StringComparer.Ordinal);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var normalized = BandComboIds.TryNormalizeForBandType(bandType, reader.GetString(0));
+            if (normalized.Error is null && normalized.ComboId is not null) scopes.Add(normalized.ComboId);
+        }
+        return scopes.ToArray();
     }
 
     public BandTeamRankingDto? GetBandTeamRanking(string bandType, string teamKey, string? comboId = null, bool usePublishedSnapshot = false)

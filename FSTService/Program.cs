@@ -12,6 +12,7 @@ using FSTService.Sync.Artwork;
 using FSTService.Sync.Hints;
 using FSTService.Sync.Songs;
 using FSTService.Sync.Offline;
+using FSTService.Sync.Subjects;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.HttpOverrides;
 using Npgsql;
@@ -317,6 +318,8 @@ builder.Services.AddOptions<SyncHintOptions>()
     .Bind(builder.Configuration.GetSection(SyncHintOptions.Section));
 builder.Services.AddOptions<OfflineSyncOptions>()
     .Bind(builder.Configuration.GetSection(OfflineSyncOptions.Section));
+builder.Services.AddOptions<OfflineSubjectSyncOptions>()
+    .Bind(builder.Configuration.GetSection(OfflineSubjectSyncOptions.Section));
 builder.Services.AddOptions<FSTService.Api.ApiClientVersionOptions>()
     .Bind(builder.Configuration.GetSection(FSTService.Api.ApiClientVersionOptions.Section));
 builder.Services.AddSingleton<FSTService.Api.ApiClientVersionPolicy>();
@@ -727,12 +730,34 @@ builder.Services.AddSingleton<SongsSyncStore>();
 builder.Services.AddSingleton<SongsSyncDomainHandler>();
 builder.Services.AddSingleton<OfflineSyncManifestCache>();
 builder.Services.AddSingleton<OfflineSyncRepository>();
-builder.Services.AddSingleton<IOfflineSubjectWatermarkReader>(sp=>sp.GetRequiredService<OfflineSyncRepository>());
+builder.Services.AddSingleton<OfflineSubjectReadStore>();
+builder.Services.AddSingleton<OfflineSubjectWatermarkReader>();
+builder.Services.AddSingleton<IOfflineSubjectWatermarkReader>(sp=>sp.GetRequiredService<OfflineSubjectWatermarkReader>());
+builder.Services.AddSingleton<IOfflineBlobReferenceSource, OfflineSubjectBlobReferences>();
+builder.Services.AddSingleton<OfflineSubjectDeferralTracker>();
+builder.Services.AddSingleton(sp => new OfflineSubjectReconciler(
+    sp.GetRequiredService<NpgsqlDataSource>(), sp.GetRequiredService<IMetaDatabase>(),
+    sp.GetRequiredService<OfflineSubjectDeferralTracker>(), sp.GetRequiredService<BackgroundWorkCoordinator>(),
+    sp.GetRequiredService<IOptions<OfflineSubjectSyncOptions>>(), sp.GetRequiredService<ILogger<OfflineSubjectReconciler>>(),
+    startup: sp.GetRequiredService<StartupInitializer>()));
+builder.Services.AddSingleton(sp => new OfflineSubjectSyncWorker(
+    sp.GetRequiredService<NpgsqlDataSource>(), sp.GetRequiredService<OfflineSubjectArtifactBuilder>(),
+    sp.GetRequiredService<IOfflineShardBlobStore>(), sp.GetRequiredService<IMetaDatabase>(),
+    sp.GetRequiredService<OfflineSubjectDeferralTracker>(), sp.GetRequiredService<BackgroundWorkCoordinator>(), sp.GetRequiredService<IOptions<OfflineSubjectSyncOptions>>(),
+    sp.GetRequiredService<ILogger<OfflineSubjectSyncWorker>>(), unpooled: sp.GetRequiredService<PostgresUnpooledConnectionFactory>(),
+    startup: sp.GetRequiredService<StartupInitializer>()));
+builder.Services.AddSingleton<OfflineSubjectArtifactBuilder>();
 builder.Services.AddSingleton<IOfflineBlobReferenceSource, OfflineGlobalBlobReferenceSource>();
 builder.Services.AddSingleton<IOfflineShardBlobStore>(sp => new FileOfflineShardBlobStore(
     sp.GetRequiredService<IOptions<ScraperOptions>>(), sp.GetRequiredService<NpgsqlDataSource>(),
     sp.GetRequiredService<ILogger<FileOfflineShardBlobStore>>(),
-    OfflineSyncRole.CanWrite(hostedWorkerMode,rolloutReadOnlyStartupRequested) ? OfflineShardBlobStoreMode.Writer : OfflineShardBlobStoreMode.ReadOnly));
+    OfflineSyncRole.CanWrite(hostedWorkerMode,rolloutReadOnlyStartupRequested) ? OfflineShardBlobStoreMode.Writer : OfflineShardBlobStoreMode.ReadOnly,
+    sp.GetRequiredService<PostgresUnpooledConnectionFactory>()));
+builder.Services.AddSingleton(sp => new OfflineBlobGcWorker(
+    sp.GetRequiredService<OfflineSyncRepository>(), sp.GetRequiredService<IOfflineShardBlobStore>(),
+    sp.GetServices<IOfflineBlobReferenceSource>(), sp.GetRequiredService<BackgroundWorkCoordinator>(),
+    sp.GetRequiredService<IOptions<OfflineSyncOptions>>(), sp.GetRequiredService<ILogger<OfflineBlobGcWorker>>(),
+    startup: sp.GetRequiredService<StartupInitializer>()));
 builder.Services.AddSingleton<OfflineSyncManifestCacheRefresher>();
 if (configuredOfflineSyncOptions.Enabled)
 {
@@ -1189,6 +1214,9 @@ else
         .AddCheck<StartupInitializer>("database", tags: ["ready"]);
     if (hostedServicePlan.RegisterFullWorkerServices)
     {
+        builder.Services.AddPublicationStartupGatedHostedService<OfflineSubjectReconciler>();
+        builder.Services.AddPublicationStartupGatedHostedService<OfflineSubjectSyncWorker>();
+        OfflineSyncRole.RegisterBlobGc(builder.Services,hostedWorkerMode,rolloutReadOnlyStartupRequested);
         builder.Services.AddPublicationStartupGatedHostedService<DurablePhaseProgressBridgeService>();
         builder.Services.AddPublicationStartupGatedHostedService<WorkerStatusHeartbeatService>();
         builder.Services.AddPublicationStartupGatedHostedService<ScraperWorker>();
