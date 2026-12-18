@@ -503,6 +503,7 @@ public sealed class BandCurrentProjectionOptimizationTests(
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => refresh);
         Assert.Equal(primedGeneration, await GlobalGenerationAsync(fixture));
 
+        await TerminateStalledPublishBackendsAsync(fixture);
         await ExecuteSqlAsync(fixture, """
             DROP TRIGGER fst_test_stall_band_publish ON band_current_projection_scope;
             DROP FUNCTION fst_test_stall_band_publish();
@@ -1830,6 +1831,39 @@ public sealed class BandCurrentProjectionOptimizationTests(
         }
 
         throw new TimeoutException("The per-song publish never reached the stalled scope flip.");
+    }
+
+    private static async Task TerminateStalledPublishBackendsAsync(
+        InMemoryMetaDatabase fixture)
+    {
+        await using var connection =
+            await fixture.DataSource.OpenConnectionAsync();
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                WITH stalled AS (
+                    SELECT pid
+                    FROM pg_stat_activity
+                    WHERE datname = current_database()
+                      AND pid <> pg_backend_pid()
+                      AND query LIKE '%WITH Published AS%'
+                      AND state <> 'idle'
+                )
+                SELECT
+                    COUNT(*)::INTEGER,
+                    COALESCE(BOOL_AND(pg_terminate_backend(pid)), TRUE)
+                FROM stalled;
+                """;
+            await using var reader = await command.ExecuteReaderAsync();
+            await reader.ReadAsync();
+            if (reader.GetInt32(0) == 0)
+                return;
+            await Task.Delay(100);
+        }
+
+        throw new TimeoutException(
+            "Timed out waiting for cancelled per-song publish backends to exit.");
     }
 
     private static async Task<long> GlobalGenerationAsync(

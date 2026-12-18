@@ -59,6 +59,11 @@ sources:
   - FortniteFestivalWeb/package.json
   - FortniteFestivalWeb/scripts/check-coverage-ignores.mjs
   - tools/check-coverage-ignores.test.mjs
+  - tools/tandem_signoff.py
+  - tools/tandem_signoff.test.py
+  - tools/pr_code.py
+  - tools/pr_code.test.py
+  - tools/pr_repos.json
   - .github/agent-opportunities.json
   - .github/skills/
 update_triggers:
@@ -79,6 +84,7 @@ implementation fragments into ad hoc commands.
 | Documentation | `tools/check-docs.mjs` |
 | Secret/encoding/license/coverage checks | `tools/secret-scan.mjs`, `tools/check-encoding.mjs`, `tools/generate-license-manifest.mjs`, `FortniteFestivalWeb/scripts/check-coverage-ignores.mjs` |
 | Autonomous reports | `tools/agent-report-email.mjs` |
+| Agent delivery & PR coordination | `tools/tandem_signoff.py`, `tools/pr_code.py`, `tools/pr_repos.json` |
 | Explicit agent opportunity preflights | `tools/agent-opportunity-preflight.mjs`, `.github/agent-opportunities.json` |
 | Production MCP adapters | `tools/mcp/` |
 | Pak extraction | `tools/FortnitePakExtractor/` |
@@ -1128,7 +1134,9 @@ solution. Treat its paths and external-data prerequisites as tool-specific.
 
 ## Agent skills
 
-`.github/skills/` contains repository-specific execution and database advisor
-contracts. Skills are operational instructions, not human architecture
-documents. When a skill cites a schema, command, path, or deployment topology,
-update it with the same source change and keep it linked to the canonical docs.
+`.github/skills/` contains repository-specific execution, delivery, and database
+advisor contracts (including `tandem-delegation` with `tools/tandem_signoff.py`
+and `pr-service` with `tools/pr_code.py` / `tools/pr_repos.json`). Skills are
+operational instructions, not human architecture documents. When a skill cites
+a schema, command, path, or deployment topology, update it with the same source
+change and keep it linked to the canonical docs.
