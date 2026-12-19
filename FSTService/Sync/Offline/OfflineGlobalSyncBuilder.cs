@@ -36,41 +36,58 @@ public sealed class OfflineGlobalSyncBuilder(OfflineSyncSourceFactory sources, O
         var max = new Dictionary<string,SongMaxScores>(StringComparer.Ordinal);
         using (sources.Paths.BeginPublicationRead(publication)) max = sources.Paths.GetAllMaxScores();
         var songs = new HashSet<string>(max.Keys, StringComparer.Ordinal);
-        foreach (var instrument in ComboIds.CanonicalOrder)
+        var populations = global.GetCurrentStateLeaderboardPopulation();
+        var soloInstrumentResults = new System.Collections.Concurrent.ConcurrentBag<(int Index, List<string> SongIds, List<(string Key, OfflineShardEncoders.Board Board)> Boards, HashSet<string> Accounts)>();
+        await Parallel.ForEachAsync(ComboIds.CanonicalOrder, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, (instrument, token) =>
         {
-            ct.ThrowIfCancellationRequested();
             var db = global.GetOrCreateInstrumentDb(instrument);
-            var ids = db.GetCurrentStateAllSongCounts().Keys;
-            foreach (var id in ids) songs.Add(id);
+            var ids = db.GetCurrentStateAllSongCounts().Keys.Order(StringComparer.Ordinal).ToList();
             var index = OfflineInstrumentEnum.FromCanonical(instrument);
-            foreach (var song in ids.Order(StringComparer.Ordinal))
+            var localBoards = new List<(string Key, OfflineShardEncoders.Board Board)>(ids.Count);
+            var localAccounts = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var song in ids)
             {
-                ct.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
                 var data = db.GetCurrentStateLeaderboardWithCount(song, 500);
-                var raw = max.TryGetValue(song,out var value) ? value.GetByInstrument(instrument) : null;
-                var selected = data.Entries.Take(OfflineShardEncoders.OverflowRows(data.Entries,raw)).ToArray();
-                foreach(var row in selected) accounts.Add(row.AccountId);
-                var pop = global.GetCurrentStateLeaderboardPopulation(song,instrument);
-                var leeway = raw.HasValue ? LeaderboardRankOffsetCalculator.Compute(song,instrument,raw.Value,db) : null;
-                var key = (index,$"inst:{index}:b{Fnv1a32.Bucket(song)}");
-                if (!boards.TryGetValue(key,out var list)) boards[key]=list=[];
-                list.Add(new(song,pop>0?(int)pop:0,data.TotalCount,raw,leeway,selected));
+                var raw = max.TryGetValue(song, out var value) ? value.GetByInstrument(instrument) : null;
+                var selected = data.Entries.Take(OfflineShardEncoders.OverflowRows(data.Entries, raw)).ToArray();
+                foreach (var row in selected) localAccounts.Add(row.AccountId);
+                var pop = populations.GetValueOrDefault((song, instrument));
+                var leeway = raw.HasValue ? LeaderboardRankOffsetCalculator.Compute(song, instrument, raw.Value, db) : null;
+                localBoards.Add(($"inst:{index}:b{Fnv1a32.Bucket(song)}", new(song, pop > 0 ? (int)pop : 0, data.TotalCount, raw, leeway, selected)));
+            }
+            soloInstrumentResults.Add((index, ids, localBoards, localAccounts));
+            return ValueTask.CompletedTask;
+        });
+        foreach (var result in soloInstrumentResults.OrderBy(x => x.Index))
+        {
+            foreach (var id in result.SongIds) songs.Add(id);
+            foreach (var account in result.Accounts) accounts.Add(account);
+            foreach (var (bucketKey, board) in result.Boards)
+            {
+                var key = (result.Index, bucketKey);
+                if (!boards.TryGetValue(key, out var list)) boards[key] = list = [];
+                list.Add(board);
             }
         }
-        var bandSongs = meta.GetBandLeaderboardSongIds();
-        foreach (var type in BandInstrumentMapping.AllBandTypes)
+        var bandSongs = meta.GetBandLeaderboardSongIds().Order(StringComparer.Ordinal).ToArray();
+        var bandWork = BandInstrumentMapping.AllBandTypes
+            .SelectMany(type => bandSongs.Select(song => (Type: type, TypeIndex: OfflineBandType.FromWire(type), Song: song)))
+            .ToArray();
+        var bandResults = new System.Collections.Concurrent.ConcurrentBag<(int TypeIndex, string Type, string Song, (List<SongBandLeaderboardEntryDto> Entries, int TotalEntries) Data)>();
+        await Parallel.ForEachAsync(bandWork, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, (work, token) =>
         {
-            ct.ThrowIfCancellationRequested();
-            var typeIndex = OfflineBandType.FromWire(type);
-            foreach (var song in bandSongs.Order(StringComparer.Ordinal))
-            {
-                ct.ThrowIfCancellationRequested();
-                var data = meta.GetSongBandLeaderboard(song,type,200,requireCurrentProjection:true);
-                var key = (typeIndex,$"band:{typeIndex}:b{Fnv1a32.Bucket(song)}");
-                if (!bandBoards.TryGetValue(key,out var list)) bandBoards[key]=list=[];
-                list.Add(new(song,data.TotalEntries,data.TotalEntries,data.Entries));
-                foreach(var row in data.Entries) AddBand(row.BandId,type,row.TeamKey,row.Members.Select(x=>x.AccountId).ToArray());
-            }
+            token.ThrowIfCancellationRequested();
+            var data = meta.GetSongBandLeaderboard(work.Song, work.Type, 200, requireCurrentProjection: true);
+            bandResults.Add((work.TypeIndex, work.Type, work.Song, data));
+            return ValueTask.CompletedTask;
+        });
+        foreach (var result in bandResults.OrderBy(x => x.TypeIndex).ThenBy(x => x.Song, StringComparer.Ordinal))
+        {
+            var key = (result.TypeIndex, $"band:{result.TypeIndex}:b{Fnv1a32.Bucket(result.Song)}");
+            if (!bandBoards.TryGetValue(key, out var list)) bandBoards[key] = list = [];
+            list.Add(new(result.Song, result.Data.TotalEntries, result.Data.TotalEntries, result.Data.Entries));
+            foreach (var row in result.Data.Entries) AddBand(row.BandId, result.Type, row.TeamKey, row.Members.Select(x => x.AccountId).ToArray());
         }
         foreach (var instrument in ComboIds.CanonicalOrder)
         {
@@ -180,18 +197,26 @@ public sealed class OfflineGlobalSyncBuilder(OfflineSyncSourceFactory sources, O
         shards.AddRange(EncodeDirectoryShards(publication,targetDir,ordinals,names,bandInfo));
         foreach(var i in Enumerable.Range(0,9)) foreach(var b in Enumerable.Range(0,8))
         { var key=$"inst:{i}:b{b}"; var list=boards.GetValueOrDefault((i,key),[]); Add("offline-boards",key,w=>OfflineShardEncoders.Boards(w,list.OrderBy(x=>x.Song,StringComparer.Ordinal).ToArray(),meta.ShouldShowLeaderboardEntryTotals(),Account)); }
+        boards.Clear();
         foreach(var i in Enumerable.Range(0,3)) foreach(var b in Enumerable.Range(0,8))
         { var key=$"band:{i}:b{b}"; var list=bandBoards.GetValueOrDefault((i,key),[]); Add("offline-bandboards",key,w=>OfflineShardEncoders.BandBoards(w,list.OrderBy(x=>x.Song,StringComparer.Ordinal).ToArray(),meta.ShouldShowLeaderboardEntryTotals(),Band,Account)); }
+        bandBoards.Clear();
         foreach(var pair in scopes)
-            Add("offline-rankings",pair.Key,w=>OfflineShardEncoders.Scopes(w,pair.Value.Select(x=>x with { Rows=x.Rows.Select(r=>r with { Subject=x.Kind==0?Account(GetId(r.Payload,0)):Band(GetId(r.Payload,1)) }).ToArray() }).ToArray()));
+        {
+            var resolved=pair.Value.Select(x=>x with { Rows=x.Rows.Select(r=>r with { Subject=x.Kind==0?Account(GetId(r.Payload,0)):Band(GetId(r.Payload,1)) }).ToArray() }).ToArray();
+            shards.AddRange(EncodeScopeShards("offline-rankings",pair.Key,publication,targetDir,resolved));
+        }
+        scopes.Clear();
         if(profilesDue)
         {
             var grouped=profileRows.GroupBy(x=>(x.Kind,x.Kind==0?ordinals[(0,x.Id)]%16:ordinals[(1,x.Id)]%4)).ToDictionary(x=>x.Key,x=>x.ToArray());
+            profileRows.Clear();
             foreach(var kind in new[]{0,1}) foreach(var index in Enumerable.Range(0,kind==0?16:4))
             {
                 var key=kind==0?$"prof:a:{index}":$"prof:b:{index}";
                 var group=grouped.GetValueOrDefault((kind,index),[]);
-                Add("offline-profiles",key,w=>OfflineShardEncoders.Scopes(w,group.GroupBy(x=>(x.Code,x.Metric)).Select(g=>new OfflineShardEncoders.Scope(kind,g.Key.Code,g.Key.Metric,g.Count(),g.Select(x=>new OfflineShardEncoders.Stat(ordinals[(x.Kind,x.Id)],x.Rank,x.Score,x.Pct,x.Fc,x.Played,x.Payload)).ToArray())).ToArray()));
+                var profileScopes=group.GroupBy(x=>(x.Code,x.Metric)).Select(g=>new OfflineShardEncoders.Scope(kind,g.Key.Code,g.Key.Metric,g.Count(),g.Select(x=>new OfflineShardEncoders.Stat(ordinals[(x.Kind,x.Id)],x.Rank,x.Score,x.Pct,x.Fc,x.Played,x.Payload)).ToArray())).ToArray();
+                shards.AddRange(EncodeScopeShards("offline-profiles",key,publication,targetDir,profileScopes));
             }
         }
         var fingerprintInputs=shards.Select(x=>(x.Domain,x.Key,x.Cols))
@@ -224,6 +249,44 @@ public sealed class OfflineGlobalSyncBuilder(OfflineSyncSourceFactory sources, O
         {
             id=OfflineBandId.Canonical(id); bandInfo[id]=(type,team,members); foreach(var m in members) accounts.Add(m);
         }
+    }
+
+    internal static (string Domain,string Key,byte[] Raw,string Cols)[] EncodeScopeShards(
+        string domain,string baseKey,long publication,int dirEpoch,IReadOnlyList<OfflineShardEncoders.Scope> scopes,int maxRawBytes=8_388_608)
+    {
+        var ordered=scopes.OrderBy(x=>x.Kind).ThenBy(x=>x.Code,StringComparer.Ordinal).ThenBy(x=>x.Metric).ToArray();
+        var single=OfflineShardWriter.Write(domain,baseKey,publication,dirEpoch,w=>OfflineShardEncoders.Scopes(w,ordered));
+        if(single.Raw.Length<=maxRawBytes) return [(domain,baseKey,single.Raw,single.ColsSha256)];
+        var chunks=new List<OfflineShardEncoders.Scope[]>();
+        SplitScopes(ordered,chunks,domain,baseKey,publication,dirEpoch,maxRawBytes);
+        var output=new (string Domain,string Key,byte[] Raw,string Cols)[chunks.Count];
+        for(var i=0;i<chunks.Count;i++)
+        {
+            var key=$"{baseKey}:p{i}";
+            var encoded=OfflineShardWriter.Write(domain,key,publication,dirEpoch,w=>OfflineShardEncoders.Scopes(w,chunks[i]));
+            output[i]=(domain,key,encoded.Raw,encoded.ColsSha256);
+        }
+        return output;
+    }
+
+    private static void SplitScopes(OfflineShardEncoders.Scope[] slice,List<OfflineShardEncoders.Scope[]> output,
+        string domain,string baseKey,long publication,int dirEpoch,int maxRawBytes)
+    {
+        var probe=OfflineShardWriter.Write(domain,baseKey,publication,dirEpoch,w=>OfflineShardEncoders.Scopes(w,slice));
+        if(probe.Raw.Length<=maxRawBytes) { output.Add(slice); return; }
+        if(slice.Length>1)
+        {
+            var mid=slice.Length/2;
+            SplitScopes(slice[..mid],output,domain,baseKey,publication,dirEpoch,maxRawBytes);
+            SplitScopes(slice[mid..],output,domain,baseKey,publication,dirEpoch,maxRawBytes);
+            return;
+        }
+        var only=slice[0];
+        if(only.Rows.Length<=1)
+            throw new InvalidOperationException($"Single scope row in {domain}/{baseKey} exceeds max raw bytes ({probe.Raw.Length} > {maxRawBytes}).");
+        var half=only.Rows.Length/2;
+        SplitScopes([only with { Rows=only.Rows[..half] }],output,domain,baseKey,publication,dirEpoch,maxRawBytes);
+        SplitScopes([only with { Rows=only.Rows[half..] }],output,domain,baseKey,publication,dirEpoch,maxRawBytes);
     }
 
     internal static DateTimeOffset TruncateToMicrosecond(DateTimeOffset value)

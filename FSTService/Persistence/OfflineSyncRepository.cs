@@ -120,11 +120,30 @@ public sealed class OfflineSyncRepository(NpgsqlDataSource source) : IOfflineSub
                 if (watermarks[reader.GetInt16(0)] != reader.GetInt32(1)) return false;
         }
         var pending = newOrdinals.ToArray();
-        foreach (var row in pending)
+        const int ordinalBatchSize = 25_000;
+        for (var offset = 0; offset < pending.Length; offset += ordinalBatchSize)
         {
-            await using var cmd = new NpgsqlCommand("INSERT INTO sync_offline_ordinal(kind,external_id,ordinal,epoch) VALUES(@k,@id,@o,@e) ON CONFLICT DO NOTHING", conn, tx);
-            cmd.Parameters.AddWithValue("k", (short)row.Kind); cmd.Parameters.AddWithValue("id", row.Id); cmd.Parameters.AddWithValue("o", row.Ordinal); cmd.Parameters.AddWithValue("e", targetDir);
-            if (await cmd.ExecuteNonQueryAsync(ct) != 1) return false;
+            var count = Math.Min(ordinalBatchSize, pending.Length - offset);
+            var kinds = new short[count];
+            var ids = new string[count];
+            var ords = new int[count];
+            for (var i = 0; i < count; i++)
+            {
+                var row = pending[offset + i];
+                kinds[i] = (short)row.Kind;
+                ids[i] = row.Id;
+                ords[i] = row.Ordinal;
+            }
+            await using var cmd = new NpgsqlCommand("""
+                INSERT INTO sync_offline_ordinal(kind,external_id,ordinal,epoch)
+                SELECT k, id, o, @e FROM unnest(@k::smallint[], @id::text[], @o::integer[]) AS u(k, id, o)
+                ON CONFLICT DO NOTHING
+                """, conn, tx);
+            cmd.Parameters.AddWithValue("k", kinds);
+            cmd.Parameters.AddWithValue("id", ids);
+            cmd.Parameters.AddWithValue("o", ords);
+            cmd.Parameters.AddWithValue("e", targetDir);
+            if (await cmd.ExecuteNonQueryAsync(ct) != count) return false;
         }
         var anyManifestUpdated = false;
         foreach (var group in all.GroupBy(x => x.Domain, StringComparer.Ordinal))

@@ -203,4 +203,22 @@ public sealed class OfflineSyncBuilderTests
                 new Dictionary<string,string>(StringComparer.Ordinal) { ["l1"]="L1",["l2"]="L2" },
                 new Dictionary<string,(string,string,string[])>(StringComparer.Ordinal) { [liveBandId]=("Band_Duets","l1:l2",["l1","l2"]) }));
     }
+
+    [Fact]
+    public void EncodeScopeShards_keeps_small_shard_unsplit_and_splits_oversized_shards_under_limit()
+    {
+        var small = new[] { new OfflineShardEncoders.Scope(1, "Band_Duets", 0, 1, [new(0, 1, 100, null, 1, 1, "{\"a\":1}")]) };
+        var single = OfflineGlobalSyncBuilder.EncodeScopeShards("offline-rankings", "band:0", 42, 1, small, maxRawBytes: 4096);
+        Assert.Single(single);
+        Assert.Equal("band:0", single[0].Key);
+
+        var largePayload = new string('x', 400);
+        var many = Enumerable.Range(0, 12).Select(i =>
+            new OfflineShardEncoders.Scope(1, $"combo:{i:D2}", 0, 10,
+                Enumerable.Range(0, 10).Select(r => new OfflineShardEncoders.Stat(r, r + 1, 1000, null, 1, 5, largePayload)).ToArray())).ToArray();
+        var split = OfflineGlobalSyncBuilder.EncodeScopeShards("offline-rankings", "band:0", 42, 1, many, maxRawBytes: 8192);
+        Assert.True(split.Length > 1);
+        Assert.Equal(Enumerable.Range(0, split.Length).Select(i => $"band:0:p{i}").ToArray(), split.Select(x => x.Key).ToArray());
+        Assert.All(split, s => Assert.True(s.Raw.Length <= 8192));
+    }
 }
