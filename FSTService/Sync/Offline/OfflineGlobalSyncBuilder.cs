@@ -41,7 +41,14 @@ public sealed class OfflineGlobalSyncBuilder(OfflineSyncSourceFactory sources, O
         await Parallel.ForEachAsync(ComboIds.CanonicalOrder, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, (instrument, token) =>
         {
             var db = global.GetOrCreateInstrumentDb(instrument);
-            var ids = db.GetCurrentStateAllSongCounts().Keys.Order(StringComparer.Ordinal).ToList();
+            var ids = populations.Keys
+                .Where(k => string.Equals(k.Instrument, instrument, StringComparison.OrdinalIgnoreCase))
+                .Select(k => k.SongId)
+                .Distinct(StringComparer.Ordinal)
+                .Order(StringComparer.Ordinal)
+                .ToList();
+            if (ids.Count == 0)
+                ids = db.GetCurrentStateAllSongCounts().Keys.Order(StringComparer.Ordinal).ToList();
             var index = OfflineInstrumentEnum.FromCanonical(instrument);
             var localBoards = new List<(string Key, OfflineShardEncoders.Board Board)>(ids.Count);
             var localAccounts = new HashSet<string>(StringComparer.Ordinal);
