@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Diagnostics;
 using System.Text.Json;
 using FSTService.Persistence;
 using FSTService.Scraping;
@@ -62,17 +63,38 @@ public sealed class OfflineSubjectSyncWorker(NpgsqlDataSource source, OfflineSub
                 while (!leaseCts.IsCancellationRequested)
                 {
                     if (lease.State != ConnectionState.Open) { leaseCts.Cancel(); break; }
-                    if (background.ScrapeRunning || meta.GetPublicReadFreezeState().IsFrozen || !meta.GetPublicationPointerState().CurrentPublicationId.HasValue)
+                    if (background.ScrapeRunning)
                     { await Task.Delay(TimeSpan.FromSeconds(2), clock, leaseCts.Token); continue; }
+                    var freeze = meta.GetPublicReadFreezeState();
+                    var publication = freeze.IsFrozen ? null : meta.GetPublicationPointerState().CurrentPublicationId;
+                    if (!publication.HasValue)
+                    { await Task.Delay(TimeSpan.FromSeconds(2), clock, leaseCts.Token); continue; }
+                    var batchSw = Stopwatch.StartNew();
                     var batch = await ClaimAsync(lease, leaseCts.Token);
                     var tasks = batch.Select(async item =>
                     {
                         await semaphore.WaitAsync(leaseCts.Token);
-                        try { return await ProcessAsync(item, leaseCts.Token, leaseBackendPid: leasePid, onLeaseLost: leaseCts.Cancel); }
+                        var subjectSw = Stopwatch.StartNew();
+                        try
+                        {
+                            var progressed = await ProcessAsync(item, leaseCts.Token, leaseBackendPid: leasePid, onLeaseLost: leaseCts.Cancel);
+                            return (Progressed: progressed, ElapsedMs: subjectSw.Elapsed.TotalMilliseconds);
+                        }
                         finally { semaphore.Release(); }
                     });
                     var progress = await Task.WhenAll(tasks);
-                    if (batch.Length == 0 || !progress.Any(x => x)) await Task.Delay(TimeSpan.FromSeconds(2), clock, leaseCts.Token);
+                    if (batch.Length > 0)
+                    {
+                        log.LogInformation(
+                            "Offline subject batch: publication={PublicationId} claimed={Claimed} progressed={Progressed} elapsedMs={ElapsedMs:N1} slowestSubjectMs={SlowestSubjectMs:N1}",
+                            publication.Value,
+                            batch.Length,
+                            progress.Count(result => result.Progressed),
+                            batchSw.Elapsed.TotalMilliseconds,
+                            progress.Max(result => result.ElapsedMs));
+                    }
+                    if (batch.Length == 0 || !progress.Any(result => result.Progressed))
+                        await Task.Delay(TimeSpan.FromSeconds(2), clock, leaseCts.Token);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }

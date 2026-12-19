@@ -7634,6 +7634,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
 
         CreateBandRankingIndexes(conn, tx, options, buildRankingTable, includeTeamLookup: false);
         CreateBandRankingStatsIndexes(conn, tx, options, buildStatsTable);
+        AnalyzeBandRankingBuildTables(conn, tx, options, buildRankingTable, buildStatsTable);
         SwapBandPublishedTables(conn, tx, options, bandType, buildRankingTable, buildStatsTable, buildSuffix);
     }
 
@@ -7841,6 +7842,19 @@ public sealed partial class MetaDatabase : IMetaDatabase
             LogBandRebuildStage(bandType, resolvedOptions, "insert_stats", insertStatsMs, rowCount: statsRowCount);
             lastCompletedStage = "insert_stats";
 
+            currentStage = "analyze_build_tables";
+            var analyzeBuildTablesSw = Stopwatch.StartNew();
+            AnalyzeBandRankingBuildTables(conn, tx, resolvedOptions, buildRankingTable, buildStatsTable);
+            analyzeBuildTablesSw.Stop();
+            LogBandRebuildStage(
+                bandType,
+                resolvedOptions,
+                currentStage,
+                RoundElapsed(analyzeBuildTablesSw),
+                rowCount: resultRowCount,
+                commandTimeoutSeconds: BandRankingAnalyzeTimeoutSeconds(resolvedOptions));
+            lastCompletedStage = currentStage;
+
             currentStage = "swap_current";
             var swapSw = Stopwatch.StartNew();
             SwapBandCurrentTables(conn, tx, resolvedOptions, bandType, buildRankingTable, buildStatsTable, buildSuffix);
@@ -7887,7 +7901,9 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 "Band team ranking rebuild failed for {BandType} using {WriteMode}: timeoutSeconds={CommandTimeoutSeconds}, lastCompletedStage={LastCompletedStage}, failingStage={FailingStage}, syncCommitMs={SyncCommitMs}, materializeMs={MaterializeResultsMs}, analyzeMs={AnalyzeResultsMs}, deleteMs={DeleteExistingMs}, insertMs={InsertRankingsMs}, statsMs={InsertStatsMs}, distinctCombos={DistinctComboCount}, resultRows={ResultRowCount}, statsRows={StatsRowCount}, totalMs={TotalElapsedMs}",
                 bandType,
                 resolvedOptions.WriteMode,
-                resolvedOptions.CommandTimeoutSeconds,
+                currentStage == "analyze_build_tables"
+                    ? BandRankingAnalyzeTimeoutSeconds(resolvedOptions)
+                    : resolvedOptions.CommandTimeoutSeconds,
                 lastCompletedStage,
                 currentStage,
                 syncCommitMs,
@@ -7904,13 +7920,13 @@ public sealed partial class MetaDatabase : IMetaDatabase
         }
     }
 
-    private void LogBandRebuildStage(string bandType, BandTeamRankingRebuildOptions options, string stage, double elapsedMs, int? rowCount = null, string? comboId = null)
+    private void LogBandRebuildStage(string bandType, BandTeamRankingRebuildOptions options, string stage, double elapsedMs, int? rowCount = null, string? comboId = null, int? commandTimeoutSeconds = null)
     {
         _log.LogInformation(
             "[BandRankings.Stage] band_type={BandType} write_mode={WriteMode} timeout_seconds={CommandTimeoutSeconds} stage={Stage} combo_id={ComboId} elapsed_ms={ElapsedMs} row_count={RowCount}",
             bandType,
             options.WriteMode,
-            options.CommandTimeoutSeconds,
+            commandTimeoutSeconds ?? options.CommandTimeoutSeconds,
             stage,
             comboId ?? "-",
             elapsedMs,
@@ -7930,6 +7946,30 @@ public sealed partial class MetaDatabase : IMetaDatabase
     {
         cmd.Transaction = tx;
         cmd.CommandTimeout = options.CommandTimeoutSeconds;
+    }
+
+    private const int BandRankingBuildAnalyzeTimeoutSeconds = 300;
+
+    private static int BandRankingAnalyzeTimeoutSeconds(BandTeamRankingRebuildOptions options) =>
+        options.CommandTimeoutSeconds == 0
+            ? BandRankingBuildAnalyzeTimeoutSeconds
+            : Math.Min(options.CommandTimeoutSeconds, BandRankingBuildAnalyzeTimeoutSeconds);
+
+    private static void AnalyzeBandRankingBuildTables(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        BandTeamRankingRebuildOptions options,
+        string rankingTable,
+        string statsTable)
+    {
+        foreach (var table in new[] { rankingTable, statsTable })
+        {
+            using var cmd = conn.CreateCommand();
+            ConfigureBandRebuildCommand(cmd, tx, options);
+            cmd.CommandTimeout = BandRankingAnalyzeTimeoutSeconds(options);
+            cmd.CommandText = $"ANALYZE {BandRankingStorageNames.QuoteIdentifier(table)}";
+            cmd.ExecuteNonQuery();
+        }
     }
 
     private static long CreateBandRankingGeneration(

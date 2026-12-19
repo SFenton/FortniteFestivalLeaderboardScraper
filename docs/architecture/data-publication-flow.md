@@ -240,6 +240,9 @@ read-serving health does not admit the next scrape or imply source readiness.
      report evidence preserves retired identity after older publication-owned
      source maps leave the serving window.
    - Prepare the next publication generation outside the final commit.
+   - Copy and analyze each prepared band ranking and stats table outside the
+     exclusive cutover; an analysis failure aborts preparation instead of
+     exposing a published table without planner statistics.
    - Band projection candidate rows use a distinct
      `band_current_projection_state.candidate_generation`. Candidate generation
      writes retain each scope's committed `published_generation` rows and never

@@ -12,6 +12,7 @@ using FSTService.Tests.Unit;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -24,6 +25,56 @@ public sealed class OfflineSubjectSyncPostgresTests
 {
     private const string Id = "0123456789abcdef0123456789abcdef";
     private const string Band = "12345678-1234-4123-8123-123456789abc";
+
+    [Fact]
+    public async Task Subject_worker_reports_successful_batch_without_identifiers_or_idle_logs()
+    {
+        await using var source = SharedPostgresContainer.CreateDatabase();
+        var meta = new MetaDatabase(source, NullLogger<MetaDatabase>.Instance);
+        await Publication(source, 42);
+        meta.RegisterUser("device", Id);
+        var global = new GlobalLeaderboardPersistence(meta, NullLoggerFactory.Instance, NullLogger<GlobalLeaderboardPersistence>.Instance, source, Options.Create(new FeatureOptions()));
+        var builder = new OfflineSubjectArtifactBuilder(source, meta, global, Options.Create(new JsonOptions()), new PublicReadGateService(meta, NullLogger<PublicReadGateService>.Instance));
+        var logger = new SubjectProgressLogger();
+        using var worker = new OfflineSubjectSyncWorker(source, builder, Substitute.For<IOfflineShardBlobStore>(), meta, new(), new(),
+            Options.Create(new OfflineSubjectSyncOptions { BatchSize = 1 }), logger);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            var progress = await logger.Progress.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Contains("publication=42", progress);
+            Assert.Contains("claimed=1", progress);
+            Assert.Contains("progressed=1", progress);
+            Assert.Contains("elapsedMs=", progress);
+            Assert.Contains("slowestSubjectMs=", progress);
+            Assert.DoesNotContain(Id, progress, StringComparison.Ordinal);
+            Assert.Equal(0L, await Count(source, "SELECT COUNT(*) FROM sync_offline_subject_queue"));
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+        Assert.Equal(1, logger.BatchCount);
+    }
+
+    private sealed class SubjectProgressLogger : ILogger<OfflineSubjectSyncWorker>
+    {
+        private int _batchCount;
+        public int BatchCount => Volatile.Read(ref _batchCount);
+        public TaskCompletionSource<string> Progress { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull =>
+            NullLogger<OfflineSubjectSyncWorker>.Instance.BeginScope(state)!;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel != LogLevel.Information) return;
+            var message = formatter(state, exception);
+            if (!message.StartsWith("Offline subject batch:", StringComparison.Ordinal)) return;
+            Interlocked.Increment(ref _batchCount);
+            Progress.TrySetResult(message);
+        }
+    }
 
     [Fact]
     public async Task Read_is_strictly_read_only_and_selected_headers_do_not_touch_activity()
@@ -676,7 +727,7 @@ public sealed class OfflineSubjectSyncPostgresTests
     {
         await using var conn = await source.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand("SELECT updated_at FROM scrape_publication_state WHERE id", conn);
-        return (DateTimeOffset)(await cmd.ExecuteScalarAsync())!;
+        return new DateTimeOffset((DateTime)(await cmd.ExecuteScalarAsync())!);
     }
     private static async Task EnsurePublication(NpgsqlDataSource source, long publication, CancellationToken ct)
     {

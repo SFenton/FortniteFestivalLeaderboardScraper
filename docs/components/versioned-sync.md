@@ -100,6 +100,15 @@ envelope, adds offline positions and `offline-subjects`, uses a 4 KiB safe
 limit, and throttles standalone subject hints to 15 seconds. v1 remains
 artwork/songs only and uses an independent sequence counter.
 
+Monitor each domain independently: `offline-profiles` ordinarily rebuilds
+when its 24-hour `ProfilesInterval` is due (or a profile blob is missing), so
+it need not advance with the other five global domains on each publication.
+A successful global-domain commit does not mean the separate
+`offline-subjects` queue has drained. Subject manifests may still report
+`ready` for a previous publication while their new builds are queued; compare
+each subject's `publicationId` with the current publication when measuring
+lag, and distinguish unbuilt subjects (`building`) from previously ready ones.
+
 `GET /api/sync/subjects?appVersion=<version>&s=<csv>[&cursor=<cursor>]` is a
 keyless operational read. It accepts 1–8 distinct lowercase `p:<32hex>` and
 `b:<RFC4122 UUID>` subjects in a 400-character CSV. The single PostgreSQL
@@ -114,7 +123,12 @@ retry and no ETag. Normal responses use `private, no-cache`; failures use
 The FullWorker reconciler enqueues missing registrations at priority 0 and
 publication/schema changes at priority 1; it sweeps orphans and reacts to
 same-publication maintenance release. The subject worker uses a dedicated
-advisory-lock connection, up to 32 claims and four concurrent builds, and
+advisory-lock connection and up to 32 claims. It permits four in-flight
+subjects, but synchronous artifact construction currently serializes builds
+within a batch; raising concurrency is deferred until post-statistics-fix
+drain timing justifies it. Each nonempty batch logs the observed publication,
+claimed and progressed counts, elapsed time, and slowest subject duration at
+Info level, without subject identifiers; idle batches do not log. The worker
 holds the shared blob GC lease through the PostgreSQL commit. Queue hooks
 run in registration, backfill, band-processing and prune transactions; routine
 activity touches enqueue only newly inserted registrations. Backed-off subject

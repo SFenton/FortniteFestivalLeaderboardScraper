@@ -3535,6 +3535,12 @@ public sealed partial class MetaDatabase
                 tx,
                 options,
                 preparedStatsTable);
+            AnalyzeBandRankingBuildTables(
+                conn,
+                tx,
+                options,
+                preparedRankingTable,
+                preparedStatsTable);
             prepared.Add(new PreparedBandTableSet(
                 bandType,
                 preparedRankingTable,

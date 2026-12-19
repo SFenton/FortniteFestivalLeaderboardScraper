@@ -120,6 +120,22 @@ ready row was removed. The GC reference provider unions each live manifest's
 shard SHA. Subject blobs share the global store and 24-hour post-supersession
 grace; mandatory player/overall-band cache misses are deferrals, not commits.
 
+### Band ranking build statistics
+
+Band ranking rebuilds construct the per-type ranking and paired stats tables,
+populate and index them, then `ANALYZE` both before swapping them into
+`band_team_rankings_current_*` and `band_team_ranking_stats_current_*`.
+The direct publish copy/swap and the prepared publication copies
+(`btr_pubprep_*` and `btrs_pubprep_*`) likewise analyze both tables before
+exposure. The prepared copies retain their relation statistics when renamed
+to the published tables during the final cutover; analysis does not extend
+that exclusive-lock window. Each table's analysis uses at most a five-minute
+command timeout (or the lower configured band-ranking timeout). Failure aborts
+the rebuild or publication-copy transaction without exposing unanalyzed
+ranking data. Fresh statistics let exact-team lookups choose the unique
+`(band_type, ranking_scope, combo_id, team_key)` index instead of scanning
+a metric-rank index while awaiting autovacuum.
+
 ## Authority
 
 PostgreSQL 17, accessed through Npgsql and parameterized SQL, is the service
