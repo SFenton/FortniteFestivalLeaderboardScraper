@@ -1481,9 +1481,9 @@ if (buildOfflineSyncOnlyRequested)
     await using (var statConn = await pgDs.OpenConnectionAsync())
     await using (var statCmd = new NpgsqlCommand("""
         SELECT
-            (SELECT count(*) FROM sync_offline_manifest WHERE state = 'active'),
+            (SELECT count(*) FROM sync_offline_manifest WHERE publication_id = @pub),
             (SELECT count(*) FROM sync_offline_blob),
-            (SELECT count(*) FROM sync_offline_subject WHERE status = 'ready' AND built_publication_id = @pub),
+            (SELECT count(*) FROM sync_offline_subject WHERE status = 'ready' AND publication_id = @pub),
             (SELECT count(*) FROM sync_offline_subject_queue)
         """, statConn))
     {

@@ -172,7 +172,9 @@ no ETag. Normal `200`/`304` uses `Cache-Control: private, no-cache`,
 `Vary: Accept-Encoding`, and an ETag over exact response bytes. The endpoint
 does not register or touch selected-profile activity, including valid headers.
 Artifacts: `p.scores`, `p.rankings`, `p.rank_history`, `p.score_history`,
-`p.bands`, `p.rivals_all`, `p.rivals_lb`, `b.profile`, `b.song_rows`,
+`p.bands`, `p.rivals_all` (or deterministic `p.rivals_all:p{n}` combo partitions
+when the full payload exceeds the 16 MiB raw / 4 MiB wire blob limit),
+`p.rivals_lb`, `b.profile`, `b.song_rows`,
 `b.rank_history`, `b.extremes`. They use `fstc/1`, `domain:"offline-subjects"`,
 `dirEpoch:null` and `doc`; `p.scores` additionally has 22 parallel columns
 with wire-scaled accuracy and raw `validScores` JSON strings.

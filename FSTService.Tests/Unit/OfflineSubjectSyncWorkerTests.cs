@@ -259,6 +259,43 @@ public sealed class OfflineSubjectSyncWorkerTests
         Assert.Contains("Café+Rock", Encoding.UTF8.GetString(artifact), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Rivals_all_keeps_single_key_when_under_limit_and_partitions_combos_when_oversized()
+    {
+        var opts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var smallJson = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            accountId = "acct1",
+            songs = new Dictionary<string, string> { ["0"] = "song-a" },
+            combos = new[] { new { combo = "01", above = new[] { "a" }, below = Array.Empty<string>() } }
+        }, opts);
+        var single = new List<OfflineSubjectArtifactBuilder.Artifact>();
+        OfflineSubjectArtifactBuilder.AddRivalsAllArtifacts(single, smallJson, 42, opts, maxRawBytes: 4096, partTargetRawBytes: 2048);
+        Assert.Single(single);
+        Assert.Equal("p.rivals_all", single[0].Key);
+
+        var pad = new string('z', 300);
+        var largeJson = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            accountId = "acct1",
+            songs = new Dictionary<string, string> { ["0"] = "song-a" },
+            combos = Enumerable.Range(0, 12).Select(i => new { combo = $"{i:D2}", above = new[] { pad, pad }, below = new[] { pad } }).ToArray()
+        }, opts);
+        var split = new List<OfflineSubjectArtifactBuilder.Artifact>();
+        OfflineSubjectArtifactBuilder.AddRivalsAllArtifacts(split, largeJson, 42, opts, maxRawBytes: 4096, partTargetRawBytes: 3000);
+        Assert.True(split.Count > 1);
+        Assert.Equal(Enumerable.Range(0, split.Count).Select(i => $"p.rivals_all:p{i}").ToArray(), split.Select(a => a.Key).ToArray());
+        var totalCombos = 0;
+        foreach (var artifact in split)
+        {
+            Assert.True(artifact.Json.Length <= 3000);
+            using var parsed = JsonDocument.Parse(artifact.Json);
+            Assert.Equal("acct1", parsed.RootElement.GetProperty("doc").GetProperty("accountId").GetString());
+            totalCombos += parsed.RootElement.GetProperty("doc").GetProperty("combos").GetArrayLength();
+        }
+        Assert.Equal(12, totalCombos);
+    }
+
     private static PublicationPointerState Pointer(long? publication) => new(publication, null, null, null, null);
     private static PublicReadGateService Gate(IMetaDatabase meta) => new(meta, NullLogger<PublicReadGateService>.Instance);
     private static OfflineSubjectSyncWorker Worker(NpgsqlDataSource source, IMetaDatabase meta, TimeProvider? clock = null,

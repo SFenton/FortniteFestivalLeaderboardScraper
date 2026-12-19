@@ -4,6 +4,7 @@ using FSTService.Api;
 using FSTService.Persistence;
 using FSTService.Scraping;
 using FSTService.Sync.Offline;
+using FSTService.Sync.Offline.Format;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -69,7 +70,7 @@ public sealed class OfflineSubjectArtifactBuilder(NpgsqlDataSource source, IMeta
                 groups[group] = persistence.GetPlayerBandsList(subject.Id, group, 1, null);
             Add(artifacts, "p.bands", new { groups }, pin);
             var all = meta.GetCachedResponse(pin, $"rivals-all:{subject.Id}");
-            if (all is not null) Add(artifacts, "p.rivals_all", Raw(all.Value.Json), pin);
+            if (all is not null) AddRivalsAllArtifacts(artifacts, all.Value.Json, pin, json.Value.SerializerOptions);
             if (rivals.Count > 0) Add(artifacts, "p.rivals_lb", new { instruments = rivals }, pin);
         }
         else
@@ -137,4 +138,71 @@ public sealed class OfflineSubjectArtifactBuilder(NpgsqlDataSource source, IMeta
 
     private void Add(List<Artifact> artifacts, string key, object body, long publication) =>
         artifacts.Add(new(key, SerializeArtifact(key, body, publication, json.Value.SerializerOptions), 1));
+
+    internal static void AddRivalsAllArtifacts(List<Artifact> artifacts, byte[] cachedJson, long publication, JsonSerializerOptions options,
+        int maxRawBytes = OfflineSyncLimits.MaxRawBytes, int partTargetRawBytes = 8 * 1024 * 1024)
+    {
+        var full = SerializeArtifact("p.rivals_all", Raw(cachedJson), publication, options);
+        if (full.Length <= maxRawBytes && OfflineShardWriter.Gzip(full).Length <= OfflineSyncLimits.MaxWireBytes)
+        {
+            artifacts.Add(new("p.rivals_all", full, 1));
+            return;
+        }
+        using var doc = JsonDocument.Parse(cachedJson);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object
+            || !doc.RootElement.TryGetProperty("combos", out var combosEl)
+            || combosEl.ValueKind != JsonValueKind.Array
+            || combosEl.GetArrayLength() == 0)
+            throw new InvalidDataException($"p.rivals_all exceeds offline blob limits ({full.Length} raw bytes) and cannot be partitioned by combos.");
+        var combos = combosEl.EnumerateArray().Select(static x => x.Clone()).ToArray();
+        var baseProps = doc.RootElement.EnumerateObject()
+            .Where(static p => p.Name != "combos")
+            .Select(static p => (p.Name, Value: p.Value.Clone()))
+            .ToArray();
+        byte[] SerializePart(string key, List<JsonElement> items)
+        {
+            using var bodyStream = new MemoryStream();
+            using (var w = new Utf8JsonWriter(bodyStream, new JsonWriterOptions { Encoder = options.Encoder }))
+            {
+                w.WriteStartObject();
+                foreach (var (name, value) in baseProps) { w.WritePropertyName(name); value.WriteTo(w); }
+                w.WritePropertyName("combos");
+                w.WriteStartArray();
+                foreach (var item in items) item.WriteTo(w);
+                w.WriteEndArray();
+                w.WriteEndObject();
+            }
+            return SerializeArtifact(key, Raw(bodyStream.ToArray()), publication, options);
+        }
+        var part = 0;
+        var batch = new List<JsonElement>();
+        byte[]? batchBytes = null;
+        foreach (var combo in combos)
+        {
+            var key = $"p.rivals_all:p{part}";
+            batch.Add(combo);
+            var candidate = SerializePart(key, batch);
+            if (candidate.Length <= partTargetRawBytes)
+            {
+                batchBytes = candidate;
+                continue;
+            }
+            if (batch.Count == 1)
+            {
+                artifacts.Add(new(key, candidate, 1));
+                batch.Clear();
+                batchBytes = null;
+                part++;
+                continue;
+            }
+            batch.RemoveAt(batch.Count - 1);
+            artifacts.Add(new(key, batchBytes ?? SerializePart(key, batch), 1));
+            part++;
+            batch.Clear();
+            batch.Add(combo);
+            batchBytes = SerializePart($"p.rivals_all:p{part}", batch);
+        }
+        if (batch.Count > 0)
+            artifacts.Add(new($"p.rivals_all:p{part}", batchBytes ?? SerializePart($"p.rivals_all:p{part}", batch), 1));
+    }
 }
