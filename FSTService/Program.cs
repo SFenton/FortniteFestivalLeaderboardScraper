@@ -173,6 +173,10 @@ var initializeSchemaOnlyRequested = args.Any(
     arg => arg.Equals(
         "--initialize-schema-only",
         StringComparison.OrdinalIgnoreCase));
+var buildOfflineSyncOnlyRequested = args.Any(
+    arg => arg.Equals(
+        "--build-offline-sync-only",
+        StringComparison.OrdinalIgnoreCase));
 var rolloutReadOnlyStartupRequested = args.Any(
         arg => arg.Equals(
             "--rollout-read-only-startup",
@@ -198,10 +202,24 @@ if (rolloutReadOnlyStartupRequested
         || maxScoreMaintenanceCommand is not null
         || acquisitionRecoveryCommandRequested
         || activeScrapeFailureIsolationCommand is not null
-        || initializeSchemaOnlyRequested))
+        || initializeSchemaOnlyRequested
+        || buildOfflineSyncOnlyRequested))
 {
     throw new ArgumentException(
         "Rollout read-only startup cannot run with schema or maintenance commands.");
+}
+if (buildOfflineSyncOnlyRequested
+    && (improvementNotificationRecoveryRequested
+        || scoreHistoryDedupMaintenanceCommand is not null
+        || soloFamilyRankingBackfillCommand is not null
+        || leaderboardRivalsRecomputeCommand is not null
+        || maxScoreMaintenanceCommand is not null
+        || acquisitionRecoveryCommandRequested
+        || activeScrapeFailureIsolationCommand is not null
+        || initializeSchemaOnlyRequested))
+{
+    throw new ArgumentException(
+        "Offline sync build cannot run with another one-shot schema or maintenance command.");
 }
 if (scoreHistoryDedupMaintenanceCommand is not null
     && (improvementNotificationRecoveryRequested
@@ -300,7 +318,8 @@ var strictOneShotWithoutHostedServices =
         leaderboardRivalsRecomputeCommand is not null,
         maxScoreMaintenanceCommand is not null,
         activeScrapeFailureIsolationCommand is not null)
-    || acquisitionRecoveryCommandRequested;
+    || acquisitionRecoveryCommandRequested
+    || buildOfflineSyncOnlyRequested;
 
 builder.Services.AddSingleton<
     IValidateOptions<ScraperOptions>,
@@ -774,9 +793,17 @@ if (configuredOfflineSyncOptions.Enabled)
         (OfflineRankingsSyncDomainHandler.DomainId,typeof(OfflineRankingsSyncDomainHandler)),(OfflineProfilesSyncDomainHandler.DomainId,typeof(OfflineProfilesSyncDomainHandler)) })
         builder.Services.AddSingleton(new SyncDomainRegistration(domain,1,offlineMinimum,null,type,DefaultIncluded:false));
 }
-if (OfflineSyncRole.RunsWorker(hostedWorkerMode,rolloutReadOnlyStartupRequested,configuredOfflineSyncOptions.Enabled))
+if (OfflineSyncRole.RunsWorker(hostedWorkerMode,rolloutReadOnlyStartupRequested,configuredOfflineSyncOptions.Enabled)
+    || buildOfflineSyncOnlyRequested)
 {
-    builder.Services.AddSingleton<OfflineSyncSourceFactory>();
+    builder.Services.AddSingleton(sp => new OfflineSyncSourceFactory(
+        sp.GetRequiredService<NpgsqlDataSource>(),
+        sp.GetRequiredService<ILoggerFactory>(),
+        sp.GetRequiredService<IOptions<ScraperOptions>>(),
+        sp.GetRequiredService<IOptions<FeatureOptions>>(),
+        sp.GetRequiredService<IOptions<BandRankHistoryOptions>>(),
+        sp.GetRequiredService<IOptions<PublicationCommitOptions>>(),
+        RuntimePostgresConnection(sp)));
     builder.Services.AddSingleton<OfflineGlobalSyncBuilder>();
     builder.Services.AddSingleton<OfflineGlobalSyncWorker>();
     builder.Services.AddSingleton<IOfflineGlobalSyncTrigger>(sp=>sp.GetRequiredService<OfflineGlobalSyncWorker>());
@@ -1337,6 +1364,157 @@ if (initializeSchemaOnlyRequested)
     }
     schemaLog.LogInformation(
         "--initialize-schema-only: database schema is current. Exiting.");
+    return;
+}
+
+if (buildOfflineSyncOnlyRequested)
+{
+    var offlineLog = app.Services.GetRequiredService<ILoggerFactory>()
+        .CreateLogger("OfflineSyncBuild");
+    var pgDs = app.Services.GetRequiredService<NpgsqlDataSource>();
+    await using (var checkConn = await pgDs.OpenConnectionAsync())
+    await using (var checkCmd = new NpgsqlCommand(
+        "SELECT to_regclass('public.sync_offline_state') IS NOT NULL AND to_regclass('public.sync_offline_subject_queue') IS NOT NULL",
+        checkConn))
+    {
+        if (await checkCmd.ExecuteScalarAsync() is not true)
+        {
+            throw new InvalidOperationException(
+                "Offline sync build requires current release schema. Run --initialize-schema-only first.");
+        }
+    }
+
+    var persistence = app.Services.GetRequiredService<GlobalLeaderboardPersistence>();
+    persistence.InitializeReadOnly();
+    var metaDb = app.Services.GetRequiredService<IMetaDatabase>();
+    var pointers = metaDb.GetPublicationPointerState();
+    var freeze = metaDb.GetPublicReadFreezeState();
+    if (!pointers.CurrentPublicationId.HasValue || freeze.IsFrozen)
+    {
+        throw new InvalidOperationException(
+            $"Offline sync build requires a current unfrozen publication (publication={pointers.CurrentPublicationId?.ToString() ?? "null"}, frozen={freeze.IsFrozen}).");
+    }
+
+    var publicationId = pointers.CurrentPublicationId.Value;
+    var startFreeze = freeze.StateUpdatedAtUtc;
+    bool StillPinned(int _)
+    {
+        var currentPointers = metaDb.GetPublicationPointerState();
+        var currentFreeze = metaDb.GetPublicReadFreezeState();
+        return currentPointers.CurrentPublicationId == publicationId
+            && !currentFreeze.IsFrozen
+            && currentFreeze.StateUpdatedAtUtc == startFreeze;
+    }
+
+    var totalSw = System.Diagnostics.Stopwatch.StartNew();
+    var globalSw = System.Diagnostics.Stopwatch.StartNew();
+    offlineLog.LogInformation(
+        "--build-offline-sync-only: building global offline sync domains for publication {Publication} (scrape {ScrapeId})...",
+        publicationId, pointers.PublishedScrapeId);
+    var globalBuilder = app.Services.GetRequiredService<OfflineGlobalSyncBuilder>();
+    var globalCommitted = await globalBuilder.BuildAsync(
+        publicationId,
+        pointers.PublishedScrapeId,
+        profilesDue: true,
+        startFreeze,
+        generation: 1,
+        StillPinned,
+        CancellationToken.None);
+    globalSw.Stop();
+    offlineLog.LogInformation(
+        "--build-offline-sync-only: global offline sync build {Outcome} in {ElapsedMs} ms.",
+        globalCommitted ? "committed" : "skipped/aborted",
+        globalSw.ElapsedMilliseconds);
+
+    var subjectsSw = System.Diagnostics.Stopwatch.StartNew();
+    var reconciler = app.Services.GetRequiredService<OfflineSubjectReconciler>();
+    await reconciler.ReconcileAsync(publicationId, refresh: false, CancellationToken.None);
+
+    var subjectWorker = app.Services.GetRequiredService<OfflineSubjectSyncWorker>();
+    var subjectOpts = app.Services.GetRequiredService<IOptions<OfflineSubjectSyncOptions>>().Value;
+    var unpooled = app.Services.GetRequiredService<PostgresUnpooledConnectionFactory>();
+    int batches = 0, claimedTotal = 0, progressedTotal = 0;
+    await using (var lease = OfflineSubjectSyncWorker.CreateWorkerConnection(pgDs, unpooled))
+    {
+        await lease.OpenAsync();
+        await using (var lockCmd = new NpgsqlCommand(OfflineSubjectSyncWorker.WorkerLockSql, lease))
+        {
+            if (await lockCmd.ExecuteScalarAsync() is not true)
+            {
+                throw new InvalidOperationException(
+                    "Could not acquire offline subject worker advisory lock; another subject worker is active.");
+            }
+        }
+
+        var leasePid = lease.ProcessID;
+        using var semaphore = new SemaphoreSlim(OfflineSubjectSyncWorker.Concurrency(subjectOpts.MaxConcurrency));
+        while (true)
+        {
+            if (!StillPinned(1))
+            {
+                offlineLog.LogWarning("--build-offline-sync-only: publication pointer moved or reads froze; stopping subject drain.");
+                break;
+            }
+
+            var batch = await subjectWorker.ClaimAsync(lease, CancellationToken.None);
+            if (batch.Length == 0) break;
+            batches++;
+            claimedTotal += batch.Length;
+            var results = await Task.WhenAll(batch.Select(async item =>
+            {
+                await semaphore.WaitAsync();
+                try { return await subjectWorker.ProcessAsync(item, CancellationToken.None, leaseBackendPid: leasePid); }
+                finally { semaphore.Release(); }
+            }));
+            var progressed = results.Count(x => x);
+            progressedTotal += progressed;
+            offlineLog.LogInformation(
+                "--build-offline-sync-only: subject batch {Batch} claimed={Claimed} progressed={Progressed} (total progressed={Total}).",
+                batches, batch.Length, progressed, progressedTotal);
+            if (progressed == 0) break;
+        }
+    }
+    subjectsSw.Stop();
+    totalSw.Stop();
+
+    long manifestCount, blobCount, subjectReadyCount, subjectQueueRemaining;
+    await using (var statConn = await pgDs.OpenConnectionAsync())
+    await using (var statCmd = new NpgsqlCommand("""
+        SELECT
+            (SELECT count(*) FROM sync_offline_manifest WHERE state = 'active'),
+            (SELECT count(*) FROM sync_offline_blob),
+            (SELECT count(*) FROM sync_offline_subject WHERE status = 'ready' AND built_publication_id = @pub),
+            (SELECT count(*) FROM sync_offline_subject_queue)
+        """, statConn))
+    {
+        statCmd.Parameters.AddWithValue("pub", publicationId);
+        await using var reader = await statCmd.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        manifestCount = reader.GetInt64(0);
+        blobCount = reader.GetInt64(1);
+        subjectReadyCount = reader.GetInt64(2);
+        subjectQueueRemaining = reader.GetInt64(3);
+    }
+
+    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new
+    {
+        publicationId,
+        publishedScrapeId = pointers.PublishedScrapeId,
+        globalCommitted,
+        globalElapsedMs = globalSw.ElapsedMilliseconds,
+        subjectsElapsedMs = subjectsSw.ElapsedMilliseconds,
+        totalElapsedMs = totalSw.ElapsedMilliseconds,
+        subjectBatches = batches,
+        subjectClaimed = claimedTotal,
+        subjectProgressed = progressedTotal,
+        activeManifests = manifestCount,
+        blobs = blobCount,
+        subjectsReadyForPublication = subjectReadyCount,
+        subjectQueueRemaining,
+    }));
+
+    if (!globalCommitted || subjectQueueRemaining > 0)
+        Environment.ExitCode = 2;
     return;
 }
 

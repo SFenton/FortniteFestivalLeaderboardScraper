@@ -15,9 +15,10 @@ public sealed class OfflineSyncSourceFactory : IDisposable
     public OfflineProfileSourceReader Profiles { get; }
 
     public OfflineSyncSourceFactory(NpgsqlDataSource source, ILoggerFactory logs, IOptions<ScraperOptions> scraper,
-        IOptions<FeatureOptions> features, IOptions<BandRankHistoryOptions> bandOptions, IOptions<PublicationCommitOptions> publicationOptions)
+        IOptions<FeatureOptions> features, IOptions<BandRankHistoryOptions> bandOptions, IOptions<PublicationCommitOptions> publicationOptions,
+        string? connectionString = null)
     {
-        var settings = new NpgsqlConnectionStringBuilder(source.ConnectionString)
+        var settings = new NpgsqlConnectionStringBuilder(connectionString ?? source.ConnectionString)
         { MaxPoolSize = 4, MinPoolSize = 0, ApplicationName = "fstworker-offline-sync" };
         settings["Options"] = "-c default_transaction_read_only=on -c statement_timeout=60s";
         _source = NpgsqlDataSource.Create(settings.ConnectionString);
