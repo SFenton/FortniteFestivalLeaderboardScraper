@@ -306,6 +306,23 @@ public sealed class SyncHintHubTests
         Assert.Equal(expected, socket.OutputCloseStatus);
     }
 
+    [Theory]
+    [InlineData(WebSocketMessageType.Text)]
+    [InlineData(WebSocketMessageType.Close)]
+    public async Task Stalled_close_is_cancelled_with_the_connection(WebSocketMessageType incoming)
+    {
+        var socket = new RecordingWebSocket(incoming: incoming, stallClose: true);
+        var connection = new SyncHintHub.SyncHintConnection(socket);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var run = connection.RunAsync(cancellation.Token);
+
+        await socket.CloseStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.Cancel();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(socket.CloseToken.CanBeCanceled);
+        Assert.True(socket.CloseToken.IsCancellationRequested);
+    }
+
     [Fact]
     public async Task Failed_websocket_accept_releases_the_connection_slot()
     {
@@ -546,7 +563,7 @@ public sealed class SyncHintHubTests
             }
             await fourthPoll.Task.WaitAsync(TimeSpan.FromSeconds(2));
         }
-        finally { await publisher.StopAsync(CancellationToken.None); }
+        finally { await publisher.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15)); }
     }
 
     private sealed class ManualTimeProvider : TimeProvider
@@ -579,9 +596,11 @@ public sealed class SyncHintHubTests
             TimeSpan period)
         {
             var timer = new ManualTimer(this, callback, state);
-            timer.Change(dueTime, period);
             lock (_gate)
+            {
+                timer.Change(dueTime, period);
                 _timers.Add(timer);
+            }
             return timer;
         }
 
@@ -637,18 +656,24 @@ public sealed class SyncHintHubTests
 
             public bool Change(TimeSpan dueTime, TimeSpan period)
             {
-                if (_disposed)
-                    return false;
-                _dueAtTicks = dueTime == Timeout.InfiniteTimeSpan
-                    ? null
-                    : _owner.GetTimestamp() + dueTime.Ticks;
-                return true;
+                lock (_owner._gate)
+                {
+                    if (_disposed)
+                        return false;
+                    _dueAtTicks = dueTime == Timeout.InfiniteTimeSpan
+                        ? null
+                        : _owner._monotonicTicks + dueTime.Ticks;
+                    return true;
+                }
             }
 
             public void Dispose()
             {
-                _disposed = true;
-                _dueAtTicks = null;
+                lock (_owner._gate)
+                {
+                    _disposed = true;
+                    _dueAtTicks = null;
+                }
             }
 
             public ValueTask DisposeAsync()
@@ -663,18 +688,24 @@ public sealed class SyncHintHubTests
     {
         private readonly int _expectedFrames;
         private readonly WebSocketMessageType? _incoming;
+        private readonly bool _stallClose;
         private WebSocketState _state =
             WebSocketState.Open;
 
         internal RecordingWebSocket(
             int expectedFrames = 1,
-            WebSocketMessageType? incoming = null)
+            WebSocketMessageType? incoming = null,
+            bool stallClose = false)
         {
             _expectedFrames = expectedFrames;
             _incoming = incoming;
+            _stallClose = stallClose;
         }
 
         internal WebSocketCloseStatus? OutputCloseStatus { get; private set; }
+        internal CancellationToken CloseToken { get; private set; }
+        internal TaskCompletionSource CloseStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal List<byte[]> SentFrames { get; } = [];
 
@@ -714,6 +745,10 @@ public sealed class SyncHintHubTests
         {
             OutputCloseStatus = closeStatus;
             _state = WebSocketState.CloseSent;
+            CloseToken = cancellationToken;
+            CloseStarted.TrySetResult();
+            if (_stallClose)
+                return Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             return Task.CompletedTask;
         }
 

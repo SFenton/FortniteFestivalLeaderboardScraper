@@ -11,9 +11,15 @@ public sealed class OfflineGlobalSyncWorker(IMetaDatabase meta, OfflineSyncRepos
     IOptions<OfflineSyncOptions> options, ILogger<OfflineGlobalSyncWorker> log, TimeProvider? time = null)
     : BackgroundService, IOfflineGlobalSyncTrigger
 {
-    private readonly Channel<string> _signals=Channel.CreateUnbounded<string>();
+    private readonly Channel<string> _signals=Channel.CreateBounded<string>(new BoundedChannelOptions(1)
+    {
+        FullMode = BoundedChannelFullMode.DropWrite,
+        SingleReader = true,
+        SingleWriter = false,
+    });
     private int _dirtyGeneration;
     public void Request(string reason) => _signals.Writer.TryWrite(reason);
+    internal bool TryTakeSignal() => _signals.Reader.TryRead(out _);
 
     internal static bool PublicationMatches(long? current,long pinned,PublicReadFreezeState freeze,DateTimeOffset? start,int generation,int dirtyGeneration) =>
         current==pinned && !freeze.IsFrozen && freeze.StateUpdatedAtUtc==start && generation==dirtyGeneration;
@@ -44,7 +50,7 @@ public sealed class OfflineGlobalSyncWorker(IMetaDatabase meta, OfflineSyncRepos
                 if(changed) Request("publication-or-freeze");
                 if(now>=nextReconcile) { Request("reconcile"); nextReconcile=now+options.Value.ReconcileInterval; }
                 if(IsProfilesRefreshDue(nextProfilesDue,now)) { Request("profiles-due"); nextProfilesDue=null; }
-                if(!freeze.IsFrozen && pointer.CurrentPublicationId.HasValue && _signals.Reader.TryRead(out _))
+                if(!freeze.IsFrozen && pointer.CurrentPublicationId.HasValue && TryTakeSignal())
                 {
                     if(!background.TryBeginBackgroundOperation(out var operation)) { Request("paused"); }
                     else

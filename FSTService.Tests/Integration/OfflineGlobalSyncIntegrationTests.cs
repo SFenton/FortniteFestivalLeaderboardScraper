@@ -51,23 +51,37 @@ public sealed class OfflineGlobalSyncIntegrationTests
         var repo=new OfflineSyncRepository(source);
         var store=new FileOfflineShardBlobStore(temp.Path,source.ConnectionString,NullLogger<FileOfflineShardBlobStore>.Instance,OfflineShardBlobStoreMode.Writer);
         var blob=await store.WriteRawFstcAsync("{}"u8.ToArray(),CancellationToken.None);
-        Task<IAsyncDisposable> gc;
-        await using(var shared=await store.AcquireSharedWriteLeaseAsync(CancellationToken.None))
+        using var gcCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        Task<IAsyncDisposable>? gc = null;
+        try
         {
-            gc=store.AcquireExclusiveGcLeaseAsync(CancellationToken.None);
-            Assert.False(gc.IsCompleted);
-            await using var conn=await source.OpenConnectionAsync();
-            await using(var tx=await conn.BeginTransactionAsync())
+            await using(var shared=await store.AcquireSharedWriteLeaseAsync(CancellationToken.None))
             {
-                await using(var cmd=new NpgsqlCommand("INSERT INTO sync_offline_blob(sha256,domain,shard_key,cols_sha256,wire_bytes,raw_bytes,rows,unreferenced_since) VALUES(@sha,'offline-meta','meta',@sha,@w,@r,1,now()-interval '2 days')",conn,tx))
-                {cmd.Parameters.AddWithValue("sha",blob.Sha256);cmd.Parameters.AddWithValue("w",blob.WireBytes);cmd.Parameters.AddWithValue("r",blob.RawBytes);await cmd.ExecuteNonQueryAsync();}
-                await store.MarkReferencedAsync(conn,tx,[blob.Sha256],CancellationToken.None);
-                await tx.CommitAsync();
+                gc=store.AcquireExclusiveGcLeaseAsync(gcCancellation.Token);
+                Assert.False(gc.IsCompleted);
+                await using var conn=await source.OpenConnectionAsync();
+                await using(var tx=await conn.BeginTransactionAsync())
+                {
+                    await using(var cmd=new NpgsqlCommand("INSERT INTO sync_offline_blob(sha256,domain,shard_key,cols_sha256,wire_bytes,raw_bytes,rows,unreferenced_since) VALUES(@sha,'offline-meta','meta',@sha,@w,@r,1,now()-interval '2 days')",conn,tx))
+                    {cmd.Parameters.AddWithValue("sha",blob.Sha256);cmd.Parameters.AddWithValue("w",blob.WireBytes);cmd.Parameters.AddWithValue("r",blob.RawBytes);await cmd.ExecuteNonQueryAsync();}
+                    await store.MarkReferencedAsync(conn,tx,[blob.Sha256],CancellationToken.None);
+                    await tx.CommitAsync();
+                }
+            }
+            Assert.Empty(await repo.ExpiredAsync(new HashSet<string>(),TimeSpan.FromHours(24),CancellationToken.None));
+            var exclusive=await gc.WaitAsync(TimeSpan.FromSeconds(15));
+            await exclusive.DisposeAsync();
+            gc = null;
+        }
+        finally
+        {
+            gcCancellation.Cancel();
+            if (gc is not null)
+            {
+                try { await using var pendingLease = await gc.WaitAsync(TimeSpan.FromSeconds(15)); }
+                catch (OperationCanceledException) { }
             }
         }
-        Assert.Empty(await repo.ExpiredAsync(new HashSet<string>(),TimeSpan.FromHours(24),CancellationToken.None));
-        var exclusive=await gc.WaitAsync(TimeSpan.FromSeconds(5));
-        await exclusive.DisposeAsync();
         var orphan=new OfflineBlobFile(new string('c',64),"",DateTimeOffset.UtcNow,1);
         await repo.SweepAsync(new HashSet<string>(),[orphan],TimeSpan.FromHours(24),CancellationToken.None);
         Assert.Empty(await repo.ExpiredAsync(new HashSet<string>(),TimeSpan.FromHours(24),CancellationToken.None));

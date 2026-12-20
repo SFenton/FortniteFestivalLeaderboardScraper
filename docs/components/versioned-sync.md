@@ -73,7 +73,8 @@ publication-route surface contract. A connection receives a full-state
 the current publication, available artwork and songs positions, changed-domain
 reasons, and a client spread delay derived from the connected population.
 Frames are at most 1 KiB. Each connection has a one-frame drop-oldest queue and
-a ten-second send timeout. Incoming text or binary data closes with WebSocket
+a ten-second send timeout. Closing the output is also cancellation-aware and
+bounded by ten seconds. Incoming text or binary data closes with WebSocket
 policy violation.
 
 `Sync:Offline:Enabled` defaults to `false`. When enabled, six opt-in domains

@@ -146,12 +146,14 @@ jobs:
         run: dotnet build FSTService.Tests/FSTService.Tests.csproj -c Release --no-restore
 
       - name: Run tests with coverage
+        timeout-minutes: 120
         run: >
           dotnet test FSTService.Tests/FSTService.Tests.csproj
           -c Release --no-build
           --logger trx --results-directory TestResults
           --collect:"XPlat Code Coverage"
           --settings FSTService.Tests/coverage.runsettings
+          --blame-hang --blame-hang-timeout 15m --blame-hang-dump-type none
 
       - name: Enforce minimum line coverage for FSTService
         shell: bash
@@ -197,6 +199,7 @@ jobs:
           path: |
             TestResults/*.trx
             TestResults/**/coverage.cobertura.xml
+            TestResults/**/*Sequence.xml
 
   test-web:
     needs: [version-bump]

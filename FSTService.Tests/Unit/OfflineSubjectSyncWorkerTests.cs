@@ -116,21 +116,29 @@ public sealed class OfflineSubjectSyncWorkerTests
         meta.GetCachedResponse(42, $"player:{key.Id}:::").Returns(_ =>
         {
             entered.TrySetResult(background.BackgroundToken);
-            hold.Task.GetAwaiter().GetResult();
+            hold.Task.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
             background.BackgroundToken.ThrowIfCancellationRequested();
             return null;
         });
         var running = Task.Run(() => worker.ProcessAsync(item, CancellationToken.None));
-        var operationToken = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        Assert.True(operationToken.CanBeCanceled);
-        var quiescence = background.WaitForBackgroundQuiescenceAsync();
-        Assert.False(quiescence.IsCompleted);
-        background.RequestPauseForScrape();
-        Assert.True(operationToken.IsCancellationRequested);
-        Assert.False(quiescence.IsCompleted);
-        hold.SetResult();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
-        await quiescence.WaitAsync(TimeSpan.FromSeconds(3));
+        try
+        {
+            var operationToken = await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.True(operationToken.CanBeCanceled);
+            var quiescence = background.WaitForBackgroundQuiescenceAsync();
+            Assert.False(quiescence.IsCompleted);
+            background.RequestPauseForScrape();
+            Assert.True(operationToken.IsCancellationRequested);
+            Assert.False(quiescence.IsCompleted);
+            hold.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(15)));
+            await quiescence.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+        finally
+        {
+            background.RequestPauseForScrape();
+            hold.TrySetResult();
+        }
         await store.DidNotReceive().AcquireSharedWriteLeaseAsync(Arg.Any<CancellationToken>());
         await store.DidNotReceive().WriteRawFstcAsync(Arg.Any<ReadOnlyMemory<byte>>(), Arg.Any<CancellationToken>());
         Assert.Empty(worker.BackedOffPairs(DateTimeOffset.UtcNow));

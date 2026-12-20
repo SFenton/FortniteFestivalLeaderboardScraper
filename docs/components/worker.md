@@ -319,7 +319,8 @@ Background registration and band work is paused and drained at scrape
 boundaries so it cannot race publication-critical work. Global offline sync,
 registered-subject builds and shared offline blob GC participate in the same
 background-quiescence fence; an active operation must exit before retention
-can observe quiescence.
+can observe quiescence. Global offline rebuild signals coalesce into one
+pending request while a build is running or publication is frozen.
 
 An external maintenance owner must not infer a stop boundary from retention
 cycle persistence: continuous-mode draining immediately precedes the next

@@ -14,6 +14,13 @@ test('current publish workflow satisfies the distribution contract', () => {
   assert.deepEqual(validatePublishImageWorkflow(workflow, dockerfile), []);
 });
 
+test('service coverage run bounds hangs and retains the test sequence', () => {
+  const serviceJob = workflow.slice(workflow.indexOf('\n  test:\n'), workflow.indexOf('\n  test-web:\n'));
+  assert.match(serviceJob, /timeout-minutes: 120/);
+  assert.match(serviceJob, /--blame-hang --blame-hang-timeout 15m --blame-hang-dump-type none/);
+  assert.ok(serviceJob.includes('TestResults/**/*Sequence.xml'));
+});
+
 test('web image installs from the immutable Yarn lockfile', () => {
   const mutated = dockerfile.replace('yarn install --immutable', 'yarn install');
   assert.ok(

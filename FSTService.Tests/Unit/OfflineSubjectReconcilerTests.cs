@@ -81,18 +81,25 @@ public sealed class OfflineSubjectReconcilerTests
         var inflight = reconciler.ReconcileAsync(42, false, CancellationToken.None, async ct =>
         {
             entered.SetResult(ct);
-            await release.Task;
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(15));
             ct.ThrowIfCancellationRequested();
         });
-        var linkedCt = await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        background.RequestPauseForScrape();
-        Assert.True(linkedCt.IsCancellationRequested);
-        var quiesced = background.WaitForBackgroundQuiescenceAsync();
-        await Task.Delay(25);
-        Assert.False(quiesced.IsCompleted);
-        release.SetResult();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => inflight);
-        await quiesced.WaitAsync(TimeSpan.FromSeconds(2));
+        try
+        {
+            var linkedCt = await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            background.RequestPauseForScrape();
+            Assert.True(linkedCt.IsCancellationRequested);
+            var quiesced = background.WaitForBackgroundQuiescenceAsync();
+            Assert.False(quiesced.IsCompleted);
+            release.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => inflight.WaitAsync(TimeSpan.FromSeconds(15)));
+            await quiesced.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+        finally
+        {
+            background.RequestPauseForScrape();
+            release.TrySetResult();
+        }
     }
 
     [Fact]
@@ -101,33 +108,40 @@ public sealed class OfflineSubjectReconcilerTests
         await using var source = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=unused");
         var meta = Substitute.For<IMetaDatabase>();
         var readyGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var waitCalled = 0;
         Task WaitAsync(CancellationToken ct)
         {
-            Interlocked.Increment(ref waitCalled);
+            if (Interlocked.Increment(ref waitCalled) == 3) allWaiting.TrySetResult();
             return readyGate.Task.WaitAsync(ct);
         }
 
-        var reconciler = new OfflineSubjectReconciler(source, meta, new(), new BackgroundWorkCoordinator(),
+        using var reconciler = new OfflineSubjectReconciler(source, meta, new(), new BackgroundWorkCoordinator(),
             Options.Create(new OfflineSubjectSyncOptions()), NullLogger<OfflineSubjectReconciler>.Instance, waitForReady: WaitAsync);
         var store = Substitute.For<IOfflineShardBlobStore>();
-        var worker = new OfflineSubjectSyncWorker(source, null!, store, meta, new(), new BackgroundWorkCoordinator(),
+        using var worker = new OfflineSubjectSyncWorker(source, null!, store, meta, new(), new BackgroundWorkCoordinator(),
             Options.Create(new OfflineSubjectSyncOptions()), NullLogger<OfflineSubjectSyncWorker>.Instance, waitForReady: WaitAsync);
-        var gc = new OfflineBlobGcWorker(new OfflineSyncRepository(source), store, [], new BackgroundWorkCoordinator(),
+        using var gc = new OfflineBlobGcWorker(new OfflineSyncRepository(source), store, [], new BackgroundWorkCoordinator(),
             Options.Create(new OfflineSyncOptions()), NullLogger<OfflineBlobGcWorker>.Instance, waitForReady: WaitAsync);
 
         using var cts = new CancellationTokenSource();
         await reconciler.StartAsync(cts.Token);
         await worker.StartAsync(cts.Token);
         await gc.StartAsync(cts.Token);
-        await Task.Delay(50);
-
-        Assert.Equal(3, Volatile.Read(ref waitCalled));
-        meta.DidNotReceive().GetPublicationPointerState();
-        meta.DidNotReceive().GetPublicReadFreezeState();
-
-        await reconciler.StopAsync(CancellationToken.None);
-        await worker.StopAsync(CancellationToken.None);
-        await gc.StopAsync(CancellationToken.None);
+        try
+        {
+            await allWaiting.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(3, Volatile.Read(ref waitCalled));
+            meta.DidNotReceive().GetPublicationPointerState();
+            meta.DidNotReceive().GetPublicReadFreezeState();
+        }
+        finally
+        {
+            cts.Cancel();
+            await Task.WhenAll(
+                reconciler.StopAsync(CancellationToken.None),
+                worker.StopAsync(CancellationToken.None),
+                gc.StopAsync(CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(15));
+        }
     }
 }

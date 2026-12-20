@@ -243,10 +243,10 @@ public sealed class SyncHintHub
                     if (_socket.State
                         == WebSocketState.CloseReceived)
                     {
-                        await _socket.CloseOutputAsync(
+                        await CloseOutputAsync(
                             WebSocketCloseStatus.NormalClosure,
                             "Goodbye",
-                            CancellationToken.None);
+                            cancellationToken);
                     }
 
                     return;
@@ -256,13 +256,24 @@ public sealed class SyncHintHub
                     is WebSocketMessageType.Text
                     or WebSocketMessageType.Binary)
                 {
-                    await _socket.CloseOutputAsync(
+                    await CloseOutputAsync(
                         WebSocketCloseStatus.PolicyViolation,
                         "Receive-only endpoint",
-                        CancellationToken.None);
+                        cancellationToken);
                     return;
                 }
             }
+        }
+
+        private async Task CloseOutputAsync(
+            WebSocketCloseStatus status,
+            string description,
+            CancellationToken cancellationToken)
+        {
+            using var timeout =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(SendTimeoutSeconds));
+            await _socket.CloseOutputAsync(status, description, timeout.Token);
         }
     }
 }

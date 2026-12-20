@@ -153,6 +153,9 @@ Database initializer readiness tests use a one-minute cancellation bound:
 initializer exceptions still propagate, while the larger bound prevents
 coverage instrumentation and concurrent per-test PostgreSQL setup from turning
 runner scheduling latency into a false `TaskCanceledException`.
+The CI coverage step has a 120-minute ceiling and uses a 15-minute
+no-completion hang detector; its test sequence is uploaded without process
+dumps when a hang is detected.
 
 Focused registered-band correctness and progress validation:
 

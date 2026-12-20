@@ -15,6 +15,22 @@ namespace FSTService.Tests.Unit;
 
 public sealed class OfflineGlobalSyncWorkerTests
 {
+    [Fact]
+    public void Global_worker_coalesces_pending_signals_and_accepts_a_later_signal()
+    {
+        var worker = new OfflineGlobalSyncWorker(null!, null!, null!, null!, [], new(),
+            Options.Create(new OfflineSyncOptions()), NullLogger<OfflineGlobalSyncWorker>.Instance);
+        using (worker)
+        {
+            for (var i = 0; i < 10_000; i++) worker.Request("publication");
+            Assert.True(worker.TryTakeSignal());
+            Assert.False(worker.TryTakeSignal());
+            worker.Request("retry");
+            Assert.True(worker.TryTakeSignal());
+            Assert.False(worker.TryTakeSignal());
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -27,7 +43,7 @@ public sealed class OfflineGlobalSyncWorkerTests
         using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused");
         var store = Substitute.For<IOfflineShardBlobStore>();
         var references = Substitute.For<IOfflineBlobReferenceSource>();
-        var log = new TestLogger<OfflineBlobGcWorker>();
+        var log = new GcLogger();
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
         using var gc = new OfflineBlobGcWorker(new OfflineSyncRepository(source), store, [references], new(),
             Options.Create(new OfflineSyncOptions { Enabled = enabled }), log, clock);
@@ -45,14 +61,26 @@ public sealed class OfflineGlobalSyncWorkerTests
         await gc.StartAsync(CancellationToken.None);
         try
         {
-            await Task.Delay(50);
-            var entry = Assert.Single(log.Entries);
+            var entry = await log.Entry.Task.WaitAsync(TimeSpan.FromSeconds(15));
             Assert.Equal(LogLevel.Warning, entry.Level);
             Assert.IsType<InvalidOperationException>(entry.Exception);
             Assert.Equal("Offline blob GC requires the file store.", entry.Exception.Message);
             await references.DidNotReceive().GetReferencedSha256sAsync(Arg.Any<CancellationToken>());
         }
-        finally { await gc.StopAsync(CancellationToken.None); }
+        finally { await gc.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15)); }
+    }
+
+    private sealed class GcLogger : ILogger<OfflineBlobGcWorker>
+    {
+        public TaskCompletionSource<TestLogger<OfflineBlobGcWorker>.TestLogEntry> Entry { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull =>
+            NullLogger<OfflineBlobGcWorker>.Instance.BeginScope(state)!;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            Entry.TrySetResult(new(logLevel, eventId, formatter(state, exception), exception));
     }
 
     [Fact]
@@ -75,17 +103,25 @@ public sealed class OfflineGlobalSyncWorkerTests
         {
             entered.TrySetResult(token);
             try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
-            catch (OperationCanceledException) { await hold.Task; throw; }
+            catch (OperationCanceledException) { await hold.Task.WaitAsync(TimeSpan.FromSeconds(15)); throw; }
         });
-        var operationToken = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        var quiescence = background.WaitForBackgroundQuiescenceAsync();
-        Assert.False(quiescence.IsCompleted);
-        background.RequestPauseForScrape();
-        Assert.True(operationToken.IsCancellationRequested);
-        Assert.False(quiescence.IsCompleted);
-        hold.SetResult();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
-        await quiescence.WaitAsync(TimeSpan.FromSeconds(3));
+        try
+        {
+            var operationToken = await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            var quiescence = background.WaitForBackgroundQuiescenceAsync();
+            Assert.False(quiescence.IsCompleted);
+            background.RequestPauseForScrape();
+            Assert.True(operationToken.IsCancellationRequested);
+            Assert.False(quiescence.IsCompleted);
+            hold.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(15)));
+            await quiescence.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+        finally
+        {
+            background.RequestPauseForScrape();
+            hold.TrySetResult();
+        }
         Assert.False(await gc.SweepAsync(CancellationToken.None, _ => throw new InvalidOperationException("paused")));
         background.ResumeAfterScrape();
         Assert.True(await gc.SweepAsync(CancellationToken.None, _ => Task.CompletedTask));

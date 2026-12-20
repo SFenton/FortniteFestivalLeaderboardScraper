@@ -52,7 +52,7 @@ public sealed class OfflineSubjectSyncPostgresTests
         }
         finally
         {
-            await worker.StopAsync(CancellationToken.None);
+            await worker.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15));
         }
         Assert.Equal(1, logger.BatchCount);
     }
@@ -246,6 +246,7 @@ public sealed class OfflineSubjectSyncPostgresTests
         }
         await OfflineSubjectSql.CleanupUnregisteredAsync(connA, txA, [Id], CancellationToken.None);
 
+        var secondDeleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondTx = Task.Run(async () =>
         {
             await using var connB = await source.OpenConnectionAsync();
@@ -255,14 +256,24 @@ public sealed class OfflineSubjectSyncPostgresTests
                 delB.Parameters.AddWithValue("id", Id);
                 await delB.ExecuteNonQueryAsync();
             }
+            secondDeleted.TrySetResult();
             await OfflineSubjectSql.CleanupUnregisteredAsync(connB, txB, [Id], CancellationToken.None);
             await txB.CommitAsync();
         });
 
-        await Task.Delay(50);
-        Assert.False(secondTx.IsCompleted);
-        await txA.CommitAsync();
-        await secondTx;
+        var firstCommitted = false;
+        try
+        {
+            await secondDeleted.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.False(secondTx.IsCompleted);
+            await txA.CommitAsync();
+            firstCommitted = true;
+        }
+        finally
+        {
+            if (!firstCommitted) await txA.RollbackAsync();
+        }
+        await secondTx.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal(0L, await Count(source, "SELECT COUNT(*) FROM sync_offline_subject"));
         Assert.Equal(6L, await Count(source, "SELECT revision FROM sync_offline_watermark WHERE key='offline-subjects'"));
     }
@@ -447,7 +458,7 @@ public sealed class OfflineSubjectSyncPostgresTests
             {
                 var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 unregister = Task.Run(() => { started.SetResult(); return meta.UnregisterUser("device", Id); });
-                return started.Task;
+                return started.Task.WaitAsync(TimeSpan.FromSeconds(15));
             });
         Assert.True(result);
         Assert.True(await unregister!.WaitAsync(TimeSpan.FromSeconds(10)));
