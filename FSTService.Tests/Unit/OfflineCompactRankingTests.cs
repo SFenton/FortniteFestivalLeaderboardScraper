@@ -28,7 +28,9 @@ public sealed class OfflineCompactRankingTests
                 "account" => OfflineCompactRankingPayloads.Account(JsonSerializer.Deserialize<AccountRankingDto>(expected, OfflineShardEncoders.Json)!),
                 "composite" => OfflineCompactRankingPayloads.Composite(JsonSerializer.Deserialize<CompositeRankingDto>(expected, OfflineShardEncoders.Json)!),
                 "family" => OfflineCompactRankingPayloads.Family(JsonSerializer.Deserialize<SoloFamilyRankingDto>(expected, OfflineShardEncoders.Json)!),
-                "combo" => OfflineCompactRankingPayloads.Combo(JsonSerializer.Deserialize<ComboLeaderboardEntry>(expected, OfflineShardEncoders.Json)!),
+                "combo" => OfflineCompactRankingPayloads.Combo(
+                    JsonSerializer.Deserialize<ComboLeaderboardEntry>(expected, OfflineShardEncoders.Json)!,
+                    sample.GetProperty("expected").GetProperty("totalChartedSongs").GetInt32()),
                 "band" => OfflineCompactRankingPayloads.Band(JsonSerializer.Deserialize<BandTeamRankingDto>(expected, OfflineShardEncoders.Json)!),
                 _ => throw new InvalidOperationException()
             };
@@ -43,9 +45,12 @@ public sealed class OfflineCompactRankingTests
     [Fact]
     public void Song_limits_overflow_threshold_and_format_are_explicit()
     {
-        Assert.Equal(2, OfflineGlobalSyncBuilder.FormatVersion);
+        Assert.Equal(3, OfflineGlobalSyncBuilder.FormatVersion);
         Assert.Equal(200, OfflineSyncLimits.GlobalRankingsTopN);
         Assert.Equal(10, OfflineSyncLimits.SongBandBoardTopN);
+        Assert.Equal(0, OfflineSyncLimits.MaxBandCombosPerType);
+        Assert.Equal<string?>((IEnumerable<string?>)[null], OfflineGlobalSyncBuilder.BandRankingScopeCodes(["c1", "c2"]));
+        Assert.Equal<string?>((IEnumerable<string?>)[null, "c1"], OfflineGlobalSyncBuilder.BandRankingScopeCodes(["c1", "c2"], maxCombos: 1));
         var rows = Enumerable.Range(0, 500).Select(i => new LeaderboardEntryDto { Score = i < 20 ? 100001 : 95000 }).ToArray();
         Assert.Equal(30, OfflineShardEncoders.OverflowRows(rows, 100000));
         Assert.Equal(10, OfflineShardEncoders.OverflowRows(rows, null));

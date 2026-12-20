@@ -12687,6 +12687,136 @@ public sealed partial class MetaDatabase : IMetaDatabase
         return (entries, totalEntries);
     }
 
+    public Dictionary<string, Dictionary<string, SongBandLeaderboardEntryDto>> GetAllSongBandLeaderboardEntriesForAccount(string accountId)
+    {
+        var result = new Dictionary<string, Dictionary<string, SongBandLeaderboardEntryDto>>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(accountId))
+            return result;
+
+        using var conn = _ds.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            WITH PagedEntries AS (
+                SELECT DISTINCT ON (cble.song_id, cble.band_type)
+                    cble.song_id,
+                    cble.band_type,
+                    cble.team_key,
+                    cble.entry_instrument_combo AS instrument_combo,
+                    cble.team_members,
+                    cble.score,
+                    cble.accuracy,
+                    cble.is_full_combo,
+                    cble.stars,
+                    cble.difficulty,
+                    cble.season,
+                    COALESCE(cble.end_time, '') AS end_time,
+                    cble.rank AS effective_rank,
+                    cble.total_entries
+                FROM current_band_leaderboard_entries cble
+                INNER JOIN band_current_projection_scope bcps
+                    ON bcps.song_id = cble.song_id
+                   AND bcps.band_type = cble.band_type
+                   AND bcps.ranking_scope = cble.ranking_scope
+                   AND bcps.scope_combo_id = cble.scope_combo_id
+                   AND bcps.published_generation = cble.projection_generation
+                WHERE cble.ranking_scope = 'overall'
+                  AND cble.scope_combo_id = ''
+                  AND cble.band_type IN ('Band_Duets', 'Band_Trios', 'Band_Quad')
+                  AND @accountId = ANY(cble.team_members)
+                ORDER BY cble.song_id ASC, cble.band_type ASC, cble.rank ASC
+            )
+            SELECT
+                pe.song_id,
+                pe.band_type,
+                pe.team_key,
+                pe.instrument_combo,
+                pe.score,
+                pe.accuracy,
+                pe.is_full_combo,
+                pe.stars,
+                pe.difficulty,
+                pe.season,
+                pe.effective_rank,
+                pe.total_entries,
+                (pe.effective_rank::DOUBLE PRECISION / NULLIF(pe.total_entries, 0)) * 100.0 AS percentile,
+                NULLIF(pe.end_time, '') AS end_time,
+                pe.team_members,
+                COALESCE(
+                    ARRAY_AGG(bms.account_id ORDER BY bms.member_index) FILTER (WHERE bms.account_id IS NOT NULL),
+                    ARRAY[]::TEXT[]
+                ) AS account_ids,
+                COALESCE(
+                    ARRAY_AGG(COALESCE(bms.instrument_id, -1) ORDER BY bms.member_index) FILTER (WHERE bms.account_id IS NOT NULL),
+                    ARRAY[]::INT[]
+                ) AS instrument_ids,
+                COALESCE(
+                    ARRAY_AGG(COALESCE(bms.score, -1) ORDER BY bms.member_index) FILTER (WHERE bms.account_id IS NOT NULL),
+                    ARRAY[]::INT[]
+                ) AS member_scores,
+                COALESCE(
+                    ARRAY_AGG(COALESCE(bms.accuracy, -1) ORDER BY bms.member_index) FILTER (WHERE bms.account_id IS NOT NULL),
+                    ARRAY[]::INT[]
+                ) AS member_accuracies,
+                COALESCE(
+                    ARRAY_AGG(
+                        CASE
+                            WHEN bms.is_full_combo IS TRUE THEN 1
+                            WHEN bms.is_full_combo IS FALSE THEN 0
+                            ELSE -1
+                        END
+                        ORDER BY bms.member_index
+                    ) FILTER (WHERE bms.account_id IS NOT NULL),
+                    ARRAY[]::INT[]
+                ) AS member_full_combos,
+                COALESCE(
+                    ARRAY_AGG(COALESCE(bms.stars, -1) ORDER BY bms.member_index) FILTER (WHERE bms.account_id IS NOT NULL),
+                    ARRAY[]::INT[]
+                ) AS member_stars,
+                COALESCE(
+                    ARRAY_AGG(COALESCE(bms.difficulty, -1) ORDER BY bms.member_index) FILTER (WHERE bms.account_id IS NOT NULL),
+                    ARRAY[]::INT[]
+                ) AS member_difficulties
+            FROM PagedEntries pe
+            LEFT JOIN band_member_stats bms
+                ON bms.song_id = pe.song_id
+               AND bms.band_type = pe.band_type
+               AND bms.team_key = pe.team_key
+               AND bms.instrument_combo = pe.instrument_combo
+            GROUP BY
+                pe.song_id,
+                pe.band_type,
+                pe.team_key,
+                pe.instrument_combo,
+                pe.team_members,
+                pe.score,
+                pe.accuracy,
+                pe.is_full_combo,
+                pe.stars,
+                pe.difficulty,
+                pe.season,
+                pe.end_time,
+                pe.total_entries,
+                pe.effective_rank
+            ORDER BY pe.song_id ASC, pe.band_type ASC;
+            """;
+        cmd.Parameters.AddWithValue("accountId", accountId);
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var songId = reader.GetString(0);
+            var bandType = reader.GetString(1);
+            var entry = ReadSongBandLeaderboardEntry(reader, bandType, offset: 2);
+            if (!result.TryGetValue(songId, out var byBandType))
+            {
+                byBandType = new Dictionary<string, SongBandLeaderboardEntryDto>(StringComparer.Ordinal);
+                result[songId] = byBandType;
+            }
+            byBandType[bandType] = entry;
+        }
+        return result;
+    }
+
     public SongBandLeaderboardEntryDto? GetSongBandLeaderboardEntryForAccount(string songId, string bandType, string accountId, string? comboId = null, bool requireCurrentProjection = false)
     {
         using var conn = _ds.OpenConnection();
@@ -13020,71 +13150,73 @@ public sealed partial class MetaDatabase : IMetaDatabase
     {
         var entries = new List<SongBandLeaderboardEntryDto>();
         while (reader.Read())
+            entries.Add(ReadSongBandLeaderboardEntry(reader, bandType, offset: 0));
+        return entries;
+    }
+
+    private static SongBandLeaderboardEntryDto ReadSongBandLeaderboardEntry(NpgsqlDataReader reader, string bandType, int offset)
+    {
+        var teamKey = reader.GetString(offset + 0);
+        var rawCombo = reader.GetString(offset + 1);
+        var teamMembers = reader.GetFieldValue<string[]>(offset + 12);
+        var memberAccountIds = reader.GetFieldValue<string[]>(offset + 13);
+        var memberInstrumentIds = reader.GetFieldValue<int[]>(offset + 14);
+        var memberScores = reader.GetFieldValue<int[]>(offset + 15);
+        var memberAccuracies = reader.GetFieldValue<int[]>(offset + 16);
+        var memberFullComboValues = reader.GetFieldValue<int[]>(offset + 17);
+        var memberStars = reader.GetFieldValue<int[]>(offset + 18);
+        var memberDifficulties = reader.GetFieldValue<int[]>(offset + 19);
+        var entrySeason = reader.IsDBNull(offset + 7) ? (int?)null : reader.GetInt32(offset + 7);
+        var members = new List<PlayerBandMemberDto>();
+
+        if (memberAccountIds.Length > 0)
         {
-            var teamKey = reader.GetString(0);
-            var rawCombo = reader.GetString(1);
-            var teamMembers = reader.GetFieldValue<string[]>(12);
-            var memberAccountIds = reader.GetFieldValue<string[]>(13);
-            var memberInstrumentIds = reader.GetFieldValue<int[]>(14);
-            var memberScores = reader.GetFieldValue<int[]>(15);
-            var memberAccuracies = reader.GetFieldValue<int[]>(16);
-            var memberFullComboValues = reader.GetFieldValue<int[]>(17);
-            var memberStars = reader.GetFieldValue<int[]>(18);
-            var memberDifficulties = reader.GetFieldValue<int[]>(19);
-            var entrySeason = reader.IsDBNull(7) ? (int?)null : reader.GetInt32(7);
-            var members = new List<PlayerBandMemberDto>();
-
-            if (memberAccountIds.Length > 0)
+            for (var i = 0; i < memberAccountIds.Length; i++)
             {
-                for (var i = 0; i < memberAccountIds.Length; i++)
+                var instrument = i < memberInstrumentIds.Length
+                    ? BandInstrumentMapping.ToLeaderboardType(memberInstrumentIds[i])
+                    : null;
+                members.Add(new PlayerBandMemberDto
                 {
-                    var instrument = i < memberInstrumentIds.Length
-                        ? BandInstrumentMapping.ToLeaderboardType(memberInstrumentIds[i])
-                        : null;
-                    members.Add(new PlayerBandMemberDto
-                    {
-                        AccountId = memberAccountIds[i],
-                        Instruments = instrument is null ? [] : [instrument],
-                        Score = ReadOptionalNonNegative(memberScores, i),
-                        Accuracy = ReadOptionalNonNegative(memberAccuracies, i),
-                        IsFullCombo = ReadOptionalBool(memberFullComboValues, i),
-                        Stars = ReadOptionalNonNegative(memberStars, i),
-                        Difficulty = ReadOptionalNonNegative(memberDifficulties, i),
-                        Season = entrySeason,
-                    });
-                }
+                    AccountId = memberAccountIds[i],
+                    Instruments = instrument is null ? [] : [instrument],
+                    Score = ReadOptionalNonNegative(memberScores, i),
+                    Accuracy = ReadOptionalNonNegative(memberAccuracies, i),
+                    IsFullCombo = ReadOptionalBool(memberFullComboValues, i),
+                    Stars = ReadOptionalNonNegative(memberStars, i),
+                    Difficulty = ReadOptionalNonNegative(memberDifficulties, i),
+                    Season = entrySeason,
+                });
             }
-            else
-            {
-                members.AddRange(teamMembers.Select(accountId => new PlayerBandMemberDto { AccountId = accountId }));
-            }
-
-            entries.Add(new SongBandLeaderboardEntryDto
-            {
-                BandId = BandIdentity.CreateBandId(bandType, teamKey),
-                BandType = bandType,
-                TeamKey = teamKey,
-                ComboId = string.IsNullOrWhiteSpace(rawCombo) ? null : BandComboIds.FromEpicRawCombo(rawCombo),
-                Members = members,
-                Score = reader.GetInt32(2),
-                Accuracy = reader.IsDBNull(3) ? 0 : reader.GetInt32(3),
-                IsFullCombo = !reader.IsDBNull(4) && reader.GetBoolean(4),
-                Stars = reader.IsDBNull(5) ? 0 : reader.GetInt32(5),
-                Difficulty = reader.IsDBNull(6) ? 0 : reader.GetInt32(6),
-                Season = entrySeason ?? 0,
-                Rank = reader.GetInt32(8),
-                Percentile = reader.IsDBNull(10) ? 0 : reader.GetDouble(10),
-                EndTime = reader.IsDBNull(11) ? null : reader.GetString(11),
-                OfflineAccuracyKnown = !reader.IsDBNull(3),
-                OfflineFullCombo = reader.IsDBNull(4) ? null : reader.GetBoolean(4),
-                OfflineStars = reader.IsDBNull(5) ? null : reader.GetInt32(5),
-                OfflineSeason = entrySeason,
-                OfflineDifficulty = reader.IsDBNull(6) ? null : reader.GetInt32(6),
-                OfflinePercentile = reader.IsDBNull(10) ? null : reader.GetDouble(10),
-            });
+        }
+        else
+        {
+            members.AddRange(teamMembers.Select(accountId => new PlayerBandMemberDto { AccountId = accountId }));
         }
 
-        return entries;
+        return new SongBandLeaderboardEntryDto
+        {
+            BandId = BandIdentity.CreateBandId(bandType, teamKey),
+            BandType = bandType,
+            TeamKey = teamKey,
+            ComboId = string.IsNullOrWhiteSpace(rawCombo) ? null : BandComboIds.FromEpicRawCombo(rawCombo),
+            Members = members,
+            Score = reader.GetInt32(offset + 2),
+            Accuracy = reader.IsDBNull(offset + 3) ? 0 : reader.GetInt32(offset + 3),
+            IsFullCombo = !reader.IsDBNull(offset + 4) && reader.GetBoolean(offset + 4),
+            Stars = reader.IsDBNull(offset + 5) ? 0 : reader.GetInt32(offset + 5),
+            Difficulty = reader.IsDBNull(offset + 6) ? 0 : reader.GetInt32(offset + 6),
+            Season = entrySeason ?? 0,
+            Rank = reader.GetInt32(offset + 8),
+            Percentile = reader.IsDBNull(offset + 10) ? 0 : reader.GetDouble(offset + 10),
+            EndTime = reader.IsDBNull(offset + 11) ? null : reader.GetString(offset + 11),
+            OfflineAccuracyKnown = !reader.IsDBNull(offset + 3),
+            OfflineFullCombo = reader.IsDBNull(offset + 4) ? null : reader.GetBoolean(offset + 4),
+            OfflineStars = reader.IsDBNull(offset + 5) ? null : reader.GetInt32(offset + 5),
+            OfflineSeason = entrySeason,
+            OfflineDifficulty = reader.IsDBNull(offset + 6) ? null : reader.GetInt32(offset + 6),
+            OfflinePercentile = reader.IsDBNull(offset + 10) ? null : reader.GetDouble(offset + 10),
+        };
     }
 
     private static int? ReadOptionalNonNegative(IReadOnlyList<int> values, int index) =>

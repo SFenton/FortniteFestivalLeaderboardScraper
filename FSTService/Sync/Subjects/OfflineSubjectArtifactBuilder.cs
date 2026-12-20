@@ -13,7 +13,7 @@ namespace FSTService.Sync.Subjects;
 
 /// <summary>Builds publication-pinned subject artifacts outside the commit transaction.</summary>
 public sealed class OfflineSubjectArtifactBuilder(NpgsqlDataSource source, IMetaDatabase meta, GlobalLeaderboardPersistence persistence,
-    IOptions<JsonOptions> json, PublicReadGateService gate)
+    IOptions<JsonOptions> json, PublicReadGateService gate, ImprovementNotificationService? notifications = null)
 {
     public sealed record Artifact(string Key, byte[] Json, int Rows);
     public sealed record BuildResult(string Status, long? Publication, Artifact[] Artifacts, DateTimeOffset? StartFreeze = null);
@@ -69,6 +69,12 @@ public sealed class OfflineSubjectArtifactBuilder(NpgsqlDataSource source, IMeta
             foreach (var group in new[] { "all", "duos", "trios", "quads" })
                 groups[group] = persistence.GetPlayerBandsList(subject.Id, group, 1, null);
             Add(artifacts, "p.bands", new { groups }, pin);
+            var bandSongEntries = meta.GetAllSongBandLeaderboardEntriesForAccount(subject.Id);
+            var bandSongNames = meta.GetDisplayNames(
+                bandSongEntries.Values.SelectMany(byType => byType.Values.SelectMany(entry => entry.Members.Select(member => member.AccountId))));
+            Add(artifacts, "p.band_song_scores", BuildBandSongScoresDoc(bandSongEntries, bandSongNames), pin);
+            if (notifications is not null)
+                Add(artifacts, "p.notifications", notifications.GetPlayerNotifications(subject.Id, limit: null, includeExpired: false), pin);
             var all = meta.GetCachedResponse(pin, $"rivals-all:{subject.Id}");
             if (all is not null) AddRivalsAllArtifacts(artifacts, all.Value.Json, pin, json.Value.SerializerOptions);
             if (rivals.Count > 0) Add(artifacts, "p.rivals_lb", new { instruments = rivals }, pin);
@@ -119,6 +125,52 @@ public sealed class OfflineSubjectArtifactBuilder(NpgsqlDataSource source, IMeta
         if (BandIdentity.CreateBandId(bandType, teamKey) != id) throw new InvalidDataException($"Registered band ID mismatch: {id}");
         return (bandType, teamKey);
     }
+
+    internal static object BuildBandSongScoresDoc(
+        IReadOnlyDictionary<string, Dictionary<string, SongBandLeaderboardEntryDto>> entriesBySong,
+        IReadOnlyDictionary<string, string> names)
+    {
+        var mappedBandSongs = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+        foreach (var (songId, byType) in entriesBySong)
+        {
+            var mappedByType = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (var (bandType, entry) in byType)
+                mappedByType[bandType] = MapSongBandLeaderboardEntry(entry, names);
+            mappedBandSongs[songId] = mappedByType;
+        }
+        return new { songs = mappedBandSongs };
+    }
+
+    private static object MapSongBandLeaderboardEntry(
+        SongBandLeaderboardEntryDto entry,
+        IReadOnlyDictionary<string, string> names) => new
+        {
+            entry.BandId,
+            entry.BandType,
+            entry.TeamKey,
+            entry.ComboId,
+            Members = entry.Members.Select(member => new
+            {
+                member.AccountId,
+                DisplayName = names.GetValueOrDefault(member.AccountId),
+                member.Instruments,
+                member.Score,
+                member.Accuracy,
+                member.IsFullCombo,
+                member.Stars,
+                member.Difficulty,
+                member.Season,
+            }).ToList(),
+            entry.Score,
+            entry.Rank,
+            entry.Accuracy,
+            entry.IsFullCombo,
+            entry.Stars,
+            entry.Difficulty,
+            entry.Season,
+            entry.Percentile,
+            entry.EndTime,
+        };
 
     private static JsonElement Raw(byte[] value) => JsonSerializer.Deserialize<JsonElement>(value);
     internal static byte[] SerializeArtifact(string key, object body, long publication, JsonSerializerOptions options)

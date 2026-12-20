@@ -296,6 +296,47 @@ public sealed class OfflineSubjectSyncWorkerTests
         Assert.Equal(12, totalCombos);
     }
 
+    [Fact]
+    public void Band_song_scores_artifact_maps_duos_trios_quads_entries_with_member_names()
+    {
+        var opts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var entries = new Dictionary<string, Dictionary<string, SongBandLeaderboardEntryDto>>(StringComparer.Ordinal)
+        {
+            ["song-1"] = new(StringComparer.Ordinal)
+            {
+                ["Band_Duets"] = new SongBandLeaderboardEntryDto
+                {
+                    BandId = "11111111-1111-1111-1111-111111111111",
+                    BandType = "Band_Duets",
+                    TeamKey = "acct-a:acct-b",
+                    Score = 450000,
+                    Rank = 14,
+                    Accuracy = 99500,
+                    IsFullCombo = true,
+                    Stars = 5,
+                    Difficulty = 4,
+                    Season = 8,
+                    Percentile = 2.5,
+                    Members =
+                    [
+                        new PlayerBandMemberDto { AccountId = "acct-a", Instruments = ["Solo_Guitar"], Score = 230000 },
+                        new PlayerBandMemberDto { AccountId = "acct-b", Instruments = ["Solo_Bass"], Score = 220000 },
+                    ],
+                },
+            },
+        };
+        var doc = OfflineSubjectArtifactBuilder.BuildBandSongScoresDoc(
+            entries,
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["acct-a"] = "Alice", ["acct-b"] = "Bob" });
+        var artifact = OfflineSubjectArtifactBuilder.SerializeArtifact("p.band_song_scores", doc, 42, opts);
+        using var parsed = JsonDocument.Parse(artifact);
+        var duet = parsed.RootElement.GetProperty("doc").GetProperty("songs").GetProperty("song-1").GetProperty("Band_Duets");
+        Assert.Equal(14, duet.GetProperty("rank").GetInt32());
+        Assert.Equal(450000, duet.GetProperty("score").GetInt32());
+        Assert.Equal("Alice", duet.GetProperty("members")[0].GetProperty("displayName").GetString());
+        Assert.Equal("Bob", duet.GetProperty("members")[1].GetProperty("displayName").GetString());
+    }
+
     private static PublicationPointerState Pointer(long? publication) => new(publication, null, null, null, null);
     private static PublicReadGateService Gate(IMetaDatabase meta) => new(meta, NullLogger<PublicReadGateService>.Instance);
     private static OfflineSubjectSyncWorker Worker(NpgsqlDataSource source, IMetaDatabase meta, TimeProvider? clock = null,

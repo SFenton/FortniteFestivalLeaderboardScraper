@@ -9,9 +9,12 @@ namespace FSTService.Sync.Offline;
 /// <summary>Builds all global offline shards from isolated read-only publication sources.</summary>
 public sealed class OfflineGlobalSyncBuilder(OfflineSyncSourceFactory sources, OfflineSyncRepository repository, IOfflineShardBlobStore store)
 {
-    public const int FormatVersion = 2;
+    public const int FormatVersion = 3;
     public static readonly string[] Metrics=["adjusted","weighted","totalscore","fcrate","maxscore"];
     public static readonly string[] BandMetrics=["adjusted","weighted","totalscore","fcrate"];
+
+    internal static string?[] BandRankingScopeCodes(IEnumerable<string> comboIds, int maxCombos = OfflineSyncLimits.MaxBandCombosPerType) =>
+        maxCombos > 0 ? [null, ..comboIds.Take(maxCombos)] : [null];
 
     internal static IReadOnlyDictionary<string,string[]> RankingMetricScopes() =>
         Enumerable.Range(0,9).ToDictionary(i=>$"solo:inst:{i}",_=>Metrics,StringComparer.Ordinal)
@@ -129,8 +132,9 @@ public sealed class OfflineGlobalSyncBuilder(OfflineSyncSourceFactory sources, O
         {
             ct.ThrowIfCancellationRequested();
             var index=OfflineBandType.FromWire(type);
-            var combos=meta.GetBandRankingCombos(type,usePublishedSnapshot:true).Take(OfflineSyncLimits.MaxBandCombosPerType).ToArray();
-            var codes=new string?[]{null}.Concat(combos.Select(x=>x.ComboId)).ToArray();
+            var codes=OfflineSyncLimits.MaxBandCombosPerType > 0
+                ? BandRankingScopeCodes(meta.GetBandRankingCombos(type,usePublishedSnapshot:true).Select(x=>x.ComboId))
+                : [null];
             foreach(var combo in codes)
             {
                 ct.ThrowIfCancellationRequested();
@@ -146,11 +150,13 @@ public sealed class OfflineGlobalSyncBuilder(OfflineSyncSourceFactory sources, O
         }
         foreach(var group in ComboIds.InstrumentGroups.Select((v,i)=>(v,i)))
         {
+            var comboId=ComboIds.FromMask(group.v);
+            var totalChartedSongs=ComboIds.ToInstruments(comboId).Sum(i=>global.GetOrCreateInstrumentDb(i).GetTotalChartedSongs());
             foreach(var metric in Metrics.Select((x,i)=>(x,i)))
             {
-                var data=meta.GetComboLeaderboard(ComboIds.FromMask(group.v),metric.x,1,OfflineSyncLimits.GlobalRankingsTopN);
+                var data=meta.GetComboLeaderboard(comboId,metric.x,1,OfflineSyncLimits.GlobalRankingsTopN);
                 foreach(var row in data.Entries) accounts.Add(row.AccountId);
-                scopes[$"band:combos:{group.i}"].Add(new(0,ComboIds.FromMask(group.v),metric.i,data.TotalAccounts,data.Entries.Select(x=>new OfflineShardEncoders.Stat(0,x.Rank,x.TotalScore,null,x.FullComboCount,x.SongsPlayed,OfflineCompactRankingPayloads.Combo(x),x.AccountId)).ToArray()));
+                scopes[$"band:combos:{group.i}"].Add(new(0,comboId,metric.i,data.TotalAccounts,data.Entries.Select(x=>new OfflineShardEncoders.Stat(0,x.Rank,x.TotalScore,null,x.FullComboCount,x.SongsPlayed,OfflineCompactRankingPayloads.Combo(x,totalChartedSongs),x.AccountId)).ToArray()));
             }
         }
         // Live directory subjects are strictly accounts/bands appearing on synced Top-N leaderboards and rankings (plus band members), per WS-1 §2.1.

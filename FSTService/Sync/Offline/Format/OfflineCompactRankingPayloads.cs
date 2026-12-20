@@ -43,9 +43,9 @@ public static class OfflineCompactRankingPayloads
         rmp = Optional(x.RawMaxScorePercent), rwr = Optional(x.RawWeightedRating)
     });
 
-    /// <summary>Encode a combo ranking; chart totals are not supplied by this service DTO.</summary>
-    public static string Combo(ComboLeaderboardEntry x) => Encode(new {
-        v = 2, ar = Number(x.AdjustedRating), wr = Number(x.WeightedRating), fcr = Number(x.FcRate), msp = Number(x.MaxScorePercent)
+    /// <summary>Encode a combo ranking, including the combined charted song total across its instruments.</summary>
+    public static string Combo(ComboLeaderboardEntry x, int totalChartedSongs = 0) => Encode(new {
+        v = 2, tcs = totalChartedSongs, ar = Number(x.AdjustedRating), wr = Number(x.WeightedRating), fcr = Number(x.FcRate), msp = Number(x.MaxScorePercent)
     });
 
     /// <summary>Encode a band team ranking, omitting directory and stat-column values.</summary>

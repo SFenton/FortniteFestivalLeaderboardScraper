@@ -492,6 +492,7 @@ public interface IMetaDatabase : IDisposable
     BandSongPerformanceExtremesResult GetBandSongPerformanceExtremes(string bandType, string teamKey, string? comboId = null, int limit = 5, BandSongPerformanceReadMode readMode = BandSongPerformanceReadMode.Published);
     (List<SongBandLeaderboardEntryDto> Entries, int TotalEntries) GetSongBandLeaderboard(string songId, string bandType, int limit = 25, int offset = 0, string? comboId = null, bool requireCurrentProjection = false);
     SongBandLeaderboardEntryDto? GetSongBandLeaderboardEntryForAccount(string songId, string bandType, string accountId, string? comboId = null, bool requireCurrentProjection = false);
+    Dictionary<string, Dictionary<string, SongBandLeaderboardEntryDto>> GetAllSongBandLeaderboardEntriesForAccount(string accountId) => new(StringComparer.Ordinal);
     SongBandLeaderboardEntryDto? GetSongBandLeaderboardEntryForTeam(string songId, string bandType, string teamKey, string? comboId = null, bool requireCurrentProjection = false);
     IReadOnlyList<string> GetBandLeaderboardSongIds();
     List<BandComboCatalogEntry> GetBandRankingCombos(string bandType, bool usePublishedSnapshot = false);
