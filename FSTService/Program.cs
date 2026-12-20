@@ -787,11 +787,11 @@ if (configuredOfflineSyncOptions.Enabled)
     builder.Services.AddSingleton<OfflineBandboardsSyncDomainHandler>();
     builder.Services.AddSingleton<OfflineRankingsSyncDomainHandler>();
     builder.Services.AddSingleton<OfflineProfilesSyncDomainHandler>();
-    foreach (var (domain,type) in new (string,Type)[] {
-        (OfflineMetaSyncDomainHandler.DomainId,typeof(OfflineMetaSyncDomainHandler)),(OfflineDirSyncDomainHandler.DomainId,typeof(OfflineDirSyncDomainHandler)),
-        (OfflineBoardsSyncDomainHandler.DomainId,typeof(OfflineBoardsSyncDomainHandler)),(OfflineBandboardsSyncDomainHandler.DomainId,typeof(OfflineBandboardsSyncDomainHandler)),
-        (OfflineRankingsSyncDomainHandler.DomainId,typeof(OfflineRankingsSyncDomainHandler)),(OfflineProfilesSyncDomainHandler.DomainId,typeof(OfflineProfilesSyncDomainHandler)) })
-        builder.Services.AddSingleton(new SyncDomainRegistration(domain,1,offlineMinimum,null,type,DefaultIncluded:false));
+    foreach (var (domain,type,version) in new (string,Type,int)[] {
+        (OfflineMetaSyncDomainHandler.DomainId,typeof(OfflineMetaSyncDomainHandler),OfflineMetaSyncDomainHandler.SchemaVersion),(OfflineDirSyncDomainHandler.DomainId,typeof(OfflineDirSyncDomainHandler),OfflineDirSyncDomainHandler.SchemaVersion),
+        (OfflineBoardsSyncDomainHandler.DomainId,typeof(OfflineBoardsSyncDomainHandler),OfflineBoardsSyncDomainHandler.SchemaVersion),(OfflineBandboardsSyncDomainHandler.DomainId,typeof(OfflineBandboardsSyncDomainHandler),OfflineBandboardsSyncDomainHandler.SchemaVersion),
+        (OfflineRankingsSyncDomainHandler.DomainId,typeof(OfflineRankingsSyncDomainHandler),OfflineRankingsSyncDomainHandler.SchemaVersion),(OfflineProfilesSyncDomainHandler.DomainId,typeof(OfflineProfilesSyncDomainHandler),OfflineProfilesSyncDomainHandler.SchemaVersion) })
+        builder.Services.AddSingleton(new SyncDomainRegistration(domain,version,offlineMinimum,null,type,DefaultIncluded:false));
 }
 if (OfflineSyncRole.RunsWorker(hostedWorkerMode,rolloutReadOnlyStartupRequested,configuredOfflineSyncOptions.Enabled)
     || buildOfflineSyncOnlyRequested)

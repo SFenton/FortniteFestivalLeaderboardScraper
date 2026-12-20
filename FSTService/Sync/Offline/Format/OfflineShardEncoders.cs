@@ -20,14 +20,14 @@ public static class OfflineShardEncoders
     public static int Accuracy(int? value) => value is >= 0 and <= 1_000_000 ? value.Value : -1;
     public static int OverflowRows(IReadOnlyList<LeaderboardEntryDto> rows, int? rawMax)
     {
-        if (!rawMax.HasValue) return Math.Min(OfflineSyncLimits.TopN, rows.Count);
+        if (!rawMax.HasValue) return Math.Min(OfflineSyncLimits.SongBoardTopN, rows.Count);
         var threshold = (int)(rawMax.Value * (1.0 + -5.0 / 100.0)); var valid = 0;
-        for (var i = 0; i < Math.Min(rows.Count, OfflineSyncLimits.OverflowCap); i++)
+        for (var i = 0; i < Math.Min(rows.Count, OfflineSyncLimits.SongBoardOverflowCap); i++)
         {
             if (rows[i].Score <= threshold) valid++;
-            if (i >= OfflineSyncLimits.TopN - 1 && valid >= OfflineSyncLimits.TopN) return i + 1;
+            if (i >= OfflineSyncLimits.SongBoardTopN - 1 && valid >= OfflineSyncLimits.SongBoardTopN) return i + 1;
         }
-        return Math.Min(rows.Count, OfflineSyncLimits.OverflowCap);
+        return Math.Min(rows.Count, OfflineSyncLimits.SongBoardOverflowCap);
     }
 
     public static void Meta(Utf8JsonWriter w, IEnumerable<KeyValuePair<string,string>> values)
@@ -91,7 +91,7 @@ public static class OfflineShardEncoders
         Array(w,"season",members.Select(x=>x.m.Season)); w.WriteEndObject(); w.WriteEndObject();
     }
 
-    public sealed record Stat(int Subject,int Rank,long? Score,int? Pct,int? Fc,int? Played,string? Payload);
+    public sealed record Stat(int Subject,int Rank,long? Score,int? Pct,int? Fc,int? Played,string? Payload,string? SubjectId = null);
     public sealed record Scope(int Kind,string Code,int Metric,int Total,Stat[] Rows);
     public static void Scopes(Utf8JsonWriter w, IReadOnlyList<Scope> scopes)
     {

@@ -93,7 +93,7 @@ public sealed class OfflineSyncRepository(NpgsqlDataSource source) : IOfflineSub
         int[] watermarks, IEnumerable<(int Kind, string Id, int Ordinal)> newOrdinals, long publication, string fingerprint,
         bool profiles, DateTimeOffset? profilesBuiltAt, double deadRatio, IEnumerable<(string Domain, string Key, OfflineShard Shard, string ColsSha)> blobs,
         IOfflineShardBlobStore store, DateTimeOffset? startFreeze, Func<int,bool> stillValid, int generation,
-        CancellationToken ct, Func<CancellationToken,Task>? beforePublicationCheck = null)
+        CancellationToken ct, Func<CancellationToken,Task>? beforePublicationCheck = null, int targetFormatVersion = 1)
     {
         await using var conn = await source.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
@@ -189,7 +189,7 @@ public sealed class OfflineSyncRepository(NpgsqlDataSource source) : IOfflineSub
             ? """UPDATE sync_offline_state SET ledger_epoch=@e,dir_epoch=@dir,format_version=@f,last_build_publication_id=@p,last_build_fingerprint=@finger,dead_ordinal_ratio=@dead,profiles_publication_id=CASE WHEN @profiles THEN @p ELSE profiles_publication_id END,profiles_dir_epoch=CASE WHEN @profiles THEN @dir ELSE profiles_dir_epoch END,profiles_built_at=CASE WHEN @profiles THEN @built ELSE profiles_built_at END,updated_at=now() WHERE id; INSERT INTO sync_offline_watermark(key,epoch,revision,updated_at) VALUES('offline-global',@e,1,now()) ON CONFLICT(key) DO UPDATE SET epoch=excluded.epoch,revision=sync_offline_watermark.revision+1,updated_at=now()"""
             : """UPDATE sync_offline_state SET ledger_epoch=@e,dir_epoch=@dir,format_version=@f,last_build_publication_id=@p,last_build_fingerprint=@finger,dead_ordinal_ratio=@dead,profiles_publication_id=CASE WHEN @profiles THEN @p ELSE profiles_publication_id END,profiles_dir_epoch=CASE WHEN @profiles THEN @dir ELSE profiles_dir_epoch END,profiles_built_at=CASE WHEN @profiles THEN @built ELSE profiles_built_at END,updated_at=now() WHERE id""", conn, tx))
         {
-            cmd.Parameters.AddWithValue("e", targetEpoch); cmd.Parameters.AddWithValue("dir", targetDir); cmd.Parameters.AddWithValue("f", 1);
+            cmd.Parameters.AddWithValue("e", targetEpoch); cmd.Parameters.AddWithValue("dir", targetDir); cmd.Parameters.AddWithValue("f", targetFormatVersion);
             cmd.Parameters.AddWithValue("p", publication); cmd.Parameters.AddWithValue("finger", fingerprint); cmd.Parameters.AddWithValue("profiles", profiles);
             cmd.Parameters.AddWithValue("built", (object?)profilesBuiltAt ?? DBNull.Value); cmd.Parameters.AddWithValue("dead", (float)deadRatio);
             await cmd.ExecuteNonQueryAsync(ct);

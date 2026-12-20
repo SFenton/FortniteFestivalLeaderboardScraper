@@ -47,7 +47,7 @@ public sealed class OfflineSyncEndpointTests
         var types=new[]{typeof(OfflineMetaSyncDomainHandler),typeof(OfflineDirSyncDomainHandler),typeof(OfflineBoardsSyncDomainHandler),typeof(OfflineBandboardsSyncDomainHandler),typeof(OfflineRankingsSyncDomainHandler),typeof(OfflineProfilesSyncDomainHandler)};
         foreach(var type in types) builder.Services.AddSingleton(type);
         Assert.True(AppVersion.TryParse("0.1.0",out var minimum));
-        builder.Services.AddSingleton(provider=>new SyncDomainRegistry(types.Select(type=>new SyncDomainRegistration((string)type.GetField("DomainId")!.GetRawConstantValue()!,1,minimum,null,type,false)),provider));
+        builder.Services.AddSingleton(provider=>new SyncDomainRegistry(types.Select(type=>new SyncDomainRegistration((string)type.GetField("DomainId")!.GetRawConstantValue()!, (int)type.GetField("SchemaVersion")!.GetRawConstantValue()!,minimum,null,type,false)),provider));
         await using var app=builder.Build();
         app.UseRateLimiter(); app.MapSyncEndpoints();
         await app.StartAsync();
@@ -56,12 +56,12 @@ public sealed class OfflineSyncEndpointTests
         var path=$"/api/sync?appVersion=1.0&domains={domains}";
         var cold=await client.GetAsync(path); Assert.Equal(HttpStatusCode.OK,cold.StatusCode);
         var coldBody=await cold.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.All(coldBody.GetProperty("domains").EnumerateObject(),x=>Assert.Equal("building",x.Value.GetProperty("status").GetString()));
+        Assert.All(coldBody.GetProperty("domains").EnumerateObject(),x=>{Assert.Equal("building",x.Value.GetProperty("status").GetString());Assert.Equal(x.Name=="offline-rankings"?2:1,x.Value.GetProperty("schemaVersion").GetInt32());});
         var ready=new OfflineSyncSnapshot(new(1,1,1,null,null,null,null,null,null),types.Select((type,i)=>(Key:(string)type.GetField("DomainId")!.GetRawConstantValue()!,Manifest:new OfflineManifest(1,i+1,42,1,[new("a",new string('a',64),1,1,1)],[]))).ToDictionary(x=>x.Key,x=>x.Manifest),null,DateTimeOffset.UtcNow);
         cache.Swap(ready);
         var response=await client.GetAsync(path);
         var body=await response.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.All(body.GetProperty("domains").EnumerateObject(),x=>{Assert.Equal("ready",x.Value.GetProperty("status").GetString());Assert.Equal(42,x.Value.GetProperty("publicationId").GetInt64());});
+        Assert.All(body.GetProperty("domains").EnumerateObject(),x=>{Assert.Equal("ready",x.Value.GetProperty("status").GetString());Assert.Equal(42,x.Value.GetProperty("publicationId").GetInt64());Assert.Equal(x.Name=="offline-rankings"?2:1,x.Value.GetProperty("schemaVersion").GetInt32());});
         Assert.NotEqual(cold.Headers.ETag,response.Headers.ETag);
         cache.Swap(ready with {RefreshFailed=true});
         var unavailable=await client.GetAsync(path);
