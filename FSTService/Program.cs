@@ -10,6 +10,7 @@ using FSTService.Scraping.Replay;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
 using FSTService.Sync.Hints;
+using FSTService.Sync.Shop;
 using FSTService.Sync.Songs;
 using FSTService.Sync.Offline;
 using FSTService.Sync.Subjects;
@@ -333,6 +334,9 @@ builder.Services.AddOptions<ArtworkSyncOptions>()
 builder.Services.AddOptions<SongsSyncOptions>()
     .Bind(builder.Configuration.GetSection(SongsSyncOptions.Section))
     .ValidateOnStart();
+builder.Services.AddOptions<ShopSyncOptions>()
+    .Bind(builder.Configuration.GetSection(ShopSyncOptions.Section))
+    .ValidateOnStart();
 builder.Services.AddOptions<SyncHintOptions>()
     .Bind(builder.Configuration.GetSection(SyncHintOptions.Section));
 builder.Services.AddOptions<OfflineSyncOptions>()
@@ -376,6 +380,11 @@ var configuredSongsSyncOptions =
         .GetSection(SongsSyncOptions.Section)
         .Get<SongsSyncOptions>()
     ?? new SongsSyncOptions();
+var configuredShopSyncOptions =
+    builder.Configuration
+        .GetSection(ShopSyncOptions.Section)
+        .Get<ShopSyncOptions>()
+    ?? new ShopSyncOptions();
 var configuredOfflineSyncOptions = builder.Configuration.GetSection(OfflineSyncOptions.Section).Get<OfflineSyncOptions>() ?? new OfflineSyncOptions();
 builder.Services.AddHttpClient(
         ArtworkSyncMirrorService.HttpClientName,
@@ -747,6 +756,8 @@ builder.Services.AddSingleton<ArtworkSyncStore>();
 builder.Services.AddSingleton<ArtworkSyncDomainHandler>();
 builder.Services.AddSingleton<SongsSyncStore>();
 builder.Services.AddSingleton<SongsSyncDomainHandler>();
+builder.Services.AddSingleton<ShopSyncStore>();
+builder.Services.AddSingleton<ShopSyncDomainHandler>();
 builder.Services.AddSingleton<OfflineSyncManifestCache>();
 builder.Services.AddSingleton<OfflineSyncRepository>();
 builder.Services.AddSingleton<OfflineSubjectReadStore>();
@@ -845,6 +856,21 @@ builder.Services.AddSingleton(
         null,
         typeof(SongsSyncDomainHandler),
         DefaultIncluded: false));
+if (!AppVersion.TryParse(
+        configuredShopSyncOptions.MinAppVersion,
+        out var shopSyncMinimumAppVersion))
+{
+    throw new InvalidOperationException(
+        "The configured shop sync minimum app version is invalid.");
+}
+builder.Services.AddSingleton(
+    new SyncDomainRegistration(
+        ShopSyncDomainHandler.DomainId,
+        ShopSyncDomainHandler.SchemaVersion,
+        shopSyncMinimumAppVersion,
+        null,
+        typeof(ShopSyncDomainHandler),
+        DefaultIncluded: false));
 builder.Services.AddSingleton<SyncDomainRegistry>();
 var hostsArtworkSyncMirror =
     hostedServicePlan.RegisterArtworkSyncMirror
@@ -880,6 +906,24 @@ else
     builder.Services.TryAddSingleton<
         ISongsSyncTrigger,
         NullSongsSyncTrigger>();
+}
+var hostsShopSyncProjection =
+    hostedWorkerMode is HostedWorkerMode.ApiOnly
+        or HostedWorkerMode.FrontendOnly
+    && configuredShopSyncOptions.Enabled
+    && !strictOneShotWithoutHostedServices;
+if (hostsShopSyncProjection)
+{
+    builder.Services.AddSingleton<ShopSyncProjectionService>();
+    builder.Services.AddSingleton<IShopSyncTrigger>(
+        services => services
+            .GetRequiredService<ShopSyncProjectionService>());
+}
+else
+{
+    builder.Services.TryAddSingleton<
+        IShopSyncTrigger,
+        NullShopSyncTrigger>();
 }
 builder.Services.AddSingleton<
     FSTService.Api.PublicationRecoveryCoordinator>();
@@ -1274,6 +1318,11 @@ else
         {
             builder.Services.AddPublicationStartupGatedHostedService<
                 SongsSyncProjectionService>();
+        }
+        if (hostsShopSyncProjection)
+        {
+            builder.Services.AddPublicationStartupGatedHostedService<
+                ShopSyncProjectionService>();
         }
         if (hostedServicePlan.RegisterRegistrationBackfill)
         {

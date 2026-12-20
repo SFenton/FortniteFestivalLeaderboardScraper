@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using FSTService.Api;
 using FSTService.Sync.Artwork;
+using FSTService.Sync.Shop;
 using FSTService.Sync.Songs;
 using FSTService.Sync.Offline;
 using Microsoft.Extensions.Options;
@@ -37,6 +38,8 @@ public sealed class SyncHintPublisherService
     private readonly ArtworkSyncStore _artwork;
     private readonly ArtworkSyncOptions _artworkOptions;
     private readonly SongsSyncOptions _songsOptions;
+    private readonly ShopSyncStore? _shop;
+    private readonly ShopSyncOptions _shopOptions;
     private readonly SyncHintOptions _options;
     private readonly PublicationReadContextService _readContext;
     private readonly StartupInitializer? _startup;
@@ -63,13 +66,17 @@ public sealed class SyncHintPublisherService
         OfflineSyncManifestCache? offline = null,
         IOptions<OfflineSyncOptions>? offlineOptions = null,
         ILogger<SyncHintPublisherService>? log = null,
-        IOfflineSubjectWatermarkReader? subjectWatermarks = null)
+        IOfflineSubjectWatermarkReader? subjectWatermarks = null,
+        ShopSyncStore? shop = null,
+        IOptions<ShopSyncOptions>? shopOptions = null)
     {
         _hub = hub;
         _songs = songs;
         _artwork = artwork;
         _artworkOptions = artworkOptions.Value;
         _songsOptions = songsOptions.Value;
+        _shop = shop;
+        _shopOptions = shopOptions?.Value ?? new();
         _options = options.Value;
         _readContext = readContext;
         _startup = startup;
@@ -339,7 +346,7 @@ public sealed class SyncHintPublisherService
 
     internal void PublishChanged(string[] changed)
     {
-        var v1 = changed.Where(x => x is "publication" or "songs" or "artwork").ToArray();
+        var v1 = changed.Where(x => x is "publication" or "songs" or "artwork" or "shop").ToArray();
         if (v1.Length > 0) _hub.Broadcast(1, SerializeFrame("sync_changed", v1, GetSpreadMs(), 1));
         var subjects = changed.Contains("offline-subjects", StringComparer.Ordinal) || _subjectsDirty;
         if (subjects) _subjectsDirty = true;
@@ -395,7 +402,7 @@ public sealed class SyncHintPublisherService
         if (version == 1)
             return bytes.LongLength <= 1024 ? bytes : throw new InvalidOperationException("Sync hint frame exceeds the 1 KiB protocol limit.");
         if (bytes.LongLength <= 4096) return bytes;
-        state = state.Where(x => x.Key is "artwork" or "songs" or "offline-meta" or "offline-subjects")
+        state = state.Where(x => x.Key is "artwork" or "songs" or "shop" or "offline-meta" or "offline-subjects")
             .ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
         var trimmed = new Dictionary<string, object?> { ["type"] = type, ["v"] = version, ["seq"] = Interlocked.Read(ref counter),
             ["publicationId"] = _readContext.GetPointers().CurrentPublicationId, ["domains"] = state };
@@ -425,6 +432,16 @@ public sealed class SyncHintPublisherService
             {
                 result["songs"] =
                     $"{songs.Epoch}.{songs.Revision}";
+            }
+        }
+
+        if (_shopOptions.Enabled && _shop is not null)
+        {
+            var shop = _shop.GetView();
+            if (shop is not null)
+            {
+                result["shop"] =
+                    $"{shop.Epoch}.{shop.Revision}";
             }
         }
 
@@ -467,6 +484,9 @@ public sealed class SyncHintPublisherService
             _songs.GetView() is { } songs
                 ? $"{songs.Epoch}.{songs.Revision}"
                 : null,
+            _shop?.GetView() is { } shop
+                ? $"{shop.Epoch}.{shop.Revision}"
+                : null,
             _offline?.Current.Manifests.ToDictionary(x => x.Key, x => $"{x.Value.Epoch}.{x.Value.Revision}", StringComparer.Ordinal) ?? new(StringComparer.Ordinal),
             _subjectWatermarks is null ? _offline?.Current.SubjectsPosition : _cachedSubjectPosition);
 
@@ -491,6 +511,14 @@ public sealed class SyncHintPublisherService
         {
             yield return "songs";
         }
+
+        if (!string.Equals(
+                previous.Shop,
+                next.Shop,
+                StringComparison.Ordinal))
+        {
+            yield return "shop";
+        }
         foreach (var domain in next.Offline.Keys.Union(previous.Offline.Keys))
             if (!previous.Offline.TryGetValue(domain, out var a) || !next.Offline.TryGetValue(domain, out var b) || a != b)
                 yield return domain;
@@ -513,6 +541,7 @@ public sealed class SyncHintPublisherService
         long? PublicationId,
         string? Artwork,
         string? Songs,
+        string? Shop,
         Dictionary<string, string> Offline,
         string? Subjects);
 }
