@@ -91,6 +91,66 @@ public sealed class OfflineShardFormatTests
         Assert.Equal(0,pct[0].GetInt32()); Assert.Equal(JsonValueKind.Null,pct[1].ValueKind); Assert.Equal(JsonValueKind.Null,pct[2].ValueKind);
     }
 
+    [Fact]
+    public void Nullable_encoders_and_number_writer_preserve_nulls_and_reject_nonfinite_numbers()
+    {
+        Assert.Equal([1, -1, 0], OfflineShardEncoders.Ints([1, null, 0]));
+        Assert.Equal(-1, OfflineShardEncoders.Pct(null));
+        Assert.Equal(250000, OfflineShardEncoders.Pct(.25));
+
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            OfflineShardEncoders.String(writer, "missing", null);
+            OfflineShardEncoders.String(writer, "present", "hello");
+            OfflineShardWriter.Number(writer, "absent", null);
+            OfflineShardWriter.Number(writer, "number", 1.25);
+            writer.WriteEndObject();
+        }
+        using var doc = JsonDocument.Parse(stream.ToArray());
+        Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("missing").ValueKind);
+        Assert.Equal("hello", doc.RootElement.GetProperty("present").GetString());
+        Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("absent").ValueKind);
+        Assert.Equal(1.25, doc.RootElement.GetProperty("number").GetDouble());
+
+        foreach (var value in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+        {
+            using var invalidStream = new MemoryStream();
+            using var writer = new Utf8JsonWriter(invalidStream);
+            writer.WriteStartObject();
+            Assert.Throws<ArgumentException>(() => OfflineShardWriter.Number(writer, "bad", value));
+        }
+    }
+
+    [Fact]
+    public void Bucket_and_wire_enums_distinguish_unknown_and_known_values()
+    {
+        Assert.Equal((int)(Fnv1a32.Hash("foobar") % OfflineSyncLimits.BoardBuckets), Fnv1a32.Bucket("foobar"));
+        Assert.Equal(-1, OfflineBandType.FromWire(null));
+        Assert.Equal(-1, OfflineBandType.FromWire("unknown"));
+        Assert.Equal(0, OfflineBandType.FromWire(BandInstrumentMapping.AllBandTypes[0]));
+        Assert.Equal(-1, OfflineInstrumentEnum.FromCanonical(null));
+        Assert.Equal(-1, OfflineInstrumentEnum.FromCanonical("unknown"));
+        Assert.Equal(-1, OfflineInstrumentEnum.FromEpic(null));
+        Assert.Equal(0, OfflineInstrumentEnum.FromCanonical(ComboIds.CanonicalOrder[0]));
+    }
+
+    [Fact]
+    public void Board_overflow_extends_for_invalid_top_scores_but_stops_at_cap()
+    {
+        var top = OfflineSyncLimits.SongBoardTopN;
+        var cap = OfflineSyncLimits.SongBoardOverflowCap;
+        var rows = Enumerable.Range(0, cap + 1)
+            .Select(i => new LeaderboardEntryDto { AccountId = i.ToString(), Score = i < 2 ? 1000 : 950 })
+            .ToArray();
+        Assert.Equal(top, OfflineShardEncoders.OverflowRows(rows, null));
+        Assert.Equal(top + 2, OfflineShardEncoders.OverflowRows(rows, 1000));
+        var overThreshold = Enumerable.Range(0, cap + 1)
+            .Select(i => new LeaderboardEntryDto { AccountId = i.ToString(), Score = 1000 }).ToArray();
+        Assert.Equal(cap, OfflineShardEncoders.OverflowRows(overThreshold, 1000));
+    }
+
     internal static Dictionary<string,(string Domain,string Shard,Action<Utf8JsonWriter> Columns,object Expected)> Cases()
     {
         var all=new Dictionary<string,(string,string,Action<Utf8JsonWriter>,object)>(StringComparer.Ordinal);

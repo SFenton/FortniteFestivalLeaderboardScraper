@@ -22,6 +22,111 @@ namespace FSTService.Tests.Unit;
 public sealed class SyncHintHubTests
 {
     [Fact]
+    public async Task Broadcast_routes_only_to_the_requested_protocol_version_and_releases_slots()
+    {
+        var hub = new SyncHintHub(
+            Options.Create(new SyncHintOptions { MaxPerIp = 2 }),
+            NullLogger<SyncHintHub>.Instance);
+        var v1 = new RecordingWebSocket(expectedFrames: 2);
+        var v2 = new RecordingWebSocket(expectedFrames: 2);
+        static DefaultHttpContext Context(WebSocket socket)
+        {
+            var feature = Substitute.For<IHttpWebSocketFeature>();
+            feature.IsWebSocketRequest.Returns(true);
+            feature.AcceptAsync(Arg.Any<WebSocketAcceptContext>()).Returns(Task.FromResult(socket));
+            var context = new DefaultHttpContext();
+            context.Connection.RemoteIpAddress = IPAddress.Loopback;
+            context.Features.Set(feature);
+            return context;
+        }
+
+        using var c1 = new CancellationTokenSource();
+        using var c2 = new CancellationTokenSource();
+        var first = hub.AcceptAsync(Context(v1), 1, () => "hello-1"u8.ToArray(), c1.Token);
+        var second = hub.AcceptAsync(Context(v2), 2, () => "hello-2"u8.ToArray(), c2.Token);
+        try
+        {
+            await Task.WhenAll(v1.FirstFrame.Task, v2.FirstFrame.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, hub.ConnectionCountFor(1));
+            Assert.Equal(1, hub.ConnectionCountFor(2));
+            Assert.False(hub.TryReserve(IPAddress.Loopback, out _, out var overIp));
+            Assert.True(overIp);
+
+            hub.Broadcast(2, "changed-2"u8.ToArray());
+            await v2.AllFrames.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Single(v1.SentFrames);
+            Assert.Equal("changed-2"u8.ToArray(), v2.SentFrames[1]);
+            hub.Broadcast("changed-1"u8.ToArray());
+            await v1.AllFrames.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("changed-1"u8.ToArray(), v1.SentFrames[1]);
+
+            c1.Cancel();
+            await first.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, hub.ConnectionCount);
+            Assert.True(hub.TryReserve(IPAddress.Loopback, out _, out _));
+        }
+        finally
+        {
+            c1.Cancel();
+            c2.Cancel();
+            await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        Assert.Equal(0, hub.ConnectionCount);
+    }
+
+    [Fact]
+    public async Task Hello_factory_websocket_failure_removes_connection_and_releases_admission()
+    {
+        var hub = new SyncHintHub(
+            Options.Create(new SyncHintOptions { MaxConnections = 1 }),
+            NullLogger<SyncHintHub>.Instance);
+        var socket = new RecordingWebSocket();
+        var feature = Substitute.For<IHttpWebSocketFeature>();
+        feature.IsWebSocketRequest.Returns(true);
+        feature.AcceptAsync(Arg.Any<WebSocketAcceptContext>()).Returns(Task.FromResult<WebSocket>(socket));
+        var context = new DefaultHttpContext();
+        context.Features.Set(feature);
+
+        await hub.AcceptAsync(context, 2, () => throw new WebSocketException(), CancellationToken.None);
+
+        Assert.Equal(0, hub.ConnectionCount);
+        Assert.Equal(WebSocketState.Closed, socket.State);
+        Assert.True(hub.TryReserve(IPAddress.None, out _, out _));
+    }
+
+    [Fact]
+    public async Task Cancelled_websocket_accept_releases_admission()
+    {
+        var hub = new SyncHintHub(
+            Options.Create(new SyncHintOptions { MaxConnections = 1 }),
+            NullLogger<SyncHintHub>.Instance);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var feature = Substitute.For<IHttpWebSocketFeature>();
+        feature.IsWebSocketRequest.Returns(true);
+        feature.AcceptAsync(Arg.Any<WebSocketAcceptContext>())
+            .Returns(Task.FromCanceled<WebSocket>(cts.Token));
+        var context = new DefaultHttpContext();
+        context.Features.Set(feature);
+
+        await hub.AcceptAsync(context, ReadOnlyMemory<byte>.Empty, cts.Token);
+
+        Assert.Equal(0, hub.ConnectionCount);
+        Assert.True(hub.TryReserve(IPAddress.None, out _, out _));
+    }
+
+    [Fact]
+    public async Task Close_frame_without_close_received_state_does_not_send_a_close_reply()
+    {
+        var socket = new RecordingWebSocket(incoming: WebSocketMessageType.Close, reportCloseReceived: false);
+        var connection = new SyncHintHub.SyncHintConnection(socket);
+
+        await connection.RunAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Null(socket.OutputCloseStatus);
+    }
+
+    [Fact]
     public void Publisher_rejects_oversized_hello_and_invalid_reasons()
     {
         using var temp = new TemporaryDirectory();
@@ -512,6 +617,11 @@ public sealed class SyncHintHubTests
         var context = new PublicationReadContextService(meta, (NpgsqlDataSource)null!, Options.Create(new FeatureOptions()));
         var hub = new SyncHintHub(Options.Create(new SyncHintOptions()), NullLogger<SyncHintHub>.Instance);
         var reader = Substitute.For<IOfflineSubjectWatermarkReader>();
+        var offlineOptions = Options.Create(new OfflineSyncOptions { Enabled = true });
+        var offline = new OfflineSyncManifestCache(offlineOptions, time);
+        offline.Swap(new(new(1, 1, 1, null, null, null, null, null, null),
+            new Dictionary<string, OfflineManifest> { ["offline-meta"] = new(1, 1, 42, 1, [], []) },
+            null, time.GetUtcNow()));
         var position = "s1.1";
         var calls = 0;
         var secondPoll = new TaskCompletionSource<DateTimeOffset>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -524,13 +634,34 @@ public sealed class SyncHintHubTests
             return Task.FromResult<string?>(position);
         });
         using var publisher = new SyncHintPublisherService(hub, songs, artwork, Options.Create(artworkOptions),
-            Options.Create(songsOptions), Options.Create(new SyncHintOptions()), context, time, subjectWatermarks: reader);
+            Options.Create(songsOptions), Options.Create(new SyncHintOptions()), context, time,
+            offline: offline, offlineOptions: offlineOptions, subjectWatermarks: reader);
+        var offlineFrame = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var socket = new RecordingWebSocket(expectedFrames: 2, onFrame: bytes =>
+        {
+            using var frame = JsonDocument.Parse(bytes);
+            if (!frame.RootElement.TryGetProperty("changed", out var changed)) return;
+            var reasons = changed.EnumerateArray().Select(x => x.GetString()).ToArray();
+            if (reasons.Contains("offline-meta") && reasons.Contains("offline-subjects"))
+                offlineFrame.TrySetResult(bytes);
+        });
+        var feature = Substitute.For<IHttpWebSocketFeature>();
+        feature.IsWebSocketRequest.Returns(true);
+        feature.AcceptAsync(Arg.Any<WebSocketAcceptContext>()).Returns(Task.FromResult<WebSocket>(socket));
+        var http = new DefaultHttpContext();
+        http.Features.Set(feature);
+        using var connectionCancellation = new CancellationTokenSource();
+        var connection = hub.AcceptAsync(http, 2, () => publisher.CreateHelloFrame(2), connectionCancellation.Token);
+        await socket.FirstFrame.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var start = time.GetUtcNow();
         await publisher.StartAsync(CancellationToken.None);
         try
         {
             Assert.Equal(1, Volatile.Read(ref calls));
             position = "s1.2";
+            offline.Swap(new(new(1, 1, 1, null, null, null, null, null, null),
+                new Dictionary<string, OfflineManifest> { ["offline-meta"] = new(1, 2, 42, 1, [], []) },
+                null, time.GetUtcNow()));
             for (var second = 1; second <= 5; second++)
             {
                 publisher.Notify("songs");
@@ -562,8 +693,19 @@ public sealed class SyncHintHubTests
                 await Task.Delay(20);
             }
             await fourthPoll.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var received = await offlineFrame.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            using var changed = JsonDocument.Parse(received);
+            var reasons = changed.RootElement.GetProperty("changed").EnumerateArray()
+                .Select(x => x.GetString()).ToArray();
+            Assert.Contains("offline-meta", reasons);
+            Assert.Contains("offline-subjects", reasons);
         }
-        finally { await publisher.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15)); }
+        finally
+        {
+            await publisher.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15));
+            connectionCancellation.Cancel();
+            await connection.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     private sealed class ManualTimeProvider : TimeProvider
@@ -689,17 +831,23 @@ public sealed class SyncHintHubTests
         private readonly int _expectedFrames;
         private readonly WebSocketMessageType? _incoming;
         private readonly bool _stallClose;
+        private readonly bool _reportCloseReceived;
+        private readonly Action<byte[]>? _onFrame;
         private WebSocketState _state =
             WebSocketState.Open;
 
         internal RecordingWebSocket(
             int expectedFrames = 1,
             WebSocketMessageType? incoming = null,
-            bool stallClose = false)
+            bool stallClose = false,
+            bool reportCloseReceived = true,
+            Action<byte[]>? onFrame = null)
         {
             _expectedFrames = expectedFrames;
             _incoming = incoming;
             _stallClose = stallClose;
+            _reportCloseReceived = reportCloseReceived;
+            _onFrame = onFrame;
         }
 
         internal WebSocketCloseStatus? OutputCloseStatus { get; private set; }
@@ -762,7 +910,7 @@ public sealed class SyncHintHubTests
         {
             if (_incoming is { } incoming)
             {
-                if (incoming == WebSocketMessageType.Close)
+                if (incoming == WebSocketMessageType.Close && _reportCloseReceived)
                     _state = WebSocketState.CloseReceived;
                 return new WebSocketReceiveResult(0, incoming, true);
             }
@@ -783,6 +931,7 @@ public sealed class SyncHintHubTests
         {
             var copy = buffer.ToArray();
             SentFrames.Add(copy);
+            _onFrame?.Invoke(copy);
             FirstFrame.TrySetResult(copy);
             if (SentFrames.Count >= _expectedFrames)
                 AllFrames.TrySetResult(true);

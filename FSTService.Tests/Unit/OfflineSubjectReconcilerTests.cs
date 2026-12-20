@@ -11,6 +11,81 @@ namespace FSTService.Tests.Unit;
 
 public sealed class OfflineSubjectReconcilerTests
 {
+    [Theory]
+    [InlineData("frozen")]
+    [InlineData("no-publication")]
+    [InlineData("scrape")]
+    public async Task Polling_advances_deferrals_but_does_not_reconcile_when_blocked(string block)
+    {
+        await using var source = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=unused");
+        var meta = Substitute.For<IMetaDatabase>();
+        var deferrals = new OfflineSubjectDeferralTracker();
+        var key = new OfflineSubjectKey(0, "account");
+        deferrals.Defer(key, 41);
+        var background = new BackgroundWorkCoordinator();
+        if (block == "scrape") background.RequestPauseForScrape();
+        meta.GetPublicationPointerState().Returns(new PublicationPointerState(
+            block == "no-publication" ? null : 42, null, null, null, null));
+        var polledTwice = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var polls = 0;
+        meta.GetPublicReadFreezeState().Returns(_ =>
+        {
+            if (Interlocked.Increment(ref polls) == 2) polledTwice.TrySetResult();
+            return block == "frozen"
+                ? new PublicReadFreezeState(true, null, null, "freeze")
+                : PublicReadFreezeState.NotFrozen;
+        });
+        using var reconciler = new OfflineSubjectReconciler(source, meta, deferrals, background,
+            Options.Create(new OfflineSubjectSyncOptions { PointerInterval = TimeSpan.FromMilliseconds(1) }),
+            NullLogger<OfflineSubjectReconciler>.Instance);
+
+        await reconciler.StartAsync(CancellationToken.None);
+        try
+        {
+            await polledTwice.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await reconciler.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal(block == "no-publication", deferrals.IsDeferred(key, 41));
+    }
+
+    [Fact]
+    public async Task Reconciler_recovers_from_a_failed_pointer_read()
+    {
+        await using var source = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=unused");
+        var meta = Substitute.For<IMetaDatabase>();
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        meta.GetPublicationPointerState().Returns(_ =>
+        {
+            if (Interlocked.Increment(ref calls) == 1) throw new InvalidOperationException("temporary");
+            recovered.TrySetResult();
+            return new PublicationPointerState(null, null, null, null, null);
+        });
+        meta.GetPublicReadFreezeState().Returns(PublicReadFreezeState.NotFrozen);
+        using var reconciler = new OfflineSubjectReconciler(source, meta, new(), new(),
+            Options.Create(new OfflineSubjectSyncOptions { PointerInterval = TimeSpan.FromMilliseconds(1) }),
+            NullLogger<OfflineSubjectReconciler>.Instance);
+        await reconciler.StartAsync(CancellationToken.None);
+        try { await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
+        finally { await reconciler.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)); }
+        Assert.True(calls >= 2);
+    }
+
+    [Fact]
+    public async Task Subject_watermark_honors_cancellation_without_connecting()
+    {
+        await using var source = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=unused");
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var reader = new OfflineSubjectWatermarkReader(source);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.GetSubjectPositionAsync(cts.Token));
+    }
+
     [Fact]
     public void Schema_follows_global_step_and_sql_is_index_safe()
     {

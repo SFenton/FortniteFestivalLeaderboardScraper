@@ -15,6 +15,126 @@ namespace FSTService.Tests.Unit;
 
 public sealed class OfflineGlobalSyncWorkerTests
 {
+    [Theory]
+    [InlineData("frozen")]
+    [InlineData("no-publication")]
+    [InlineData("paused")]
+    public async Task Hosted_worker_retains_pending_signal_when_build_cannot_start(string condition)
+    {
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(new PublicationPointerState(
+            condition == "no-publication" ? null : 42, null, null, null, null));
+        meta.GetPublicReadFreezeState().Returns(condition == "frozen"
+            ? new PublicReadFreezeState(true, null, null, "scrape")
+            : PublicReadFreezeState.NotFrozen);
+        var background = new BackgroundWorkCoordinator();
+        if (condition == "paused") background.RequestPauseForScrape();
+        using var worker = new OfflineGlobalSyncWorker(meta, null!, null!, null!, [], background,
+            Options.Create(new OfflineSyncOptions()), NullLogger<OfflineGlobalSyncWorker>.Instance);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            Assert.True(worker.TryTakeSignal());
+            Assert.False(worker.TryTakeSignal());
+            meta.Received(1).GetPublicationPointerState();
+            meta.Received(1).GetPublicReadFreezeState();
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15));
+            if (condition == "paused") background.ResumeAfterScrape();
+        }
+    }
+
+    [Fact]
+    public async Task Hosted_worker_logs_a_failed_poll_and_retains_a_retry()
+    {
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(_ => throw new InvalidOperationException("read failed"));
+        var log = new SignalLogger<OfflineGlobalSyncWorker>();
+        using var worker = new OfflineGlobalSyncWorker(meta, null!, null!, null!, [], new(),
+            Options.Create(new OfflineSyncOptions()), log);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            var entry = await log.Entry.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(LogLevel.Warning, entry.Level);
+            Assert.IsType<InvalidOperationException>(entry.Exception);
+            await worker.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.True(worker.TryTakeSignal());
+        }
+        finally { await worker.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15)); }
+    }
+
+    [Fact]
+    public async Task Hosted_worker_releases_its_fence_and_retries_when_snapshot_read_fails()
+    {
+        var source = NpgsqlDataSource.Create("Host=localhost;Database=unused");
+        var repository = new OfflineSyncRepository(source);
+        source.Dispose();
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(new PublicationPointerState(42, null, null, null, null));
+        meta.GetPublicReadFreezeState().Returns(PublicReadFreezeState.NotFrozen);
+        var background = new BackgroundWorkCoordinator();
+        var log = new SignalLogger<OfflineGlobalSyncWorker>();
+        using var worker = new OfflineGlobalSyncWorker(meta, repository, null!, null!, [], background,
+            Options.Create(new OfflineSyncOptions()), log);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            var entry = await log.Entry.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(LogLevel.Warning, entry.Level);
+            Assert.NotNull(entry.Exception);
+        }
+        finally { await worker.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15)); }
+        await background.WaitForBackgroundQuiescenceAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.True(worker.TryTakeSignal());
+    }
+
+    [Fact]
+    public async Task Hosted_worker_requeues_a_pass_cancelled_independently_of_shutdown()
+    {
+        var meta = Substitute.For<IMetaDatabase>();
+        meta.GetPublicationPointerState().Returns(_ => throw new OperationCanceledException());
+        using var worker = new OfflineGlobalSyncWorker(meta, null!, null!, null!, [], new(),
+            Options.Create(new OfflineSyncOptions()), NullLogger<OfflineGlobalSyncWorker>.Instance);
+        await worker.StartAsync(CancellationToken.None);
+        try { Assert.True(worker.TryTakeSignal()); }
+        finally { await worker.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15)); }
+    }
+
+    [Fact]
+    public async Task Global_sweep_honors_pause_and_cancellation_before_acquiring_a_fence()
+    {
+        var background = new BackgroundWorkCoordinator();
+        using var worker = new OfflineGlobalSyncWorker(null!, null!, null!,
+            Substitute.For<IOfflineShardBlobStore>(), [], background,
+            Options.Create(new OfflineSyncOptions()), NullLogger<OfflineGlobalSyncWorker>.Instance);
+        background.RequestPauseForScrape();
+        await worker.SweepAsync(CancellationToken.None);
+        await background.WaitForBackgroundQuiescenceAsync();
+        background.ResumeAfterScrape();
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.SweepAsync(cancelled.Token));
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => worker.SweepAsync(CancellationToken.None));
+        Assert.Equal("Offline blob GC requires the file store.", failure.Message);
+        await background.WaitForBackgroundQuiescenceAsync();
+    }
+
+    private sealed class SignalLogger<T> : ILogger<T>
+    {
+        public TaskCompletionSource<TestLogger<T>.TestLogEntry> Entry { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull =>
+            NullLogger<T>.Instance.BeginScope(state)!;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            Entry.TrySetResult(new(logLevel, eventId, formatter(state, exception), exception));
+    }
+
     [Fact]
     public void Global_worker_coalesces_pending_signals_and_accepts_a_later_signal()
     {
@@ -204,5 +324,81 @@ public sealed class OfflineGlobalSyncWorkerTests
         Assert.Equal(1, snapshotCalls);
         Assert.False(cache.Current.RefreshFailed);
         Assert.Equal(wm, w3);
+    }
+
+    [Fact]
+    public async Task Cache_tick_skips_unchanged_watermarks_until_full_refresh_is_due()
+    {
+        var cache = new OfflineSyncManifestCache(Options.Create(new OfflineSyncOptions()));
+        var now = new DateTimeOffset(2026, 12, 17, 12, 0, 0, TimeSpan.Zero);
+        var current = OfflineSyncSnapshot.Empty with { UpdatedAt = now };
+        var next = now.AddSeconds(60);
+        var watermark = (1, 5L, (string?)"s1.2");
+        cache.Swap(current);
+        var reads = 0;
+        Task<OfflineSyncSnapshot> Read(CancellationToken _) { reads++; return Task.FromResult(current); }
+
+        var skipped = await OfflineSyncManifestCacheRefresher.RefreshTickAsync(
+            cache, _ => Task.FromResult(watermark), Read, now, next, watermark, current,
+            NullLogger.Instance, CancellationToken.None);
+        Assert.Equal(0, reads);
+        Assert.Same(current, skipped.Previous);
+        Assert.Equal(next, skipped.NextFull);
+
+        var refreshed = await OfflineSyncManifestCacheRefresher.RefreshTickAsync(
+            cache, _ => Task.FromResult(watermark), Read, next, next, watermark, current,
+            NullLogger.Instance, CancellationToken.None);
+        Assert.Equal(1, reads);
+        Assert.Equal(next.AddSeconds(60), refreshed.NextFull);
+        Assert.Equal(watermark, refreshed.Watermark);
+
+        var changed = (1, 5L, (string?)"s1.3");
+        await OfflineSyncManifestCacheRefresher.RefreshTickAsync(
+            cache, _ => Task.FromResult(changed), Read, next.AddSeconds(1), refreshed.NextFull,
+            refreshed.Watermark, refreshed.Previous, NullLogger.Instance, CancellationToken.None);
+        Assert.Equal(2, reads);
+    }
+
+    [Fact]
+    public async Task Cache_tick_preserves_last_good_snapshot_on_read_failure_and_propagates_cancellation()
+    {
+        var cache = new OfflineSyncManifestCache(Options.Create(new OfflineSyncOptions()));
+        var now = DateTimeOffset.UtcNow;
+        var previous = OfflineSyncSnapshot.Empty with { UpdatedAt = now, SubjectsPosition = "s1.2" };
+        cache.Swap(previous);
+        var watermark = (1, 5L, (string?)null);
+        var failed = await OfflineSyncManifestCacheRefresher.RefreshTickAsync(
+            cache, _ => Task.FromResult(watermark),
+            _ => throw new InvalidOperationException("snapshot unavailable"), now, now, null, previous,
+            NullLogger.Instance, CancellationToken.None);
+        Assert.Null(failed.Watermark);
+        Assert.Same(previous, failed.Previous);
+        Assert.Equal("s1.2", cache.Current.SubjectsPosition);
+        Assert.True(cache.Current.RefreshFailed);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            OfflineSyncManifestCacheRefresher.RefreshTickAsync(
+                cache, _ => throw new OperationCanceledException(), _ => Task.FromResult(previous),
+                now, now, null, previous, NullLogger.Instance, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Hosted_refresher_marks_failed_read_and_stops_cleanly()
+    {
+        var source = NpgsqlDataSource.Create("Host=localhost;Database=unused");
+        var repository = new OfflineSyncRepository(source);
+        source.Dispose();
+        var cache = new OfflineSyncManifestCache(Options.Create(new OfflineSyncOptions()));
+        var log = new SignalLogger<OfflineSyncManifestCacheRefresher>();
+        using var refresher = new OfflineSyncManifestCacheRefresher(cache, repository,
+            Options.Create(new OfflineSyncOptions()), log);
+        await refresher.StartAsync(CancellationToken.None);
+        try
+        {
+            var entry = await log.Entry.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(LogLevel.Warning, entry.Level);
+            Assert.NotNull(entry.Exception);
+        }
+        finally { await refresher.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15)); }
+        Assert.True(cache.Current.RefreshFailed);
     }
 }

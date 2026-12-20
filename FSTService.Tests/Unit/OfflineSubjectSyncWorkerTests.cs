@@ -17,6 +17,59 @@ namespace FSTService.Tests.Unit;
 public sealed class OfflineSubjectSyncWorkerTests
 {
     [Fact]
+    public async Task Hosted_worker_waits_during_scrape_and_stops_without_connecting()
+    {
+        await using var source = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=unused");
+        var meta = Substitute.For<IMetaDatabase>();
+        var background = new BackgroundWorkCoordinator();
+        background.RequestPauseForScrape();
+        using var worker = Worker(source, meta, background: background);
+
+        await worker.StartAsync(CancellationToken.None);
+        await worker.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+        meta.DidNotReceive().GetPublicationPointerState();
+        meta.DidNotReceive().GetPublicReadFreezeState();
+    }
+
+    [Fact]
+    public async Task Publication_freezing_during_build_does_not_consume_or_back_off_subject()
+    {
+        await using var source = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=unused");
+        var meta = Substitute.For<IMetaDatabase>();
+        var store = Substitute.For<IOfflineShardBlobStore>();
+        var worker = Worker(source, meta, store: store);
+        var calls = 0;
+        meta.GetPublicReadFreezeState().Returns(_ =>
+            Interlocked.Increment(ref calls) == 1
+                ? PublicReadFreezeState.NotFrozen
+                : new PublicReadFreezeState(true, null, null, "freeze"));
+        meta.GetPublicationPointerState().Returns(Pointer(42));
+        var item = new OfflineSubjectQueueItem(new(0, "account"), 0, DateTimeOffset.UtcNow);
+
+        Assert.False(await worker.ProcessAsync(item, CancellationToken.None));
+
+        meta.DidNotReceive().IsAccountRegistered(Arg.Any<string>());
+        await store.DidNotReceive().AcquireSharedWriteLeaseAsync(Arg.Any<CancellationToken>());
+        Assert.Empty(worker.BackedOffPairs(DateTimeOffset.UtcNow));
+    }
+
+    [Fact]
+    public async Task Cancelled_subject_work_never_claims_an_operation()
+    {
+        await using var source = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=unused");
+        var meta = Substitute.For<IMetaDatabase>();
+        using var worker = Worker(source, meta);
+        var item = new OfflineSubjectQueueItem(new(0, "account"), 0, DateTimeOffset.UtcNow);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.ProcessAsync(item, cts.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.CommitAsync(item, 42, null, [], cts.Token));
+        meta.DidNotReceive().GetPublicReadFreezeState();
+    }
+
+    [Fact]
     public void Player_encoder_preserves_all_columns_and_wire_sentinels()
     {
         var json = """{"accountId":"abc","displayName":null,"scores":[{"si":"song","ins":"100","sc":12,"acc":987,"fc":true,"st":-1,"dif":-1,"sn":0,"pct":-1,"rk":2,"te":3,"et":"opaque","lp":"last","ml":-1.5,"vs":[{"sc":11,"acc":998}]},{"si":"other","ins":"01","sc":1,"acc":-1,"fc":false,"st":6,"dif":3,"sn":2,"pct":0,"rk":0,"te":0}]}"""u8.ToArray();

@@ -1,6 +1,7 @@
 using FSTService.Persistence;
 using FSTService.Sync.Offline;
 using FSTService.Sync.Offline.Format;
+using NSubstitute;
 
 namespace FSTService.Tests.Unit;
 
@@ -220,5 +221,79 @@ public sealed class OfflineSyncBuilderTests
         Assert.True(split.Length > 1);
         Assert.Equal(Enumerable.Range(0, split.Length).Select(i => $"band:0:p{i}").ToArray(), split.Select(x => x.Key).ToArray());
         Assert.All(split, s => Assert.True(s.Raw.Length <= 8192));
+    }
+
+    [Fact]
+    public void Oversized_single_scope_splits_rows_without_losing_or_reordering_them()
+    {
+        var rows = Enumerable.Range(0, 8)
+            .Select(i => new OfflineShardEncoders.Stat(i, i + 1, 100, null, null, null, new string('x', 500)))
+            .ToArray();
+        var scope = new OfflineShardEncoders.Scope(0, "solo", 0, rows.Length, rows);
+        var shards = OfflineGlobalSyncBuilder.EncodeScopeShards("offline-profiles", "prof:a:0", 42, 1, [scope], 1400);
+
+        Assert.True(shards.Length > 1);
+        var subjects = new List<int>();
+        foreach (var shard in shards)
+        {
+            Assert.True(shard.Raw.Length <= 1400);
+            using var doc = System.Text.Json.JsonDocument.Parse(shard.Raw);
+            var cols = doc.RootElement.GetProperty("cols");
+            Assert.Equal(rows.Length, cols.GetProperty("totalRanked")[0].GetInt32());
+            subjects.AddRange(cols.GetProperty("stat").GetProperty("subject").EnumerateArray().Select(x => x.GetInt32()));
+        }
+        Assert.Equal(Enumerable.Range(0, 8), subjects);
+
+        var single = scope with { Rows = [rows[0]] };
+        var exception = Assert.Throws<InvalidOperationException>(() =>
+            OfflineGlobalSyncBuilder.EncodeScopeShards("offline-profiles", "prof:a:0", 42, 1, [single], 100));
+        Assert.Contains("Single scope row in offline-profiles/prof:a:0 exceeds max raw bytes", exception.Message);
+    }
+
+    [Fact]
+    public void Active_blob_check_requires_a_nonempty_set_and_every_blob_to_verify()
+    {
+        var store = Substitute.For<IOfflineShardBlobStore>();
+        var active = new Dictionary<(string Domain, string Key), (OfflineShard Shard, string Cols)>();
+        Assert.False(OfflineGlobalSyncBuilder.AllActiveBlobsExist(active, store));
+        store.DidNotReceive().TryVerifyExists(Arg.Any<string>());
+
+        active[("offline-meta", "meta")] = (new OfflineShard("meta", "first", 1, 1, 1), "cols");
+        active[("offline-dir", "acct:0")] = (new OfflineShard("acct:0", "second", 1, 1, 1), "cols");
+        store.TryVerifyExists("first").Returns(true);
+        store.TryVerifyExists("second").Returns(false);
+        Assert.False(OfflineGlobalSyncBuilder.AllActiveBlobsExist(active, store));
+        store.TryVerifyExists("second").Returns(true);
+        Assert.True(OfflineGlobalSyncBuilder.AllActiveBlobsExist(active, store));
+    }
+
+    [Fact]
+    public void Existing_band_shards_restore_dormant_metadata_and_ignore_missing_members()
+    {
+        var id = BandIdentity.CreateBandId("Band_Duets", "a:b");
+        var shard = OfflineShardWriter.Write("offline-dir", "band:0", 42, 1, writer =>
+            OfflineShardEncoders.Bands(writer, [new(0, id, 0, "a:b", "", [(0, 7), (1, 8)])]));
+        var store = Substitute.For<IOfflineShardBlobStore>();
+        Stream? opened = new MemoryStream(shard.Wire);
+        long length = shard.Wire.Length;
+        store.TryOpenRead("existing", out Arg.Any<Stream?>(), out Arg.Any<long>())
+            .Returns(call => { call[1] = opened; call[2] = length; return true; });
+        var builder = new OfflineGlobalSyncBuilder(null!, null!, store);
+        var active = new Dictionary<(string Domain, string Key), (OfflineShard Shard, string Cols)> {
+            [("offline-dir", "band:0")] = (new OfflineShard("band:0", "existing", shard.Wire.Length, shard.Raw.Length, 1), "cols"),
+            [("offline-dir", "band:1")] = (new OfflineShard("band:1", "missing", 1, 1, 1), "cols")
+        };
+        var ordinals = new Dictionary<(int Kind, string Id), int> { [(0, "a")] = 7 };
+        var method = typeof(OfflineGlobalSyncBuilder).GetMethod("ReadPriorBands",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var restored = Assert.IsType<Dictionary<string, (string Type, string Team, string[] Members)>>(
+            method.Invoke(builder, [active, ordinals]));
+        var band = Assert.Single(restored);
+        Assert.Equal(id, band.Key);
+        Assert.Equal("Band_Duets", band.Value.Type);
+        Assert.Equal("a:b", band.Value.Team);
+        Assert.Equal(["a"], band.Value.Members);
+        Assert.NotNull(opened);
+        Assert.False(opened!.CanRead);
     }
 }

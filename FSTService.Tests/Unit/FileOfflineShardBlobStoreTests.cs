@@ -1,4 +1,5 @@
 using FSTService.Sync.Offline;
+using FSTService.Sync.Offline.Format;
 using FSTService.Persistence;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -8,6 +9,32 @@ namespace FSTService.Tests.Unit;
 
 public sealed class FileOfflineShardBlobStoreTests
 {
+    [Fact]
+    public async Task Writes_reject_out_of_range_raw_and_wire_sizes_before_touching_storage()
+    {
+        var writer = new FileOfflineShardBlobStore(".", "Host=localhost",
+            NullLogger<FileOfflineShardBlobStore>.Instance, OfflineShardBlobStoreMode.Writer);
+
+        foreach (var raw in new[] { Array.Empty<byte>(), new byte[OfflineSyncLimits.MaxRawBytes + 1] })
+        {
+            var error = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                writer.WriteRawFstcAsync(raw, CancellationToken.None));
+            Assert.Equal("rawFstcJsonUtf8", error.ParamName);
+        }
+        foreach (var wire in new[] { Array.Empty<byte>(), new byte[OfflineSyncLimits.MaxWireBytes + 1] })
+        {
+            var error = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                writer.WriteWireAsync(wire, 1, CancellationToken.None));
+            Assert.Equal("gzippedWireBytes", error.ParamName);
+        }
+        foreach (var rawSize in new[] { 0, OfflineSyncLimits.MaxRawBytes + 1 })
+        {
+            var error = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                writer.WriteWireAsync(new byte[] { 1 }, rawSize, CancellationToken.None));
+            Assert.Equal("rawBytes", error.ParamName);
+        }
+    }
+
     [Fact]
     public void Advisory_connections_retain_redacted_data_source_credentials_and_never_pool()
     {
