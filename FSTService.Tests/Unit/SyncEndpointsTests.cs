@@ -267,7 +267,7 @@ public sealed class SyncEndpointsTests
     [InlineData(",artwork")]
     [InlineData("ARTWORK")]
     [InlineData("bad_domain")]
-    [InlineData("a,b,c,d,e,f,g,h,i")]
+    [InlineData("a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q")]
     public async Task Sync_rejects_invalid_domain_filter(
         string domains)
     {
@@ -294,6 +294,25 @@ public sealed class SyncEndpointsTests
         Assert.Equal(
             """{"status":"invalid_sync_domains"}""",
             await ReadBodyAsync(context));
+    }
+
+    [Fact]
+    public async Task Sync_accepts_16_domains_and_384_characters_but_rejects_385()
+    {
+        using var temp=new TemporaryDirectory();
+        var registry=CreateRegistry(temp.CreateStore(),true,out var provider);
+        await using var disposable=provider;
+        var accepted=CreateContext(provider);
+        await SyncEndpoints.BuildSyncResult(accepted,"1.0",null,registry,string.Join(',',Enumerable.Range(0,16).Select(x=>((char)('a'+x)).ToString()))).ExecuteAsync(accepted);
+        Assert.Equal(200,accepted.Response.StatusCode);
+        var length384=string.Join(',',Enumerable.Range(0,12).Select(i=>new string((char)('a'+i),i==11?32:31)));
+        Assert.Equal(384,length384.Length);
+        var lengthAccepted=CreateContext(provider);
+        await SyncEndpoints.BuildSyncResult(lengthAccepted,"1.0",null,registry,length384).ExecuteAsync(lengthAccepted);
+        Assert.Equal(200,lengthAccepted.Response.StatusCode);
+        var rejected=CreateContext(provider);
+        await SyncEndpoints.BuildSyncResult(rejected,"1.0",null,registry,length384+"a").ExecuteAsync(rejected);
+        Assert.Equal(400,rejected.Response.StatusCode);
     }
 
     [Fact]

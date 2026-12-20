@@ -608,6 +608,20 @@ public static class DatabaseInitializer
                 LockTimeout: NotificationSchemaLockTimeout,
                 StatementTimeout:
                     NotificationSchemaStatementTimeout),
+            new(
+                Name: "offline-sync",
+                Sql: OfflineSyncSchema.Sql,
+                CommandTimeoutSeconds: NotificationSchemaCommandTimeoutSeconds,
+                UseShortTransaction: true,
+                LockTimeout: NotificationSchemaLockTimeout,
+                StatementTimeout: NotificationSchemaStatementTimeout),
+            new(
+                Name: "sync_offline_subjects",
+                Sql: FSTService.Sync.Subjects.OfflineSubjectSchema.Sql,
+                CommandTimeoutSeconds: NotificationSchemaCommandTimeoutSeconds,
+                UseShortTransaction: true,
+                LockTimeout: NotificationSchemaLockTimeout,
+                StatementTimeout: NotificationSchemaStatementTimeout),
         ];
 
     // ── Complete DDL ──────────────────────────────────────────────────────

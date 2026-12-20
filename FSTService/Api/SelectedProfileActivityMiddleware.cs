@@ -56,6 +56,7 @@ public sealed class SelectedProfileActivityMiddleware
             || maxScoreMaintenance
             || context.WebSockets.IsWebSocketRequest
             || !context.Request.Path.StartsWithSegments("/api")
+            || context.Request.Path.StartsWithSegments("/api/sync", StringComparison.OrdinalIgnoreCase)
             || context.Response.StatusCode >=
                 StatusCodes.Status500InternalServerError)
         {

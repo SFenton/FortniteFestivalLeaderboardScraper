@@ -215,6 +215,29 @@ export type SyncResponse = {
   } & Record<string, object>;
 };
 
+export type OfflineSyncDomainId = 'offline-meta' | 'offline-dir' | 'offline-boards' |
+  'offline-bandboards' | 'offline-rankings' | 'offline-profiles';
+export type OfflineShard = { key: string; sha256: string; wireBytes: number; rawBytes: number; rows: number };
+export type OfflineSyncManifest = {
+  schemaVersion: number;
+  status: 'ready' | 'building' | 'not_registered' | 'unavailable';
+  reset: boolean;
+  purge: boolean;
+  publicationId: number | null;
+  dirEpoch: number | null;
+  position: string | null;
+  minIntervalSec: number;
+  retryAfterSec: number | null;
+  shards: OfflineShard[];
+  removed: string[];
+};
+export type OfflineSyncResponse = {
+  syncVersion: number;
+  appVersion: string;
+  cursor: string;
+  domains: Partial<Record<OfflineSyncDomainId, OfflineSyncManifest>>;
+};
+
 export type MemberScoreFilterResponse = {
   count: number;
   songIds: string[];

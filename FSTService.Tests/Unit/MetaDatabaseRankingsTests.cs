@@ -337,6 +337,83 @@ public sealed class MetaDatabaseRankingsTests : IDisposable
     // ═══════════════════════════════════════════════════════════
 
     [Fact]
+    public void BandRankingTableSwaps_AnalyzeRankingAndStatsBeforeExposure()
+    {
+        SeedBandRankingsSource();
+        var persistence = new BandLeaderboardPersistence(
+            _fixture.DataSource,
+            Substitute.For<Microsoft.Extensions.Logging.ILogger<BandLeaderboardPersistence>>());
+        persistence.UpsertBandEntries(
+            "song_0",
+            "Band_Duets",
+            Enumerable.Range(0, 1024)
+                .Select(index => MakeBandEntry(
+                    [$"account-{index:D4}-a", $"account-{index:D4}-b"],
+                    "0:1",
+                    2_000 + index))
+                .ToArray());
+        Db.RebuildBandTeamRankings("Band_Duets", totalChartedSongs: 2);
+
+        AssertAnalyzedBandTables(
+            BandRankingStorageNames.GetCurrentRankingTable("Band_Duets"),
+            BandRankingStorageNames.GetCurrentStatsTable("Band_Duets"));
+
+        Db.PublishCurrentBandTeamRankings();
+        AssertAnalyzedBandTables(
+            BandRankingStorageNames.GetPublishedRankingTable("Band_Duets"),
+            BandRankingStorageNames.GetPublishedStatsTable("Band_Duets"));
+
+        var scrapeId = Db.StartScrapeRun();
+        Db.CompleteScrapeRun(scrapeId, songsScraped: 2, totalEntries: 6, totalRequests: 1, totalBytes: 100);
+        var preparation = Db.PrepareScrapePublication(scrapeId, promoteCachedResponses: false);
+        AssertAnalyzedBandTables(
+            BandRankingStorageNames.GetPreparedPublishedRankingTable(preparation.PublicationId, "Band_Duets"),
+            BandRankingStorageNames.GetPreparedPublishedStatsTable(preparation.PublicationId, "Band_Duets"));
+
+        Db.CommitPreparedScrapePublication(preparation);
+        AssertAnalyzedBandTables(
+            BandRankingStorageNames.GetPublishedRankingTable("Band_Duets"),
+            BandRankingStorageNames.GetPublishedStatsTable("Band_Duets"));
+    }
+
+    private void AssertAnalyzedBandTables(string rankingTable, string statsTable)
+    {
+        using var conn = _fixture.DataSource.OpenConnection();
+        using (var stats = conn.CreateCommand())
+        {
+            stats.CommandText = """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_stats
+                    WHERE schemaname = 'public' AND tablename = @rankingTable AND attname = 'team_key'
+                ), EXISTS (
+                    SELECT 1 FROM pg_stats
+                    WHERE schemaname = 'public' AND tablename = @statsTable AND attname = 'total_teams'
+                )
+                """;
+            stats.Parameters.AddWithValue("rankingTable", rankingTable);
+            stats.Parameters.AddWithValue("statsTable", statsTable);
+            using var reader = stats.ExecuteReader();
+            Assert.True(reader.Read());
+            Assert.True(reader.GetBoolean(0), $"Missing ranking statistics for {rankingTable}");
+            Assert.True(reader.GetBoolean(1), $"Missing stats-table statistics for {statsTable}");
+        }
+
+        using var explain = conn.CreateCommand();
+        explain.CommandText = $"""
+            EXPLAIN (FORMAT JSON, COSTS OFF)
+            SELECT team_key FROM {BandRankingStorageNames.QuoteIdentifier(rankingTable)}
+            WHERE band_type = 'Band_Duets'
+              AND ranking_scope = 'overall'
+              AND combo_id = ''
+              AND team_key = 'p1:p2'
+            """;
+        var plan = Assert.IsType<string>(explain.ExecuteScalar());
+        Assert.Contains("\"Index Name\"", plan);
+        Assert.True(plan.Contains("_pkey", StringComparison.Ordinal) || plan.Contains("_ix_team", StringComparison.Ordinal), plan);
+        Assert.DoesNotContain("_ix_totalscore", plan, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RebuildBandTeamRankings_StoresOverallAndComboScopes()
     {
         SeedBandRankingsSource();

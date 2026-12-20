@@ -122,6 +122,12 @@ one-shot modes, and sticky read-only rollout. See
 [Versioned artwork sync](versioned-sync.md) for manifest ownership and object
 cache operation.
 
+`GET /api/sync/subjects` is operational and read-only in all serving modes.
+Only `FullWorker` hosts the subject reconciler and queue worker; registration
+and backfill hooks enqueue in their own transactions in all host modes. The
+shared subject watermark reader is registered in `FrontendOnly`, `ApiOnly`,
+and `FullWorker`, and v2 hints poll it independently of global offline sync.
+
 The application can serve static `wwwroot` assets when an embedded web bundle
 exists. The normal split deployment uses the standalone Nginx web container.
 
@@ -242,7 +248,7 @@ is not a full-catalogue bulk endpoint. See
 The path route validates the eight generated solo instruments, including the
 two plastic-drums scoring modes backed by Epic's shared `pd` chart.
 
-The current source contains 87 HTTP mappings across 16 route-bearing endpoint
+The current source contains 89 HTTP mappings across 16 route-bearing endpoint
 files, plus `/api/ws`. There are 52 `PublicationBound` routes; integration
 tests classify each intentional route as:
 

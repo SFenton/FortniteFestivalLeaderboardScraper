@@ -7,6 +7,7 @@ using FSTService.Auth;
 using FSTService.Persistence;
 using FSTService.Persistence.Maintenance;
 using FSTService.Scraping;
+using FSTService.Sync.Offline;
 using Microsoft.Extensions.Options;
 
 namespace FSTService;
@@ -134,6 +135,7 @@ public sealed class ScraperWorker : BackgroundService
     private readonly RegistrationMutationCoordinator
         _registrationMutations;
     private readonly IOptions<ScraperOptions> _options;
+    private readonly IOfflineGlobalSyncTrigger? _offlineSync;
     private readonly SnapshotGenerationRetentionSafePointQueue
         _retentionSafePoints = new();
     private readonly PublicationCommitOptions
@@ -207,7 +209,8 @@ public sealed class ScraperWorker : BackgroundService
             snapshotGenerationRetentionPlanner = null,
         WorkerStatusPublisher? workerStatus = null,
         IOptions<PublicationCommitOptions>?
-            publicationCommitOptions = null)
+            publicationCommitOptions = null,
+        IOfflineGlobalSyncTrigger? offlineSync = null)
     {
         _tokenManager = tokenManager;
         _globalScraper = globalScraper;
@@ -235,6 +238,7 @@ public sealed class ScraperWorker : BackgroundService
         _workerStatus = workerStatus;
         _registrationMutations = registrationMutations;
         _options = options;
+        _offlineSync = offlineSync;
         _publicationCommitOptions =
             publicationCommitOptions?.Value
             ?? new PublicationCommitOptions();
@@ -2049,6 +2053,7 @@ public sealed class ScraperWorker : BackgroundService
     private async Task NotifyScoresChangedAfterPublicationAsync(
         long? scrapeId)
     {
+        _offlineSync?.Request("publication");
         await (
             ScoresChangedNotificationTestHook?.Invoke(scrapeId)
             ?? _notifications.NotifyScoresChangedAsync(scrapeId));

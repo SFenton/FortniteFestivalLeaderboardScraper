@@ -240,6 +240,9 @@ read-serving health does not admit the next scrape or imply source readiness.
      report evidence preserves retired identity after older publication-owned
      source maps leave the serving window.
    - Prepare the next publication generation outside the final commit.
+   - Copy and analyze each prepared band ranking and stats table outside the
+     exclusive cutover; an analysis failure aborts preparation instead of
+     exposing a published table without planner statistics.
    - Band projection candidate rows use a distinct
      `band_current_projection_state.candidate_generation`. Candidate generation
      writes retain each scope's committed `published_generation` rows and never
@@ -316,7 +319,8 @@ read-serving health does not admit the next scrape or imply source readiness.
       still runnable, the FIFO remains intact and the scheduled scrape may
       proceed; no cycle is recorded. Once the durable drain is complete, or a
       terminal registration blocker exists, background work is paused and
-      quiesced exactly once for planning. Retryable planner results stay at the
+      quiesced exactly once for planning. Global offline sync, subject builds
+      and offline blob GC are part of that fence. Retryable planner results stay at the
       head. Non-runnable missing or terminal-error registration state persists
       as a blocked cycle instead of retrying forever, so the FIFO advances
       without producing candidates.

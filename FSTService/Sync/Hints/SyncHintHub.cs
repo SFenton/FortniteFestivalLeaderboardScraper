@@ -36,9 +36,12 @@ public sealed class SyncHintHub
         AcceptAsync(context, () => hello, cancellationToken);
 
     /// <summary>Accepts one receive-only WebSocket, building its hello frame after registration.</summary>
-    public async Task AcceptAsync(
+    public Task AcceptAsync(
         HttpContext context,
         Func<ReadOnlyMemory<byte>> createHello,
+        CancellationToken cancellationToken) => AcceptAsync(context, 1, createHello, cancellationToken);
+
+    public async Task AcceptAsync(HttpContext context, int version, Func<ReadOnlyMemory<byte>> createHello,
         CancellationToken cancellationToken)
     {
         var remoteIp = context.Connection.RemoteIpAddress
@@ -61,7 +64,7 @@ public sealed class SyncHintHub
         {
             using var socket =
                 await context.WebSockets.AcceptWebSocketAsync();
-            var connection = new SyncHintConnection(socket);
+            var connection = new SyncHintConnection(socket, version);
             if (!_connections.TryAdd(connectionId, connection))
                 throw new InvalidOperationException(
                     "Sync hint connection registration collided.");
@@ -95,9 +98,16 @@ public sealed class SyncHintHub
     /// <summary>Enqueues one already-serialized frame without blocking.</summary>
     public void Broadcast(ReadOnlyMemory<byte> frame)
     {
-        foreach (var connection in _connections.Values)
+        Broadcast(1, frame);
+    }
+
+    public void Broadcast(int version, ReadOnlyMemory<byte> frame)
+    {
+        foreach (var connection in _connections.Values.Where(x => x.Version == version))
             connection.Enqueue(frame);
     }
+
+    public int ConnectionCountFor(int version) => _connections.Values.Count(x => x.Version == version);
 
     internal bool TryReserve(
         IPAddress remoteIp,
@@ -138,6 +148,7 @@ public sealed class SyncHintHub
     internal sealed class SyncHintConnection
     {
         private readonly WebSocket _socket;
+        internal int Version { get; }
         private readonly Channel<ReadOnlyMemory<byte>> _frames =
             Channel.CreateBounded<ReadOnlyMemory<byte>>(
                 new BoundedChannelOptions(1)
@@ -148,9 +159,10 @@ public sealed class SyncHintHub
                     SingleWriter = false,
                 });
 
-        internal SyncHintConnection(WebSocket socket)
+        internal SyncHintConnection(WebSocket socket, int version = 1)
         {
             _socket = socket;
+            Version = version;
         }
 
         internal bool Enqueue(ReadOnlyMemory<byte> frame) =>
@@ -231,10 +243,10 @@ public sealed class SyncHintHub
                     if (_socket.State
                         == WebSocketState.CloseReceived)
                     {
-                        await _socket.CloseOutputAsync(
+                        await CloseOutputAsync(
                             WebSocketCloseStatus.NormalClosure,
                             "Goodbye",
-                            CancellationToken.None);
+                            cancellationToken);
                     }
 
                     return;
@@ -244,13 +256,24 @@ public sealed class SyncHintHub
                     is WebSocketMessageType.Text
                     or WebSocketMessageType.Binary)
                 {
-                    await _socket.CloseOutputAsync(
+                    await CloseOutputAsync(
                         WebSocketCloseStatus.PolicyViolation,
                         "Receive-only endpoint",
-                        CancellationToken.None);
+                        cancellationToken);
                     return;
                 }
             }
+        }
+
+        private async Task CloseOutputAsync(
+            WebSocketCloseStatus status,
+            string description,
+            CancellationToken cancellationToken)
+        {
+            using var timeout =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(SendTimeoutSeconds));
+            await _socket.CloseOutputAsync(status, description, timeout.Token);
         }
     }
 }

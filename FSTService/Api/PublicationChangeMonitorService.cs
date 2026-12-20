@@ -2,6 +2,7 @@ using FSTService.Persistence;
 using FSTService.Scraping;
 using FSTService.Sync.Artwork;
 using FSTService.Sync.Hints;
+using FSTService.Sync.Shop;
 using FSTService.Sync.Songs;
 
 namespace FSTService.Api;
@@ -22,6 +23,7 @@ public sealed class PublicationChangeMonitorService : BackgroundService
     private readonly ScrapeTimePrecomputer? _precomputer;
     private readonly IArtworkSyncMirrorTrigger? _artworkSyncMirror;
     private readonly ISongsSyncTrigger? _songsSync;
+    private readonly IShopSyncTrigger? _shopSync;
     private readonly ISyncHintPublisher? _syncHints;
 
     public PublicationChangeMonitorService(
@@ -38,7 +40,8 @@ public sealed class PublicationChangeMonitorService : BackgroundService
         ScrapeTimePrecomputer? precomputer = null,
         IArtworkSyncMirrorTrigger? artworkSyncMirror = null,
         ISongsSyncTrigger? songsSync = null,
-        ISyncHintPublisher? syncHints = null)
+        ISyncHintPublisher? syncHints = null,
+        IShopSyncTrigger? shopSync = null)
     {
         _startup = startup;
         _metaDb = metaDb;
@@ -52,6 +55,7 @@ public sealed class PublicationChangeMonitorService : BackgroundService
         _precomputer = precomputer;
         _artworkSyncMirror = artworkSyncMirror;
         _songsSync = songsSync;
+        _shopSync = shopSync;
         _syncHints = syncHints;
     }
 
@@ -91,6 +95,7 @@ public sealed class PublicationChangeMonitorService : BackgroundService
                         ?.InvalidatePublishedPopulationTiersCache();
                     _publicationApiCache?.Reset();
                     _songsSync?.Request("publication");
+                    _shopSync?.Request("publication");
                     _syncHints?.Notify("publication");
                     await _notifications.NotifyPublicationChangedAsync(
                         currentPublicationId.Value,
@@ -137,6 +142,7 @@ public sealed class PublicationChangeMonitorService : BackgroundService
                     ?.InvalidatePublishedPopulationTiersCache();
                 _publicationApiCache?.Reset();
                 _songsSync?.Request("publication");
+                _shopSync?.Request("publication");
                 _syncHints?.Notify("publication");
                 await _notifications.NotifyPublicationChangedAsync(
                     currentPublicationId.Value);

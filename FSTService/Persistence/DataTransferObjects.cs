@@ -7,6 +7,12 @@ namespace FSTService.Persistence;
 /// </summary>
 public sealed class LeaderboardEntryDto
 {
+    internal bool? OfflineAccuracyKnown { get; init; }
+    internal bool? OfflineFullCombo { get; init; }
+    internal int? OfflineStars { get; init; }
+    internal int? OfflineSeason { get; init; }
+    internal int? OfflineDifficulty { get; init; }
+    internal double? OfflinePercentile { get; init; }
     public string AccountId { get; init; } = "";
     public string? DisplayName { get; init; }
     public int Score { get; init; }
@@ -380,6 +386,12 @@ public sealed class PlayerBandMemberDto
 /// </summary>
 public sealed class SongBandLeaderboardEntryDto
 {
+    internal bool? OfflineAccuracyKnown { get; init; }
+    internal bool? OfflineFullCombo { get; init; }
+    internal int? OfflineStars { get; init; }
+    internal int? OfflineSeason { get; init; }
+    internal int? OfflineDifficulty { get; init; }
+    internal double? OfflinePercentile { get; init; }
     public string BandId { get; init; } = "";
     public string BandType { get; init; } = "";
     public string TeamKey { get; init; } = "";

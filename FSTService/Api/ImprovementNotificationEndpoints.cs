@@ -21,7 +21,7 @@ public static partial class ApiEndpoints
 
             return Results.Ok(notifications.GetPlayerNotifications(
                 accountId,
-                limit ?? 50,
+                limit,
                 includeExpired ?? false,
                 kind,
                 instrument,
@@ -53,7 +53,7 @@ public static partial class ApiEndpoints
             return Results.Ok(notifications.GetBandNotificationsByTeamKey(
                 bandType,
                 teamKey,
-                limit ?? 50,
+                limit,
                 includeExpired ?? false,
                 rankingScope ?? "overall",
                 normalizedCombo.ComboId,
@@ -86,7 +86,7 @@ public static partial class ApiEndpoints
             return Results.Ok(notifications.GetBandNotificationsByTeamKey(
                 band.BandType,
                 band.TeamKey,
-                limit ?? 50,
+                limit,
                 includeExpired ?? false,
                 rankingScope ?? "overall",
                 normalizedCombo.ComboId,

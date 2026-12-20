@@ -80,9 +80,9 @@ is not a requirement of operational-live `/api/songs` or `/api/paths`.
 
 ## Current surface
 
-The service maps 87 HTTP routes across 16 route-bearing endpoint files plus
+The service maps 89 HTTP routes across 16 route-bearing endpoint files plus
 `/api/ws`. Of those, 52 are `PublicationBound`.
-`/api/songs`, both path artifact routes, and the three versioned-sync routes
+`/api/songs`, both path artifact routes, and the versioned-sync routes
 are `OperationalLive`.
 
 | Group | Main responsibility |
@@ -141,10 +141,48 @@ response and the web merge.
 
 ### Versioned sync
 
+The optional offline global domains are gated by `Sync:Offline:Enabled`
+(default `false`) and `MinAppVersion`. Explicit domain selection supports 16
+domains and 384 characters. `GET /api/sync/offline/v1/{sha256}` is keyless,
+operational, and validates lowercase 64-hex SHA-256. It returns
+`application/vnd.fst.offline+gzip`, exact `Content-Length`, ETag, one-year
+immutable caching, `X-Content-Type-Options: nosniff`, `Accept-Ranges: none`,
+and no `Content-Encoding`; ranges return the full body. Invalid hashes return
+`400 {"status":"invalid_offline_shard"}`, missing blobs return `404`, and
+matching ETags return `304` after disposing the stream. The six offline
+manifest domains share `schemaVersion`, `status`, `reset`, `purge`,
+`publicationId`, `dirEpoch`, `position`, `minIntervalSec`, `retryAfterSec`,
+`shards`, and `removed`; nullable fields are explicitly serialized.
+`GET /api/sync/ws?v=2` adds offline positions, retaining v1's envelope.
+
+`GET /api/sync/subjects?appVersion=<version>&s=<csv>[&cursor=<cursor>]` is
+keyless `OperationalLive` and strictly read-only. It accepts 1–8 distinct
+lowercase `p:<32hex>` or `b:<RFC4122 UUID>` keys, with a 400-character limit.
+Invalid versions return `400 {"status":"invalid_app_version"}`; bad/duplicate
+subjects return `400 {"status":"invalid_subjects"}`; more than eight return
+`400 {"status":"too_many_subjects","maxSubjects":8}`. Invalid or over-4096
+character cursors reset. The response is
+`{"syncVersion":1,"appVersion":"...","cursor":"s1.<base64url>","subjects":{...}}`;
+its flat cursor includes only ready subject positions `s<epoch>.<revision>`.
+Every subject emits the uniform offline manifest fields above: `ready` has
+publication, position and delta/reset shards; `building` retries after 30
+seconds; `not_registered` statelessly sets `purge:true`; PostgreSQL failure
+sets all subjects to `unavailable`, retry 60, `Cache-Control: no-store`, and
+no ETag. Normal `200`/`304` uses `Cache-Control: private, no-cache`,
+`Vary: Accept-Encoding`, and an ETag over exact response bytes. The endpoint
+does not register or touch selected-profile activity, including valid headers.
+Artifacts: `p.scores`, `p.rankings`, `p.rank_history`, `p.score_history`,
+`p.bands`, `p.rivals_all` (or deterministic `p.rivals_all:p{n}` combo partitions
+when the full payload exceeds the 16 MiB raw / 4 MiB wire blob limit),
+`p.rivals_lb`, `b.profile`, `b.song_rows`,
+`b.rank_history`, `b.extremes`. They use `fstc/1`, `domain:"offline-subjects"`,
+`dirEpoch:null` and `doc`; `p.scores` additionally has 22 parallel columns
+with wire-scaled accuracy and raw `validScores` JSON strings.
+
 `GET /api/sync?appVersion=<version>[&cursor=<cursor>][&domains=<csv>]` is a
 public-rate-limited `OperationalLive` route. Invalid or missing app versions
 return `400 {"status":"invalid_app_version"}`. A supplied `domains` value
-accepts one to eight canonical lowercase identifiers and rejects empty,
+accepts one to sixteen canonical lowercase identifiers and rejects empty,
 malformed, or overlong input with
 `400 {"status":"invalid_sync_domains"}` and `Cache-Control: no-store`.
 Unknown valid IDs and IDs not eligible for the app version are omitted.

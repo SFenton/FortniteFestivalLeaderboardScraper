@@ -2153,10 +2153,12 @@ public class ScraperWorkerStatefulTests : ScraperWorkerTestBase
                     9008),
             ]);
 
+        using var shutdown =
+            new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await InvokePrivateAsync(
             worker,
             "DrainSnapshotGenerationRetentionSafePointQueueAsync",
-            CancellationToken.None);
+            shutdown.Token);
 
         Assert.Equal(1, worker.PendingRetentionSafePointCount);
         Assert.False(coordinator.ScrapeRunning);

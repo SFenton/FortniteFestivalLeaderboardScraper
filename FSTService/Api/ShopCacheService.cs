@@ -15,6 +15,9 @@ public sealed class ShopCacheService
     private byte[]? _cachedJson;
     private string? _etag;
 
+    /// <summary>Raised whenever the cached shop snapshot changes.</summary>
+    public event Action? Changed;
+
     /// <summary>
     /// Returns (json, etag) if the cache has been primed; otherwise null.
     /// No TTL — the cache is only refreshed when the shop changes.
@@ -35,11 +38,15 @@ public sealed class ShopCacheService
     public string Set(byte[] json)
     {
         var etag = ResponseCacheService.ComputeETag(json);
+        bool changed;
         lock (_lock)
         {
+            changed = !string.Equals(_etag, etag, StringComparison.Ordinal);
             _cachedJson = json;
             _etag = etag;
         }
+        if (changed)
+            Changed?.Invoke();
         return etag;
     }
 

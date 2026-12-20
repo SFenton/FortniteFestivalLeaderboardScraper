@@ -418,6 +418,7 @@ public interface IMetaDatabase : IDisposable
         NpgsqlConnection connection,
         NpgsqlTransaction transaction);
     (List<CompositeRankingDto> Entries, int TotalCount) GetCompositeRankings(int page = 1, int pageSize = 50);
+    (List<CompositeRankingDto> Entries, int TotalCount) GetCompositeRankings(string rankBy, int page = 1, int pageSize = 50);
     CompositeRankingDto? GetCompositeRanking(string accountId);
     (List<CompositeRankingDto> Above, CompositeRankingDto? Self, List<CompositeRankingDto> Below) GetCompositeRankingNeighborhood(string accountId, int radius = 5);
     void SnapshotCompositeRankHistory(int retentionDays = DatabaseMaintenanceOptions.DefaultRankHistoryRetentionDays, bool cleanupRetention = true, bool useLatestState = false);
@@ -482,6 +483,7 @@ public interface IMetaDatabase : IDisposable
     BandRankHistoryStatusDto GetBandRankHistoryStatus(string bandType, string? comboId = null);
     (List<BandTeamRankingDto> Entries, int TotalTeams) GetBandTeamRankings(string bandType, string? comboId = null, string rankBy = "adjusted", int page = 1, int pageSize = 50, bool usePublishedSnapshot = false);
     BandTeamRankingDto? GetBandTeamRanking(string bandType, string teamKey, string? comboId = null, bool usePublishedSnapshot = false);
+    IReadOnlyList<string> GetBandTeamScopeCombos(string bandType, string teamKey);
     BandTeamRankingDto? GetBandTeamRankingForAccount(string bandType, string accountId, string? comboId = null, string rankBy = "adjusted", bool usePublishedSnapshot = false);
     List<BandRankHistoryDto> GetBandRankHistory(string bandType, string teamKey, string? comboId = null, int days = 30);
     BandRankHistoryDailyWriteResult WriteBandRankHistoryCompactDaily(string bandType, long scrapeId, DateOnly snapshotDate, int commandTimeoutSeconds = 0, CancellationToken ct = default);
@@ -490,6 +492,7 @@ public interface IMetaDatabase : IDisposable
     BandSongPerformanceExtremesResult GetBandSongPerformanceExtremes(string bandType, string teamKey, string? comboId = null, int limit = 5, BandSongPerformanceReadMode readMode = BandSongPerformanceReadMode.Published);
     (List<SongBandLeaderboardEntryDto> Entries, int TotalEntries) GetSongBandLeaderboard(string songId, string bandType, int limit = 25, int offset = 0, string? comboId = null, bool requireCurrentProjection = false);
     SongBandLeaderboardEntryDto? GetSongBandLeaderboardEntryForAccount(string songId, string bandType, string accountId, string? comboId = null, bool requireCurrentProjection = false);
+    Dictionary<string, Dictionary<string, SongBandLeaderboardEntryDto>> GetAllSongBandLeaderboardEntriesForAccount(string accountId) => new(StringComparer.Ordinal);
     SongBandLeaderboardEntryDto? GetSongBandLeaderboardEntryForTeam(string songId, string bandType, string teamKey, string? comboId = null, bool requireCurrentProjection = false);
     IReadOnlyList<string> GetBandLeaderboardSongIds();
     List<BandComboCatalogEntry> GetBandRankingCombos(string bandType, bool usePublishedSnapshot = false);

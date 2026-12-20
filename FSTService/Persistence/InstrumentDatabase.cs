@@ -26,6 +26,7 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
     private const int OverlayPriorityPreservedCurrent = 200;
     private const string InstrumentScrapeStateTable = "instrument_scrape_state";
     private const string AccountRankingStatsTable = "account_ranking_stats";
+    internal const string RankedAccountCountReadSql = "SELECT COUNT(*) FROM account_rankings WHERE instrument = @instrument";
     private const string RankHistorySnapshotStatsTable = "rank_history_snapshot_stats";
     private const string MaxThresholdsCte = """
         max_thresholds AS MATERIALIZED (
@@ -224,13 +225,15 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
     private int CountRankedAccounts(NpgsqlConnection conn)
     {
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM account_rankings WHERE instrument = @instrument";
+        cmd.CommandText = RankedAccountCountReadSql;
         cmd.Parameters.AddWithValue("instrument", Instrument);
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    private int GetRankedAccountCountWithBackfill(NpgsqlConnection conn)
+    private int GetRankedAccountCountWithBackfill(NpgsqlConnection conn, bool cacheRankedCount = true)
     {
+        if (!cacheRankedCount)
+            return CountRankedAccounts(conn);
         var cached = GetCachedRankedAccountCount(conn);
         if (cached.HasValue)
             return cached.Value;
@@ -3193,12 +3196,13 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
         return deleted;
     }
 
-    public (List<AccountRankingDto> Entries, int TotalCount) GetAccountRankings(string rankBy = "adjusted", int page = 1, int pageSize = 50)
+    /// <summary>Reads rankings, optionally without backfilling the count cache on read-only connections.</summary>
+    public (List<AccountRankingDto> Entries, int TotalCount) GetAccountRankings(string rankBy = "adjusted", int page = 1, int pageSize = 50, bool cacheRankedCount = true)
     {
         var (col, dir) = RankByColumn(rankBy);
         using var conn = _ds.OpenConnection();
 
-        var total = GetRankedAccountCountWithBackfill(conn);
+        var total = GetRankedAccountCountWithBackfill(conn, cacheRankedCount);
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = $"SELECT account_id, songs_played, total_charted_songs, coverage, raw_skill_rating, adjusted_skill_rating, adjusted_skill_rank, weighted_rating, weighted_rank, fc_rate, fc_rate_rank, total_score, total_score_rank, max_score_percent, max_score_percent_rank, avg_accuracy, full_combo_count, avg_stars, best_rank, avg_rank, computed_at, raw_max_score_percent, raw_weighted_rating FROM account_rankings WHERE instrument = @instrument ORDER BY {col} {dir} LIMIT @limit OFFSET @offset";
@@ -4935,7 +4939,7 @@ public sealed class InstrumentDatabase : IInstrumentDatabase
         int SourcePriority,
         string OverlayReason);
 
-    private LeaderboardEntryDto ReadEntryDto(NpgsqlDataReader r) => new() { AccountId = r.GetString(0), Score = r.GetInt32(1), Accuracy = r.IsDBNull(2) ? 0 : r.GetInt32(2), IsFullCombo = !r.IsDBNull(3) && r.GetBoolean(3), Stars = r.IsDBNull(4) ? 0 : r.GetInt32(4), Season = r.IsDBNull(5) ? 0 : r.GetInt32(5), Difficulty = r.IsDBNull(6) ? 0 : r.GetInt32(6), Percentile = r.IsDBNull(7) ? 0 : r.GetDouble(7), EndTime = r.IsDBNull(8) ? null : r.GetString(8), Rank = r.FieldCount > 9 && !r.IsDBNull(9) ? (int)r.GetInt64(9) : 0, ApiRank = r.FieldCount > 11 && !r.IsDBNull(11) ? r.GetInt32(11) : 0, Source = r.FieldCount > 12 && !r.IsDBNull(12) ? r.GetString(12) : "scrape" };
+    private LeaderboardEntryDto ReadEntryDto(NpgsqlDataReader r) => new() { AccountId = r.GetString(0), Score = r.GetInt32(1), Accuracy = r.IsDBNull(2) ? 0 : r.GetInt32(2), IsFullCombo = !r.IsDBNull(3) && r.GetBoolean(3), Stars = r.IsDBNull(4) ? 0 : r.GetInt32(4), Season = r.IsDBNull(5) ? 0 : r.GetInt32(5), Difficulty = r.IsDBNull(6) ? 0 : r.GetInt32(6), Percentile = r.IsDBNull(7) ? 0 : r.GetDouble(7), EndTime = r.IsDBNull(8) ? null : r.GetString(8), Rank = r.FieldCount > 9 && !r.IsDBNull(9) ? (int)r.GetInt64(9) : 0, ApiRank = r.FieldCount > 11 && !r.IsDBNull(11) ? r.GetInt32(11) : 0, Source = r.FieldCount > 12 && !r.IsDBNull(12) ? r.GetString(12) : "scrape", OfflineAccuracyKnown = !r.IsDBNull(2), OfflineFullCombo = r.IsDBNull(3) ? null : r.GetBoolean(3), OfflineStars = r.IsDBNull(4) ? null : r.GetInt32(4), OfflineSeason = r.IsDBNull(5) ? null : r.GetInt32(5), OfflineDifficulty = r.IsDBNull(6) ? null : r.GetInt32(6), OfflinePercentile = r.IsDBNull(7) ? null : r.GetDouble(7) };
     private static LeaderboardEntry ReadCurrentStateEntry(NpgsqlDataReader r) => new()
     {
         AccountId = r.GetString(1),

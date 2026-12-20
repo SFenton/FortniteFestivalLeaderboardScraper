@@ -9,6 +9,20 @@ namespace FSTService.Tests.Unit;
 public sealed class ApiClientVersionMiddlewareTests
 {
     [Fact]
+    public async Task Subjects_malformed_versions_fall_through_but_valid_old_versions_are_426()
+    {
+        var policy = new ApiClientVersionPolicy(new ApiClientVersionOptions { MinSupportedAppVersion = "2.0" });
+        var called = false;
+        var middleware = new ApiClientVersionMiddleware(context => { called = true; return Task.CompletedTask; }, policy, NullLogger<ApiClientVersionMiddleware>.Instance);
+        await middleware.InvokeAsync(CreateContext("/api/sync/subjects", "?appVersion=bad"));
+        Assert.True(called);
+        called = false;
+        var old = CreateContext("/api/sync/subjects", "?appVersion=1.0");
+        await middleware.InvokeAsync(old);
+        Assert.False(called); Assert.Equal(426, old.Response.StatusCode);
+    }
+
+    [Fact]
     public async Task Omitting_appVersion_passes_through_even_when_minimum_configured()
     {
         var policy = new ApiClientVersionPolicy(

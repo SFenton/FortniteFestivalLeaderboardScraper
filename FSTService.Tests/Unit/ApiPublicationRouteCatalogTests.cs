@@ -7,7 +7,9 @@ public sealed class ApiPublicationRouteCatalogTests
 {
     [Theory]
     [InlineData("/api/sync")]
+    [InlineData("/api/sync/subjects")]
     [InlineData("/api/sync/artwork/{sha256}")]
+    [InlineData("/api/sync/offline/v1/{sha256}")]
     [InlineData("/api/sync/ws")]
     public void Sync_routes_are_operational(
         string routePattern)
@@ -30,7 +32,7 @@ public sealed class ApiPublicationRouteCatalogTests
                     StringComparison.Ordinal))
             .ToArray();
 
-        Assert.Equal(3, routes.Length);
+        Assert.Equal(5, routes.Length);
         Assert.All(
             routes,
             route => Assert.Single(route.HttpMethods));

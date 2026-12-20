@@ -5,6 +5,8 @@ using System.Text.RegularExpressions;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
 using FSTService.Sync.Hints;
+using FSTService.Sync.Offline;
+using FSTService.Sync.Subjects;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Extensions.Options;
 
@@ -59,7 +61,7 @@ public static class SyncEndpoints
                     SyncHintHub hub,
                     SyncHintPublisherService publisher) =>
                 {
-                    if (v != 1)
+                    if (v is not (1 or 2))
                     {
                         context.Response.Headers.CacheControl =
                             "no-store";
@@ -73,12 +75,21 @@ public static class SyncEndpoints
 
                     await hub.AcceptAsync(
                         context,
-                        publisher.CreateHelloFrame,
+                        v!.Value,
+                        () => publisher.CreateHelloFrame(v.Value),
                         context.RequestAborted);
                     return Results.Empty;
                 })
             .WithTags("Sync")
             .RequireRateLimiting("public");
+
+        app.MapGet("/api/sync/offline/v1/{sha256}", (HttpContext context, string sha256, IOfflineShardBlobStore store) =>
+                BuildOfflineShardResult(context, sha256, store))
+            .WithTags("Sync").RequireRateLimiting("public");
+
+        app.MapGet("/api/sync/subjects", (HttpContext context, string? appVersion, string? s, string? cursor,
+            [Microsoft.AspNetCore.Mvc.FromServices] OfflineSubjectReadStore store, ILoggerFactory logs) => BuildSubjectsResult(context, appVersion, s, cursor, store, logs))
+            .WithTags("Sync").RequireRateLimiting("public");
 
         app.MapGet(
                 "/api/sync/artwork/{sha256}",
@@ -143,10 +154,11 @@ public static class SyncEndpoints
                     pair => pair.Key,
                     pair => pair.Value,
                     StringComparer.Ordinal);
+        var state = new SyncRequestState();
         var domainResponses = selected
             .OrderBy(pair => pair.Key, StringComparer.Ordinal)
             .Select(pair =>
-                pair.Value.Handler.CreateResponse(parsedCursor))
+                pair.Value.Handler.CreateResponse(parsedCursor, state))
             .ToArray();
         var domains = domainResponses.ToDictionary(
             response => response.DomainId,
@@ -262,6 +274,89 @@ public static class SyncEndpoints
             enableRangeProcessing: false);
     }
 
+    internal static IResult BuildOfflineShardResult(HttpContext context, string? sha256, IOfflineShardBlobStore store)
+    {
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        if (!FileOfflineShardBlobStore.IsValidSha(sha256))
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Json(new { status = "invalid_offline_shard" }, statusCode: StatusCodes.Status400BadRequest);
+        }
+        if (!store.TryOpenRead(sha256!, out var stream, out var length) || stream is null)
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.NotFound();
+        }
+        var etag = $"\"{sha256}\"";
+        context.Response.Headers.CacheControl = ObjectCacheControl;
+        context.Response.Headers.ETag = etag;
+        context.Response.Headers.AcceptRanges = "none";
+        if (MatchesIfNoneMatch(context.Request.Headers.IfNoneMatch, etag))
+        {
+            stream.Dispose();
+            return Results.StatusCode(StatusCodes.Status304NotModified);
+        }
+        context.Response.ContentLength = length;
+        return Results.Stream(stream, "application/vnd.fst.offline+gzip", enableRangeProcessing: false);
+    }
+
+    internal static async Task<IResult> BuildSubjectsResult(HttpContext context, string? appVersionText, string? subjectsText,
+        string? cursorText, OfflineSubjectReadStore store, ILoggerFactory logs)
+        => await BuildSubjectsResult(context, appVersionText, subjectsText, cursorText, store.ReadAsync, logs);
+
+    internal static async Task<IResult> BuildSubjectsResult(HttpContext context, string? appVersionText, string? subjectsText,
+        string? cursorText, Func<IReadOnlyList<OfflineSubjectKey>, CancellationToken, Task<IReadOnlyDictionary<string, OfflineSubjectReadResult>>> read, ILoggerFactory logs)
+    {
+        if (!AppVersion.TryParse(appVersionText, out _))
+            return SubjectsError(context, "invalid_app_version");
+        if (string.IsNullOrEmpty(subjectsText) || subjectsText.Length > 400)
+            return SubjectsError(context, "invalid_subjects");
+        var tokens = subjectsText.Split(',');
+        if (tokens.Length > 8)
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Json(new { status = "too_many_subjects", maxSubjects = 8 }, statusCode: 400);
+        }
+        var subjects = new List<OfflineSubjectKey>();
+        foreach (var token in tokens)
+            if (!OfflineSubjectKey.TryParse(token, out var subject) || subjects.Any(s => s.WireKey == token))
+                return SubjectsError(context, "invalid_subjects");
+            else subjects.Add(subject);
+        var cursor = cursorText is { Length: > 4096 } ? SyncCursor.Empty : SyncCursor.Parse(cursorText);
+        IReadOnlyDictionary<string, OfflineSubjectReadResult> rows;
+        try { rows = await read(subjects, context.RequestAborted); }
+        catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException or System.IO.IOException)
+        {
+            logs.CreateLogger("OfflineSubjectReadStore").LogWarning(exception, "Subject sync snapshot unavailable.");
+            rows = new Dictionary<string, OfflineSubjectReadResult>(StringComparer.Ordinal);
+        }
+        var ordered = subjects.OrderBy(s => s.WireKey, StringComparer.Ordinal);
+        var manifests = ordered.ToDictionary(s => s.WireKey, s => OfflineSubjectManifestPolicy.Build(
+            rows.TryGetValue(s.WireKey, out var row) ? row : null, cursor), StringComparer.Ordinal);
+        var responseCursor = SyncCursor.Create(manifests.Where(s => s.Value.Status == "ready")
+            .Select(s => new KeyValuePair<string, string>(s.Key, s.Value.Position!)));
+        var options = context.RequestServices.GetService<IOptions<JsonOptions>>()?.Value.SerializerOptions ?? new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var body = JsonSerializer.SerializeToUtf8Bytes(new OfflineSubjectsResponse(1, appVersionText!, responseCursor, manifests), options);
+        context.Response.Headers.Vary = "Accept-Encoding";
+        if (manifests.Values.Any(m => m.Status == "unavailable"))
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Bytes(body, "application/json; charset=utf-8");
+        }
+        var etag = "\"s1-" + Convert.ToHexStringLower(SHA256.HashData(body)) + "\"";
+        context.Response.Headers.CacheControl = "private, no-cache";
+        context.Response.Headers.ETag = etag;
+        if (MatchesIfNoneMatch(context.Request.Headers.IfNoneMatch, etag))
+            return Results.StatusCode(304);
+        return Results.Bytes(body, "application/json; charset=utf-8");
+    }
+
+    private static IResult SubjectsError(HttpContext context, string status)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return Results.Json(new { status }, statusCode: 400);
+    }
+
     private static void SetSyncHeaders(
         HttpContext context,
         string etag)
@@ -277,10 +372,10 @@ public static class SyncEndpoints
         out string[] domains)
     {
         domains = Array.Empty<string>();
-        if (value.Length is 0 or > 128)
+        if (value.Length is 0 or > 384)
             return false;
         var split = value.Split(',');
-        if (split.Length is 0 or > 8
+        if (split.Length is 0 or > 16
             || split.Any(
                 token => token.Length == 0
                          || !DomainPattern.IsMatch(token)))

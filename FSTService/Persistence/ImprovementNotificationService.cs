@@ -440,13 +440,13 @@ public sealed class ImprovementNotificationService
 
     public ImprovementNotificationsEnvelope GetPlayerNotifications(
         string accountId,
-        int limit = 50,
+        int? limit = null,
         bool includeExpired = false,
         string? kind = null,
         string? instrument = null,
         string? songId = null)
     {
-        var effectiveLimit = Math.Clamp(limit, 1, 200);
+        int? effectiveLimit = limit.HasValue ? Math.Max(limit.Value, 1) : null;
         using var conn = _dataSource.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -538,14 +538,14 @@ public sealed class ImprovementNotificationService
                         )
                         SELECT * FROM combined
                         ORDER BY detected_at DESC, event_id DESC
-            LIMIT @limit;
-            """;
+            """ + (effectiveLimit.HasValue ? "\n            LIMIT @limit;" : ";");
         cmd.Parameters.AddWithValue("accountId", accountId);
         cmd.Parameters.AddWithValue("includeExpired", includeExpired);
         cmd.Parameters.Add("kind", NpgsqlDbType.Text).Value = NullableValue(kind);
         cmd.Parameters.Add("instrument", NpgsqlDbType.Text).Value = NullableValue(instrument);
         cmd.Parameters.Add("songId", NpgsqlDbType.Text).Value = NullableValue(songId);
-        cmd.Parameters.AddWithValue("limit", effectiveLimit);
+        if (effectiveLimit.HasValue)
+            cmd.Parameters.AddWithValue("limit", effectiveLimit.Value);
 
         var items = ReadNotifications(cmd);
         var source = ReadLatestNotificationSource(conn, includePlayers: true, includeBands: false);
@@ -610,7 +610,7 @@ public sealed class ImprovementNotificationService
 
     public ImprovementNotificationsEnvelope GetBandNotificationsBySubject(
         long bandSubjectId,
-        int limit = 50,
+        int? limit = null,
         bool includeExpired = false,
         string rankingScope = "overall",
         string? comboId = null,
@@ -622,7 +622,7 @@ public sealed class ImprovementNotificationService
     public ImprovementNotificationsEnvelope GetBandNotificationsByTeamKey(
         string bandType,
         string teamKey,
-        int limit = 50,
+        int? limit = null,
         bool includeExpired = false,
         string rankingScope = "overall",
         string? comboId = null,
@@ -921,13 +921,13 @@ public sealed class ImprovementNotificationService
         long? bandSubjectId,
         string? bandType,
         string? teamKey,
-        int limit,
+        int? limit,
         bool includeExpired,
         string rankingScope,
         string? comboId,
         string? kind)
     {
-        var effectiveLimit = Math.Clamp(limit, 1, 200);
+        int? effectiveLimit = limit.HasValue ? Math.Max(limit.Value, 1) : null;
         var normalizedScope = string.IsNullOrWhiteSpace(rankingScope) ? "overall" : rankingScope.Trim().ToLowerInvariant();
         if (normalizedScope is not ("overall" or "combo" or "all"))
             normalizedScope = "overall";
@@ -1038,8 +1038,7 @@ public sealed class ImprovementNotificationService
                         )
                         SELECT * FROM combined
                         ORDER BY detected_at DESC, event_id DESC
-            LIMIT @limit;
-            """;
+            """ + (effectiveLimit.HasValue ? "\n            LIMIT @limit;" : ";");
         cmd.Parameters.Add("bandSubjectId", NpgsqlDbType.Bigint).Value = NullableValue(bandSubjectId);
         cmd.Parameters.Add("bandType", NpgsqlDbType.Text).Value = NullableValue(bandType);
         cmd.Parameters.Add("teamKey", NpgsqlDbType.Text).Value = NullableValue(teamKey);
@@ -1047,7 +1046,8 @@ public sealed class ImprovementNotificationService
         cmd.Parameters.Add("kind", NpgsqlDbType.Text).Value = NullableValue(kind);
         cmd.Parameters.AddWithValue("rankingScope", normalizedScope);
         cmd.Parameters.Add("comboId", NpgsqlDbType.Text).Value = NullableValue(comboId);
-        cmd.Parameters.AddWithValue("limit", effectiveLimit);
+        if (effectiveLimit.HasValue)
+            cmd.Parameters.AddWithValue("limit", effectiveLimit.Value);
 
         var items = ReadNotifications(cmd);
         var source = ReadLatestNotificationSource(conn, includePlayers: false, includeBands: true);

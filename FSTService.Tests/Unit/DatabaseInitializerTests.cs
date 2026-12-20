@@ -1410,6 +1410,8 @@ public class DatabaseInitializerTests : IDisposable
                 "snapshot-generation-quarantine",
                 "snapshot-generation-drop",
                 "max-score-maintenance",
+                "offline-sync",
+                "sync_offline_subjects",
             },
             plan.Select(static step => step.Name));
         var notification = plan[0];

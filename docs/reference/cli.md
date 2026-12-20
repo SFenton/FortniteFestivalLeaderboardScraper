@@ -253,6 +253,7 @@ legacy fetch.
 | Command | Default behavior | Additional flags |
 |---|---|---|
 | `--initialize-schema-only` | Apply idempotent schema and exit | Cannot combine with maintenance/recovery commands |
+| `--build-offline-sync-only` | Build all global offline sync shards and registered subject shards from the current unfrozen publication, then exit | Cannot combine with rollout read-only, schema, or maintenance/recovery commands; requires current release schema (`--initialize-schema-only` first) |
 | `--initialize-snapshot-retention-schema-only` | Apply only the bounded snapshot-retention schema step and exit, without a host | Exactly one argument; all other flags/selectors are rejected |
 | `--recover-improvement-notifications` | Execute recovery for one exact published scrape | Required `--published-scrape-id`; optional `--notification-dry-run`, `--notification-baseline-only`, `--notification-skip-projection-refresh`, `--notification-force` |
 | `--interrupted-acquisition-normalization` | Read-only exact-state check or atomic normalization of one interrupted acquisition attempt before official failure isolation | Requires exactly one of `--interrupted-acquisition-normalization-check` or `--interrupted-acquisition-normalization-execute` plus every namespaced identity flag described below |

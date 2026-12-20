@@ -73,13 +73,93 @@ publication-route surface contract. A connection receives a full-state
 the current publication, available artwork and songs positions, changed-domain
 reasons, and a client spread delay derived from the connected population.
 Frames are at most 1 KiB. Each connection has a one-frame drop-oldest queue and
-a ten-second send timeout. Incoming text or binary data closes with WebSocket
+a ten-second send timeout. Closing the output is also cancellation-aware and
+bounded by ten seconds. Incoming text or binary data closes with WebSocket
 policy violation.
+
+`Sync:Offline:Enabled` defaults to `false`. When enabled, six opt-in domains
+(`offline-meta`, `offline-dir`, `offline-boards`, `offline-bandboards`,
+`offline-rankings`, `offline-profiles`) expose `fstc/1` manifests. The global
+worker is their sole writer; a separate hourly 24-hour post-supersession blob
+GC worker runs in every writable FullWorker, even when global domains are disabled; API
+and frontend readers use a read-only blob store and atomic five-second
+watermark polling. The global worker, subject worker and blob GC share the
+scrape/retention background-quiescence fence: pause rejects new operations,
+cancels active work and waits for those operations to exit before declaring
+quiescence. The 24-hour profiles domain has its own publication;
+directory epochs govern ordinal and profile coherence. Profiles contain only
+subjects in the Top-N directory; published account and band rows outside that
+set cannot allocate ordinals. The global builder reads ranking denominators
+without backfilling the count cache. Solo/composite/family/combo rankings emit
+all five metrics; band rankings emit the four metrics supported by their
+published table. A valid zero percentile remains `0`; only missing or negative
+values are `null`. The commit transaction rechecks the pinned publication,
+freeze state and freeze timestamp immediately before commit. Cursors are `e<E>.<R>`
+and retain 96 revisions. The blob route is immutable and explicitly refuses
+ranges; it does not send `Content-Encoding`. The v2 WebSocket retains the v1
+envelope, adds offline positions and `offline-subjects`, uses a 4 KiB safe
+limit, and throttles standalone subject hints to 15 seconds. v1 remains
+artwork/songs only and uses an independent sequence counter.
+
+Monitor each domain independently: `offline-profiles` ordinarily rebuilds
+when its 24-hour `ProfilesInterval` is due (or a profile blob is missing), so
+it need not advance with the other five global domains on each publication.
+A successful global-domain commit does not mean the separate
+`offline-subjects` queue has drained. Subject manifests may still report
+`ready` for a previous publication while their new builds are queued; compare
+each subject's `publicationId` with the current publication when measuring
+lag, and distinguish unbuilt subjects (`building`) from previously ready ones.
+
+`GET /api/sync/subjects?appVersion=<version>&s=<csv>[&cursor=<cursor>]` is a
+keyless operational read. It accepts 1–8 distinct lowercase `p:<32hex>` and
+`b:<RFC4122 UUID>` subjects in a 400-character CSV. The single PostgreSQL
+repeatable-read/read-only snapshot (2-second statement timeout) checks current
+registration and never writes activity, even when selected-profile headers are
+present. `ready` subjects have `s<epoch>.<revision>` positions; `building`
+retries in 30 seconds, `not_registered` is stateless and purges local data,
+and database failures return every subject as `unavailable` with a 60-second
+retry and no ETag. Normal responses use `private, no-cache`; failures use
+`no-store`. The flat subject cursor retains only ready subjects.
+
+The FullWorker reconciler enqueues missing registrations at priority 0 and
+publication/schema changes at priority 1; it sweeps orphans and reacts to
+same-publication maintenance release. The subject worker uses a dedicated
+advisory-lock connection and up to 32 claims. It permits four in-flight
+subjects, but synchronous artifact construction currently serializes builds
+within a batch; raising concurrency is deferred until post-statistics-fix
+drain timing justifies it. Each nonempty batch logs the observed publication,
+claimed and progressed counts, elapsed time, and slowest subject duration at
+Info level, without subject identifiers; idle batches do not log. The worker
+holds the shared blob GC lease through the PostgreSQL commit. Queue hooks
+run in registration, backfill, band-processing and prune transactions; routine
+activity touches enqueue only newly inserted registrations. Registration and
+backfill hooks canonicalize 32-character hex Epic account IDs to lowercase so
+index-safe `registered_users` lookups stay exact, while preserving non-hex
+synthetic IDs and ignoring non-hex players when queueing offline subjects. Backed-off subject
+pairs do not occupy claim slots; empty or entirely deferred/frozen batches
+pause for two seconds. The commit locks and rechecks the pinned publication and
+freeze timestamp inside PostgreSQL; a rollover or freeze change rolls back the
+manifest, watermark and queue together. Subject blobs are excluded from global
+commit supersession; subject manifest replacements and the shared GC mark only
+unreferenced subject blobs for their 24-hour grace. The 11 bounded
+artifacts share the global immutable blob transport: player scores, rankings,
+rank history, score history, bands and rivals; band profile, scope-keyed song
+rows, rank history and extremes. Document artifacts preserve live JSON; missing
+optional cache leaves are omitted, while missing mandatory player/overall-band
+sources retain `building` until a publication provides them. Offline band
+configuration materialization holds the publication-state share fence through
+its write transaction; a general freeze aborts that subject build without
+changing live band endpoint materialization behavior.
+
+Configure an additional Cloudflare Cache Rule for extensionless
+`/api/sync/offline/v1/*` paths, respecting origin `Cache-Control`. The
+origin sends one-year immutable caching and `Accept-Ranges: none`.
 
 Connections are capped at 50,000 globally and 64 per IP by default; capacity
 rejections return `503` with `Retry-After: 60`. Publishers trail-debounce for
 two seconds with a ten-second maximum wait and observe replica state every
-five seconds. Publication hints wait up to three seconds for the songs ledger
+five seconds; frequent notifications cannot restart that observer deadline,
+including while a batch is coalescing. Publication hints wait up to three seconds for the songs ledger
 to align. Startup/read-only request guarding remains unchanged, so WebSocket
 upgrades in sticky or rollout read-only states continue to receive `503`.
 

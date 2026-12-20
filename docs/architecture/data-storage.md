@@ -94,6 +94,48 @@ update_triggers:
 
 # Data storage
 
+Global offline sync owns `sync_offline_state`, `sync_offline_ordinal`,
+`sync_offline_manifest`, `sync_offline_ledger`, `sync_offline_blob`, and
+`sync_offline_watermark`. PostgreSQL publication IDs are `BIGINT`; the
+ledger epoch is seeded from positive seconds since 2023-11-14 to avoid
+2038 overflow. The ledger retains 96 revisions per domain and epoch. The
+full worker alone writes immutable `<DataDirectory>/sync/offline/v1/<sha[0:2]>/<sha>.bin`
+files, under a shared PostgreSQL GC lock through commit; hourly GC takes the
+exclusive lock and observes 24 hours after supersession. API/front-end roles
+are read-only. Readers take a single repeatable-read transaction for state,
+manifests, ledger and watermark; the builder uses isolated read-only
+published-scope sources and a separate commit data source. Ranking reads on
+the isolated source never backfill `account_ranking_stats`. The commit
+transaction locks and rechecks `scrape_publication_state` immediately before
+commit, so an intervening freeze, release or publication rollover rolls back
+the entire offline state and watermark advance.
+
+Subject sync adds `sync_offline_subject` (one ready manifest per registered
+player/band) and `sync_offline_subject_queue` (cross-process priority queue),
+and seeds `offline-subjects` in the shared watermark table. Publication IDs
+are `BIGINT`; subject positions use `s<epoch>.<revision>` and never directory
+epochs. Queue timestamps invalidate in-flight claims; subject cleanup deletes
+orphaned manifests and queues and bumps the watermark atomically only when a
+ready row was removed. The GC reference provider unions each live manifest's
+shard SHA. Subject blobs share the global store and 24-hour post-supersession
+grace; mandatory player/overall-band cache misses are deferrals, not commits.
+
+### Band ranking build statistics
+
+Band ranking rebuilds construct the per-type ranking and paired stats tables,
+populate and index them, then `ANALYZE` both before swapping them into
+`band_team_rankings_current_*` and `band_team_ranking_stats_current_*`.
+The direct publish copy/swap and the prepared publication copies
+(`btr_pubprep_*` and `btrs_pubprep_*`) likewise analyze both tables before
+exposure. The prepared copies retain their relation statistics when renamed
+to the published tables during the final cutover; analysis does not extend
+that exclusive-lock window. Each table's analysis uses at most a five-minute
+command timeout (or the lower configured band-ranking timeout). Failure aborts
+the rebuild or publication-copy transaction without exposing unanalyzed
+ranking data. Fresh statistics let exact-team lookups choose the unique
+`(band_type, ranking_scope, combo_id, team_key)` index instead of scanning
+a metric-rank index while awaiting autovacuum.
+
 ## Authority
 
 PostgreSQL 17, accessed through Npgsql and parameterized SQL, is the service

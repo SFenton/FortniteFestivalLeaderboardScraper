@@ -10,7 +10,10 @@ using FSTService.Scraping.Replay;
 using FSTService.Sync;
 using FSTService.Sync.Artwork;
 using FSTService.Sync.Hints;
+using FSTService.Sync.Shop;
 using FSTService.Sync.Songs;
+using FSTService.Sync.Offline;
+using FSTService.Sync.Subjects;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.HttpOverrides;
 using Npgsql;
@@ -130,6 +133,8 @@ builder.Services.ConfigureHttpJsonOptions(opts =>
 builder.Services.AddResponseCompression(opts =>
 {
     opts.EnableForHttps = true;
+    opts.MimeTypes = Microsoft.AspNetCore.ResponseCompression.ResponseCompressionDefaults.MimeTypes
+        .Where(type => type != "application/vnd.fst.offline+gzip");
     opts.Providers.Add<Microsoft.AspNetCore.ResponseCompression.BrotliCompressionProvider>();
     opts.Providers.Add<Microsoft.AspNetCore.ResponseCompression.GzipCompressionProvider>();
 });
@@ -169,6 +174,10 @@ var initializeSchemaOnlyRequested = args.Any(
     arg => arg.Equals(
         "--initialize-schema-only",
         StringComparison.OrdinalIgnoreCase));
+var buildOfflineSyncOnlyRequested = args.Any(
+    arg => arg.Equals(
+        "--build-offline-sync-only",
+        StringComparison.OrdinalIgnoreCase));
 var rolloutReadOnlyStartupRequested = args.Any(
         arg => arg.Equals(
             "--rollout-read-only-startup",
@@ -194,10 +203,24 @@ if (rolloutReadOnlyStartupRequested
         || maxScoreMaintenanceCommand is not null
         || acquisitionRecoveryCommandRequested
         || activeScrapeFailureIsolationCommand is not null
-        || initializeSchemaOnlyRequested))
+        || initializeSchemaOnlyRequested
+        || buildOfflineSyncOnlyRequested))
 {
     throw new ArgumentException(
         "Rollout read-only startup cannot run with schema or maintenance commands.");
+}
+if (buildOfflineSyncOnlyRequested
+    && (improvementNotificationRecoveryRequested
+        || scoreHistoryDedupMaintenanceCommand is not null
+        || soloFamilyRankingBackfillCommand is not null
+        || leaderboardRivalsRecomputeCommand is not null
+        || maxScoreMaintenanceCommand is not null
+        || acquisitionRecoveryCommandRequested
+        || activeScrapeFailureIsolationCommand is not null
+        || initializeSchemaOnlyRequested))
+{
+    throw new ArgumentException(
+        "Offline sync build cannot run with another one-shot schema or maintenance command.");
 }
 if (scoreHistoryDedupMaintenanceCommand is not null
     && (improvementNotificationRecoveryRequested
@@ -296,7 +319,8 @@ var strictOneShotWithoutHostedServices =
         leaderboardRivalsRecomputeCommand is not null,
         maxScoreMaintenanceCommand is not null,
         activeScrapeFailureIsolationCommand is not null)
-    || acquisitionRecoveryCommandRequested;
+    || acquisitionRecoveryCommandRequested
+    || buildOfflineSyncOnlyRequested;
 
 builder.Services.AddSingleton<
     IValidateOptions<ScraperOptions>,
@@ -310,8 +334,15 @@ builder.Services.AddOptions<ArtworkSyncOptions>()
 builder.Services.AddOptions<SongsSyncOptions>()
     .Bind(builder.Configuration.GetSection(SongsSyncOptions.Section))
     .ValidateOnStart();
+builder.Services.AddOptions<ShopSyncOptions>()
+    .Bind(builder.Configuration.GetSection(ShopSyncOptions.Section))
+    .ValidateOnStart();
 builder.Services.AddOptions<SyncHintOptions>()
     .Bind(builder.Configuration.GetSection(SyncHintOptions.Section));
+builder.Services.AddOptions<OfflineSyncOptions>()
+    .Bind(builder.Configuration.GetSection(OfflineSyncOptions.Section));
+builder.Services.AddOptions<OfflineSubjectSyncOptions>()
+    .Bind(builder.Configuration.GetSection(OfflineSubjectSyncOptions.Section));
 builder.Services.AddOptions<FSTService.Api.ApiClientVersionOptions>()
     .Bind(builder.Configuration.GetSection(FSTService.Api.ApiClientVersionOptions.Section));
 builder.Services.AddSingleton<FSTService.Api.ApiClientVersionPolicy>();
@@ -349,6 +380,12 @@ var configuredSongsSyncOptions =
         .GetSection(SongsSyncOptions.Section)
         .Get<SongsSyncOptions>()
     ?? new SongsSyncOptions();
+var configuredShopSyncOptions =
+    builder.Configuration
+        .GetSection(ShopSyncOptions.Section)
+        .Get<ShopSyncOptions>()
+    ?? new ShopSyncOptions();
+var configuredOfflineSyncOptions = builder.Configuration.GetSection(OfflineSyncOptions.Section).Get<OfflineSyncOptions>() ?? new OfflineSyncOptions();
 builder.Services.AddHttpClient(
         ArtworkSyncMirrorService.HttpClientName,
         (sp, client) =>
@@ -719,6 +756,70 @@ builder.Services.AddSingleton<ArtworkSyncStore>();
 builder.Services.AddSingleton<ArtworkSyncDomainHandler>();
 builder.Services.AddSingleton<SongsSyncStore>();
 builder.Services.AddSingleton<SongsSyncDomainHandler>();
+builder.Services.AddSingleton<ShopSyncStore>();
+builder.Services.AddSingleton<ShopSyncDomainHandler>();
+builder.Services.AddSingleton<OfflineSyncManifestCache>();
+builder.Services.AddSingleton<OfflineSyncRepository>();
+builder.Services.AddSingleton<OfflineSubjectReadStore>();
+builder.Services.AddSingleton<OfflineSubjectWatermarkReader>();
+builder.Services.AddSingleton<IOfflineSubjectWatermarkReader>(sp=>sp.GetRequiredService<OfflineSubjectWatermarkReader>());
+builder.Services.AddSingleton<IOfflineBlobReferenceSource, OfflineSubjectBlobReferences>();
+builder.Services.AddSingleton<OfflineSubjectDeferralTracker>();
+builder.Services.AddSingleton(sp => new OfflineSubjectReconciler(
+    sp.GetRequiredService<NpgsqlDataSource>(), sp.GetRequiredService<IMetaDatabase>(),
+    sp.GetRequiredService<OfflineSubjectDeferralTracker>(), sp.GetRequiredService<BackgroundWorkCoordinator>(),
+    sp.GetRequiredService<IOptions<OfflineSubjectSyncOptions>>(), sp.GetRequiredService<ILogger<OfflineSubjectReconciler>>(),
+    startup: sp.GetRequiredService<StartupInitializer>()));
+builder.Services.AddSingleton(sp => new OfflineSubjectSyncWorker(
+    sp.GetRequiredService<NpgsqlDataSource>(), sp.GetRequiredService<OfflineSubjectArtifactBuilder>(),
+    sp.GetRequiredService<IOfflineShardBlobStore>(), sp.GetRequiredService<IMetaDatabase>(),
+    sp.GetRequiredService<OfflineSubjectDeferralTracker>(), sp.GetRequiredService<BackgroundWorkCoordinator>(), sp.GetRequiredService<IOptions<OfflineSubjectSyncOptions>>(),
+    sp.GetRequiredService<ILogger<OfflineSubjectSyncWorker>>(), unpooled: sp.GetRequiredService<PostgresUnpooledConnectionFactory>(),
+    startup: sp.GetRequiredService<StartupInitializer>()));
+builder.Services.AddSingleton<OfflineSubjectArtifactBuilder>();
+builder.Services.AddSingleton<IOfflineBlobReferenceSource, OfflineGlobalBlobReferenceSource>();
+builder.Services.AddSingleton<IOfflineShardBlobStore>(sp => new FileOfflineShardBlobStore(
+    sp.GetRequiredService<IOptions<ScraperOptions>>(), sp.GetRequiredService<NpgsqlDataSource>(),
+    sp.GetRequiredService<ILogger<FileOfflineShardBlobStore>>(),
+    OfflineSyncRole.CanWrite(hostedWorkerMode,rolloutReadOnlyStartupRequested) ? OfflineShardBlobStoreMode.Writer : OfflineShardBlobStoreMode.ReadOnly,
+    sp.GetRequiredService<PostgresUnpooledConnectionFactory>()));
+builder.Services.AddSingleton(sp => new OfflineBlobGcWorker(
+    sp.GetRequiredService<OfflineSyncRepository>(), sp.GetRequiredService<IOfflineShardBlobStore>(),
+    sp.GetServices<IOfflineBlobReferenceSource>(), sp.GetRequiredService<BackgroundWorkCoordinator>(),
+    sp.GetRequiredService<IOptions<OfflineSyncOptions>>(), sp.GetRequiredService<ILogger<OfflineBlobGcWorker>>(),
+    startup: sp.GetRequiredService<StartupInitializer>()));
+builder.Services.AddSingleton<OfflineSyncManifestCacheRefresher>();
+if (configuredOfflineSyncOptions.Enabled)
+{
+    if (!AppVersion.TryParse(configuredOfflineSyncOptions.MinAppVersion, out var offlineMinimum)) throw new InvalidOperationException("Invalid Sync:Offline:MinAppVersion.");
+    builder.Services.AddSingleton<OfflineMetaSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineDirSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineBoardsSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineBandboardsSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineRankingsSyncDomainHandler>();
+    builder.Services.AddSingleton<OfflineProfilesSyncDomainHandler>();
+    foreach (var (domain,type,version) in new (string,Type,int)[] {
+        (OfflineMetaSyncDomainHandler.DomainId,typeof(OfflineMetaSyncDomainHandler),OfflineMetaSyncDomainHandler.SchemaVersion),(OfflineDirSyncDomainHandler.DomainId,typeof(OfflineDirSyncDomainHandler),OfflineDirSyncDomainHandler.SchemaVersion),
+        (OfflineBoardsSyncDomainHandler.DomainId,typeof(OfflineBoardsSyncDomainHandler),OfflineBoardsSyncDomainHandler.SchemaVersion),(OfflineBandboardsSyncDomainHandler.DomainId,typeof(OfflineBandboardsSyncDomainHandler),OfflineBandboardsSyncDomainHandler.SchemaVersion),
+        (OfflineRankingsSyncDomainHandler.DomainId,typeof(OfflineRankingsSyncDomainHandler),OfflineRankingsSyncDomainHandler.SchemaVersion),(OfflineProfilesSyncDomainHandler.DomainId,typeof(OfflineProfilesSyncDomainHandler),OfflineProfilesSyncDomainHandler.SchemaVersion) })
+        builder.Services.AddSingleton(new SyncDomainRegistration(domain,version,offlineMinimum,null,type,DefaultIncluded:false));
+}
+if (OfflineSyncRole.RunsWorker(hostedWorkerMode,rolloutReadOnlyStartupRequested,configuredOfflineSyncOptions.Enabled)
+    || buildOfflineSyncOnlyRequested)
+{
+    builder.Services.AddSingleton(sp => new OfflineSyncSourceFactory(
+        sp.GetRequiredService<NpgsqlDataSource>(),
+        sp.GetRequiredService<ILoggerFactory>(),
+        sp.GetRequiredService<IOptions<ScraperOptions>>(),
+        sp.GetRequiredService<IOptions<FeatureOptions>>(),
+        sp.GetRequiredService<IOptions<BandRankHistoryOptions>>(),
+        sp.GetRequiredService<IOptions<PublicationCommitOptions>>(),
+        RuntimePostgresConnection(sp)));
+    builder.Services.AddSingleton<OfflineGlobalSyncBuilder>();
+    builder.Services.AddSingleton<OfflineGlobalSyncWorker>();
+    builder.Services.AddSingleton<IOfflineGlobalSyncTrigger>(sp=>sp.GetRequiredService<OfflineGlobalSyncWorker>());
+}
+else builder.Services.AddSingleton<IOfflineGlobalSyncTrigger,NullOfflineGlobalSyncTrigger>();
 builder.Services.AddSingleton<SyncHintHub>();
 builder.Services.AddSingleton<SyncHintPublisherService>();
 builder.Services.AddSingleton<ISyncHintPublisher>(
@@ -755,6 +856,21 @@ builder.Services.AddSingleton(
         null,
         typeof(SongsSyncDomainHandler),
         DefaultIncluded: false));
+if (!AppVersion.TryParse(
+        configuredShopSyncOptions.MinAppVersion,
+        out var shopSyncMinimumAppVersion))
+{
+    throw new InvalidOperationException(
+        "The configured shop sync minimum app version is invalid.");
+}
+builder.Services.AddSingleton(
+    new SyncDomainRegistration(
+        ShopSyncDomainHandler.DomainId,
+        ShopSyncDomainHandler.SchemaVersion,
+        shopSyncMinimumAppVersion,
+        null,
+        typeof(ShopSyncDomainHandler),
+        DefaultIncluded: false));
 builder.Services.AddSingleton<SyncDomainRegistry>();
 var hostsArtworkSyncMirror =
     hostedServicePlan.RegisterArtworkSyncMirror
@@ -790,6 +906,24 @@ else
     builder.Services.TryAddSingleton<
         ISongsSyncTrigger,
         NullSongsSyncTrigger>();
+}
+var hostsShopSyncProjection =
+    hostedWorkerMode is HostedWorkerMode.ApiOnly
+        or HostedWorkerMode.FrontendOnly
+    && configuredShopSyncOptions.Enabled
+    && !strictOneShotWithoutHostedServices;
+if (hostsShopSyncProjection)
+{
+    builder.Services.AddSingleton<ShopSyncProjectionService>();
+    builder.Services.AddSingleton<IShopSyncTrigger>(
+        services => services
+            .GetRequiredService<ShopSyncProjectionService>());
+}
+else
+{
+    builder.Services.TryAddSingleton<
+        IShopSyncTrigger,
+        NullShopSyncTrigger>();
 }
 builder.Services.AddSingleton<
     FSTService.Api.PublicationRecoveryCoordinator>();
@@ -1145,13 +1279,20 @@ else
         builder.Services.AddPublicationStartupGatedHostedService<
             SyncHintPublisherService>();
     }
+    if (OfflineSyncRole.RunsRefresher(hostedWorkerMode,rolloutReadOnlyStartupRequested,configuredOfflineSyncOptions.Enabled))
+        builder.Services.AddPublicationStartupGatedHostedService<OfflineSyncManifestCacheRefresher>();
     builder.Services.AddHealthChecks()
         .AddCheck<StartupInitializer>("database", tags: ["ready"]);
     if (hostedServicePlan.RegisterFullWorkerServices)
     {
+        builder.Services.AddPublicationStartupGatedHostedService<OfflineSubjectReconciler>();
+        builder.Services.AddPublicationStartupGatedHostedService<OfflineSubjectSyncWorker>();
+        OfflineSyncRole.RegisterBlobGc(builder.Services,hostedWorkerMode,rolloutReadOnlyStartupRequested);
         builder.Services.AddPublicationStartupGatedHostedService<DurablePhaseProgressBridgeService>();
         builder.Services.AddPublicationStartupGatedHostedService<WorkerStatusHeartbeatService>();
         builder.Services.AddPublicationStartupGatedHostedService<ScraperWorker>();
+        if (OfflineSyncRole.RunsWorker(hostedWorkerMode,rolloutReadOnlyStartupRequested,configuredOfflineSyncOptions.Enabled))
+            builder.Services.AddPublicationStartupGatedHostedService<OfflineGlobalSyncWorker>();
         if (hostedServicePlan.RegisterRegistrationBackfill)
         {
             builder.Services.AddPublicationStartupGatedHostedService<RegistrationBackfillWorker>();
@@ -1177,6 +1318,11 @@ else
         {
             builder.Services.AddPublicationStartupGatedHostedService<
                 SongsSyncProjectionService>();
+        }
+        if (hostsShopSyncProjection)
+        {
+            builder.Services.AddPublicationStartupGatedHostedService<
+                ShopSyncProjectionService>();
         }
         if (hostedServicePlan.RegisterRegistrationBackfill)
         {
@@ -1267,6 +1413,157 @@ if (initializeSchemaOnlyRequested)
     }
     schemaLog.LogInformation(
         "--initialize-schema-only: database schema is current. Exiting.");
+    return;
+}
+
+if (buildOfflineSyncOnlyRequested)
+{
+    var offlineLog = app.Services.GetRequiredService<ILoggerFactory>()
+        .CreateLogger("OfflineSyncBuild");
+    var pgDs = app.Services.GetRequiredService<NpgsqlDataSource>();
+    await using (var checkConn = await pgDs.OpenConnectionAsync())
+    await using (var checkCmd = new NpgsqlCommand(
+        "SELECT to_regclass('public.sync_offline_state') IS NOT NULL AND to_regclass('public.sync_offline_subject_queue') IS NOT NULL",
+        checkConn))
+    {
+        if (await checkCmd.ExecuteScalarAsync() is not true)
+        {
+            throw new InvalidOperationException(
+                "Offline sync build requires current release schema. Run --initialize-schema-only first.");
+        }
+    }
+
+    var persistence = app.Services.GetRequiredService<GlobalLeaderboardPersistence>();
+    persistence.InitializeReadOnly();
+    var metaDb = app.Services.GetRequiredService<IMetaDatabase>();
+    var pointers = metaDb.GetPublicationPointerState();
+    var freeze = metaDb.GetPublicReadFreezeState();
+    if (!pointers.CurrentPublicationId.HasValue || freeze.IsFrozen)
+    {
+        throw new InvalidOperationException(
+            $"Offline sync build requires a current unfrozen publication (publication={pointers.CurrentPublicationId?.ToString() ?? "null"}, frozen={freeze.IsFrozen}).");
+    }
+
+    var publicationId = pointers.CurrentPublicationId.Value;
+    var startFreeze = freeze.StateUpdatedAtUtc;
+    bool StillPinned(int _)
+    {
+        var currentPointers = metaDb.GetPublicationPointerState();
+        var currentFreeze = metaDb.GetPublicReadFreezeState();
+        return currentPointers.CurrentPublicationId == publicationId
+            && !currentFreeze.IsFrozen
+            && currentFreeze.StateUpdatedAtUtc == startFreeze;
+    }
+
+    var totalSw = System.Diagnostics.Stopwatch.StartNew();
+    var globalSw = System.Diagnostics.Stopwatch.StartNew();
+    offlineLog.LogInformation(
+        "--build-offline-sync-only: building global offline sync domains for publication {Publication} (scrape {ScrapeId})...",
+        publicationId, pointers.PublishedScrapeId);
+    var globalBuilder = app.Services.GetRequiredService<OfflineGlobalSyncBuilder>();
+    var globalCommitted = await globalBuilder.BuildAsync(
+        publicationId,
+        pointers.PublishedScrapeId,
+        profilesDue: true,
+        startFreeze,
+        generation: 1,
+        StillPinned,
+        CancellationToken.None);
+    globalSw.Stop();
+    offlineLog.LogInformation(
+        "--build-offline-sync-only: global offline sync build {Outcome} in {ElapsedMs} ms.",
+        globalCommitted ? "committed" : "skipped/aborted",
+        globalSw.ElapsedMilliseconds);
+
+    var subjectsSw = System.Diagnostics.Stopwatch.StartNew();
+    var reconciler = app.Services.GetRequiredService<OfflineSubjectReconciler>();
+    await reconciler.ReconcileAsync(publicationId, refresh: false, CancellationToken.None);
+
+    var subjectWorker = app.Services.GetRequiredService<OfflineSubjectSyncWorker>();
+    var subjectOpts = app.Services.GetRequiredService<IOptions<OfflineSubjectSyncOptions>>().Value;
+    var unpooled = app.Services.GetRequiredService<PostgresUnpooledConnectionFactory>();
+    int batches = 0, claimedTotal = 0, progressedTotal = 0;
+    await using (var lease = OfflineSubjectSyncWorker.CreateWorkerConnection(pgDs, unpooled))
+    {
+        await lease.OpenAsync();
+        await using (var lockCmd = new NpgsqlCommand(OfflineSubjectSyncWorker.WorkerLockSql, lease))
+        {
+            if (await lockCmd.ExecuteScalarAsync() is not true)
+            {
+                throw new InvalidOperationException(
+                    "Could not acquire offline subject worker advisory lock; another subject worker is active.");
+            }
+        }
+
+        var leasePid = lease.ProcessID;
+        using var semaphore = new SemaphoreSlim(OfflineSubjectSyncWorker.Concurrency(subjectOpts.MaxConcurrency));
+        while (true)
+        {
+            if (!StillPinned(1))
+            {
+                offlineLog.LogWarning("--build-offline-sync-only: publication pointer moved or reads froze; stopping subject drain.");
+                break;
+            }
+
+            var batch = await subjectWorker.ClaimAsync(lease, CancellationToken.None);
+            if (batch.Length == 0) break;
+            batches++;
+            claimedTotal += batch.Length;
+            var results = await Task.WhenAll(batch.Select(async item =>
+            {
+                await semaphore.WaitAsync();
+                try { return await subjectWorker.ProcessAsync(item, CancellationToken.None, leaseBackendPid: leasePid); }
+                finally { semaphore.Release(); }
+            }));
+            var progressed = results.Count(x => x);
+            progressedTotal += progressed;
+            offlineLog.LogInformation(
+                "--build-offline-sync-only: subject batch {Batch} claimed={Claimed} progressed={Progressed} (total progressed={Total}).",
+                batches, batch.Length, progressed, progressedTotal);
+            if (progressed == 0) break;
+        }
+    }
+    subjectsSw.Stop();
+    totalSw.Stop();
+
+    long manifestCount, blobCount, subjectReadyCount, subjectQueueRemaining;
+    await using (var statConn = await pgDs.OpenConnectionAsync())
+    await using (var statCmd = new NpgsqlCommand("""
+        SELECT
+            (SELECT count(*) FROM sync_offline_manifest WHERE publication_id = @pub),
+            (SELECT count(*) FROM sync_offline_blob),
+            (SELECT count(*) FROM sync_offline_subject WHERE status = 'ready' AND publication_id = @pub),
+            (SELECT count(*) FROM sync_offline_subject_queue)
+        """, statConn))
+    {
+        statCmd.Parameters.AddWithValue("pub", publicationId);
+        await using var reader = await statCmd.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        manifestCount = reader.GetInt64(0);
+        blobCount = reader.GetInt64(1);
+        subjectReadyCount = reader.GetInt64(2);
+        subjectQueueRemaining = reader.GetInt64(3);
+    }
+
+    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new
+    {
+        publicationId,
+        publishedScrapeId = pointers.PublishedScrapeId,
+        globalCommitted,
+        globalElapsedMs = globalSw.ElapsedMilliseconds,
+        subjectsElapsedMs = subjectsSw.ElapsedMilliseconds,
+        totalElapsedMs = totalSw.ElapsedMilliseconds,
+        subjectBatches = batches,
+        subjectClaimed = claimedTotal,
+        subjectProgressed = progressedTotal,
+        activeManifests = manifestCount,
+        blobs = blobCount,
+        subjectsReadyForPublication = subjectReadyCount,
+        subjectQueueRemaining,
+    }));
+
+    if (!globalCommitted || subjectQueueRemaining > 0)
+        Environment.ExitCode = 2;
     return;
 }
 
