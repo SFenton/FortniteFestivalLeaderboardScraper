@@ -132,7 +132,10 @@ claimed and progressed counts, elapsed time, and slowest subject duration at
 Info level, without subject identifiers; idle batches do not log. The worker
 holds the shared blob GC lease through the PostgreSQL commit. Queue hooks
 run in registration, backfill, band-processing and prune transactions; routine
-activity touches enqueue only newly inserted registrations. Backed-off subject
+activity touches enqueue only newly inserted registrations. Registration and
+backfill hooks canonicalize 32-character hex Epic account IDs to lowercase so
+index-safe `registered_users` lookups stay exact, while preserving non-hex
+synthetic IDs and ignoring non-hex players when queueing offline subjects. Backed-off subject
 pairs do not occupy claim slots; empty or entirely deferred/frozen batches
 pause for two seconds. The commit locks and rechecks the pinned publication and
 freeze timestamp inside PostgreSQL; a rollover or freeze change rolls back the

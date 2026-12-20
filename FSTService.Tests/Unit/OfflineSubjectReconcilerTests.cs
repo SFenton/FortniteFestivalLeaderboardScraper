@@ -30,6 +30,9 @@ public sealed class OfflineSubjectReconcilerTests
         Assert.Contains("b.sha256=ANY(@candidates)", OfflineSubjectSql.MarkUnreferencedSql);
         Assert.Contains("pg_locks", OfflineSubjectSyncWorker.WorkerLockHeldSql);
         Assert.Contains("hashtextextended('fst.offline-subject-worker',0)", OfflineSubjectSyncWorker.WorkerLockHeldSql);
+        Assert.Equal("0123456789abcdef0123456789abcdef", OfflineSubjectKey.NormalizeAccountId("0123456789ABCDEF0123456789ABCDEF"));
+        Assert.Equal("regAcct", OfflineSubjectKey.NormalizeAccountId("regAcct"));
+        Assert.Equal("acctBudget", OfflineSubjectKey.NormalizeAccountId("acctBudget"));
     }
 
     [Fact]

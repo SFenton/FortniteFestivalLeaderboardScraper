@@ -38,7 +38,11 @@ public static class OfflineSubjectSql
         """;
     public static void Enqueue(NpgsqlConnection conn, NpgsqlTransaction tx, short priority, IEnumerable<short> kinds, IEnumerable<string> ids)
     {
-        var pairs = kinds.Zip(ids).Select(p => (p.First, OfflineSubjectKey.Normalize(p.Second))).Distinct().ToArray();
+        var pairs = kinds.Zip(ids)
+            .Where(p => p.First != 0 || OfflineSubjectKey.IsHexAccountId(p.Second))
+            .Select(p => (p.First, OfflineSubjectKey.Normalize(p.Second)))
+            .Distinct()
+            .ToArray();
         if (pairs.Length == 0) return;
         using var cmd = new NpgsqlCommand(EnqueueSql, conn, tx);
         cmd.Parameters.AddWithValue("priority", priority);

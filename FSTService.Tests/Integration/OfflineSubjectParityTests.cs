@@ -147,7 +147,9 @@ public sealed class OfflineSubjectParityTests
         using (meta.AcquirePublicationCacheBuildLease(42, true)) meta.BulkSetCachedResponses(cache, 42);
         var result = builder.Build(key, CancellationToken.None);
         Assert.Equal(OfflineSubjectArtifactBuilder.Built, result.Status);
-        Assert.Equal(7, result.Artifacts.Length);
+        Assert.Equal(
+            new[] { "p.band_song_scores", "p.bands", "p.rank_history", "p.rankings", "p.rivals_all", "p.rivals_lb", "p.score_history", "p.scores" },
+            result.Artifacts.Select(a => a.Key).Order(StringComparer.Ordinal));
         using var live = await client.GetAsync($"/api/player/{key.Id}");
         Assert.Equal(HttpStatusCode.OK, live.StatusCode);
         var liveBody = await live.Content.ReadAsByteArrayAsync();
@@ -186,6 +188,9 @@ public sealed class OfflineSubjectParityTests
             var doc = wire.RootElement.GetProperty("doc");
             switch (artifact.Key)
             {
+                case "p.band_song_scores":
+                    Assert.Empty(doc.GetProperty("songs").EnumerateObject());
+                    break;
                 case "p.rankings":
                 case "p.rank_history":
                     Assert.Equal(9, doc.GetProperty("instruments").EnumerateObject().Count());
@@ -231,6 +236,8 @@ public sealed class OfflineSubjectParityTests
                         }
                     }
                     break;
+                default:
+                    throw new InvalidOperationException($"Unexpected player artifact: {artifact.Key}");
             }
         }
     }

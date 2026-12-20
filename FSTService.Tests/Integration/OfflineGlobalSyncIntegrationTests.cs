@@ -207,7 +207,9 @@ public sealed class OfflineGlobalSyncIntegrationTests
         await Execute(source,$"UPDATE scrape_publication_state SET current_publication_id={publication},public_reads_frozen=FALSE,updated_at=clock_timestamp() WHERE id",CancellationToken.None);
         await using var conn=await source.OpenConnectionAsync();
         await using var cmd=new NpgsqlCommand("SELECT updated_at FROM scrape_publication_state WHERE id",conn);
-        return (DateTimeOffset)(await cmd.ExecuteScalarAsync())!;
+        await using var reader=await cmd.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return reader.GetFieldValue<DateTimeOffset>(0);
     }
 
     private static Task EnsurePublicationGeneration(NpgsqlDataSource source,long publication,CancellationToken ct) =>

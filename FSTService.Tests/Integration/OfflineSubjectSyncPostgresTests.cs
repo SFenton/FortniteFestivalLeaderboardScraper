@@ -106,7 +106,9 @@ public sealed class OfflineSubjectSyncPostgresTests
                 if (cachePass == 1 && etag is not null) request.Headers.TryAddWithoutValidation("If-None-Match", etag);
                 using var response = await client.SendAsync(request);
                 Assert.Equal(cachePass == 0 ? HttpStatusCode.OK : HttpStatusCode.NotModified, response.StatusCode);
-                Assert.Equal("private, no-cache", response.Headers.CacheControl?.ToString());
+                Assert.NotNull(response.Headers.CacheControl);
+                Assert.True(response.Headers.CacheControl.Private);
+                Assert.True(response.Headers.CacheControl.NoCache);
                 Assert.Contains("Accept-Encoding", response.Headers.Vary);
                 etag = response.Headers.ETag?.ToString();
                 Assert.NotNull(etag);
@@ -164,8 +166,10 @@ public sealed class OfflineSubjectSyncPostgresTests
         var (cursor, initial) = await Subject(client);
         Assert.True(initial.GetProperty("reset").GetBoolean());
         Assert.Equal(42, initial.GetProperty("publicationId").GetInt64());
-        Assert.Equal(6, initial.GetProperty("shards").GetArrayLength());
         var initialShards = Shards(initial);
+        Assert.Equal(
+            new[] { "p.band_song_scores", "p.bands", "p.rank_history", "p.rankings", "p.rivals_all", "p.score_history", "p.scores" },
+            initialShards.Keys.Order(StringComparer.Ordinal));
         var oldSha = initialShards["p.rivals_all"];
         var unchanged = initialShards["p.scores"];
         var newRivals = """{"value":"new"}"""u8.ToArray();
@@ -188,7 +192,7 @@ public sealed class OfflineSubjectSyncPostgresTests
         Assert.Empty(empty.GetProperty("removed").EnumerateArray());
         var (_, samePublication) = await Subject(client);
         var samePublicationShards = Shards(samePublication);
-        Assert.Equal(5, samePublicationShards.Count);
+        Assert.Equal(6, samePublicationShards.Count);
         Assert.Equal(initialShards.Where(pair => pair.Key is not ("p.rivals_all" or "p.score_history")).OrderBy(pair => pair.Key),
             samePublicationShards.Where(pair => pair.Key != "p.rivals_all").OrderBy(pair => pair.Key));
         Assert.Equal(delta.GetProperty("shards")[0].GetProperty("sha256").GetString(), samePublicationShards["p.rivals_all"]);
@@ -212,7 +216,7 @@ public sealed class OfflineSubjectSyncPostgresTests
         await Execute(source, "UPDATE sync_offline_subject SET manifest_json=jsonb_set(manifest_json,'{baseRevision}', '2')");
         var (_, stale) = await Subject(client, cursor);
         Assert.True(stale.GetProperty("reset").GetBoolean());
-        Assert.Equal(5, stale.GetProperty("shards").GetArrayLength());
+        Assert.Equal(6, stale.GetProperty("shards").GetArrayLength());
         Assert.Empty(stale.GetProperty("removed").EnumerateArray());
         Assert.Equal(advancedShards.OrderBy(pair => pair.Key), Shards(stale).OrderBy(pair => pair.Key));
         meta.UnregisterUser("device", Id);
@@ -738,7 +742,9 @@ public sealed class OfflineSubjectSyncPostgresTests
     {
         await using var conn = await source.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand("SELECT updated_at FROM scrape_publication_state WHERE id", conn);
-        return new DateTimeOffset((DateTime)(await cmd.ExecuteScalarAsync())!);
+        await using var reader = await cmd.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return reader.GetFieldValue<DateTimeOffset>(0);
     }
     private static async Task EnsurePublication(NpgsqlDataSource source, long publication, CancellationToken ct)
     {

@@ -4166,10 +4166,10 @@ public sealed partial class MetaDatabase : IMetaDatabase
                 RandomNumberGenerator.GetBytes(32))
             .ToLowerInvariant();
 
-    public bool IsAccountRegistered(string accountId) { using var conn = _ds.OpenConnection(); using var cmd = conn.CreateCommand(); cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM registered_users WHERE account_id = @accountId)"; cmd.Parameters.AddWithValue("accountId", OfflineSubjectKey.Normalize(accountId)); return Convert.ToBoolean(cmd.ExecuteScalar() ?? false); }
+    public bool IsAccountRegistered(string accountId) { using var conn = _ds.OpenConnection(); using var cmd = conn.CreateCommand(); cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM registered_users WHERE account_id = @accountId)"; cmd.Parameters.AddWithValue("accountId", OfflineSubjectKey.NormalizeAccountId(accountId)); return Convert.ToBoolean(cmd.ExecuteScalar() ?? false); }
     public bool RegisterUser(string deviceId, string accountId)
     {
-        accountId = OfflineSubjectKey.Normalize(accountId);
+        accountId = OfflineSubjectKey.NormalizeAccountId(accountId);
         using var conn = _ds.OpenConnection();
         using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
@@ -4185,7 +4185,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
     }
     public bool UnregisterUser(string deviceId, string accountId)
     {
-        accountId = OfflineSubjectKey.Normalize(accountId);
+        accountId = OfflineSubjectKey.NormalizeAccountId(accountId);
         using var conn = _ds.OpenConnection();
         using var tx = conn.BeginTransaction();
         using var delCmd = conn.CreateCommand();
@@ -4222,7 +4222,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE registered_users SET last_activity_at = @now WHERE device_id = @deviceId AND account_id = @accountId";
         cmd.Parameters.AddWithValue("deviceId", WebTrackerDeviceId);
-        cmd.Parameters.AddWithValue("accountId", OfflineSubjectKey.Normalize(accountId));
+        cmd.Parameters.AddWithValue("accountId", OfflineSubjectKey.NormalizeAccountId(accountId));
         cmd.Parameters.AddWithValue("now", DateTime.UtcNow);
         cmd.ExecuteNonQuery();
     }
@@ -4243,7 +4243,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
 
         using var conn = _ds.OpenConnection();
         var memberAccountIds = GetBandMemberAccountIds(conn, normalizedBandType, normalizedTeamKey)
-            .Select(OfflineSubjectKey.Normalize).Distinct(StringComparer.Ordinal).ToList();
+            .Select(OfflineSubjectKey.NormalizeAccountId).Distinct(StringComparer.Ordinal).ToList();
         if (memberAccountIds.Count == 0)
             return new SelectedBandRegistrationResult(false, canonicalBandId, []);
 
@@ -4369,7 +4369,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
 
         var normalizedAccountIds = accountIds
             .Where(static accountId => !string.IsNullOrWhiteSpace(accountId))
-            .Select(static accountId => OfflineSubjectKey.Normalize(accountId.Trim()))
+            .Select(static accountId => OfflineSubjectKey.NormalizeAccountId(accountId.Trim()))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         if (normalizedAccountIds.Length == 0)
@@ -4505,7 +4505,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
 
         var members = memberAccountIds
             .Where(static accountId => !string.IsNullOrWhiteSpace(accountId))
-            .Select(static accountId => OfflineSubjectKey.Normalize(accountId.Trim()))
+            .Select(static accountId => OfflineSubjectKey.NormalizeAccountId(accountId.Trim()))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         if (members.Length == 0)
@@ -5153,7 +5153,7 @@ public sealed partial class MetaDatabase : IMetaDatabase
     }
     public void CompleteBackfill(string accountId, bool rankingsPending = false)
     {
-        accountId = OfflineSubjectKey.Normalize(accountId);
+        accountId = OfflineSubjectKey.NormalizeAccountId(accountId);
         using var conn = _ds.OpenConnection();
         using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
