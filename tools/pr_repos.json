@@ -1,0 +1,81 @@
+{
+  "repos": [
+    {
+      "key": "service",
+      "slug": "SFenton/FortniteFestivalLeaderboardScraper",
+      "base": "master",
+      "policy": "pr",
+      "mergeMethod": "merge",
+      "worktreeRoots": [
+        "~/.t3/worktrees/FortniteFestivalLeaderboardScraper"
+      ],
+      "primaries": [],
+      "protected": [
+        "~/repos/FortniteFestivalLeaderboardScraper",
+        "~/fst-agents/repos/FortniteFestivalLeaderboardScraper"
+      ],
+      "autoMergeAuthor": "SFenton",
+      "preflight": [
+        {
+          "name": "check-docs",
+          "when": [
+            "docs/**",
+            ".github/**",
+            "AGENTS.md",
+            "README.md"
+          ],
+          "run": [
+            "node",
+            "tools/check-docs.mjs"
+          ]
+        },
+        {
+          "name": "pr-code-tests",
+          "when": [
+            "tools/pr_code.py",
+            "tools/pr_code.test.py",
+            "tools/pr_repos.json"
+          ],
+          "run": [
+            "python3",
+            "tools/pr_code.test.py"
+          ]
+        },
+        {
+          "name": "tandem-signoff-tests",
+          "when": [
+            "tools/tandem_signoff.py",
+            "tools/tandem_signoff.test.py"
+          ],
+          "run": [
+            "python3",
+            "tools/tandem_signoff.test.py"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "app",
+      "slug": "SFenton/FestivalNativeApps",
+      "base": "master",
+      "policy": "pr",
+      "mergeMethod": "merge",
+      "worktreeRoots": [
+        "~/.t3/worktrees/FestivalNativeApps"
+      ],
+      "primaries": [
+        "~/repos/FestivalAppsRepos/FestivalNativeApps"
+      ],
+      "protected": [],
+      "autoMergeAuthor": "SFenton",
+      "preflight": []
+    },
+    {
+      "key": "apple-devtools",
+      "slug": "SFenton/apple-devtools",
+      "base": "master",
+      "policy": "delegate",
+      "hint": "~/repos/apple-devtools/tools/delegate.sh --from fna --title \"<what you need>\" --spec FILE"
+    }
+  ]
+}
