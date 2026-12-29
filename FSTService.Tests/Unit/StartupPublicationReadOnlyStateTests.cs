@@ -402,6 +402,120 @@ public sealed class StartupPublicationReadOnlyStateTests : IDisposable
     }
 
     [Fact]
+    public async Task Late_database_is_awaited_and_starts_writable()
+    {
+        Publish();
+        var target = new NpgsqlConnectionStringBuilder(_fixture.DataSource.ConnectionString);
+        var port = ReserveClosedPort();
+        var late = new NpgsqlConnectionStringBuilder(target.ConnectionString) { Host = "127.0.0.1", Port = port };
+        using var stop = new CancellationTokenSource();
+        var proxy = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            await ForwardAsync(port, target.Host!, target.Port, stop.Token);
+        });
+
+        await using (var state = await StartupPublicationReadOnlyState.PrepareRuntimeAsync(
+            late.ConnectionString,
+            new ScraperOptions { ApiOnly = true, UsePublicationPathArtifacts = true, StartupDatabaseWaitSeconds = 30 },
+            NullLogger.Instance))
+        {
+            Assert.False(state.IsLatched);
+            state.MarkReady();
+            Assert.True(state.MutationsReady);
+        }
+
+        stop.Cancel();
+        await proxy;
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task Unreachable_database_still_selects_read_only_after_the_wait(int waitSeconds)
+    {
+        var connection = new NpgsqlConnectionStringBuilder(_fixture.DataSource.ConnectionString)
+        {
+            Host = "127.0.0.1",
+            Port = ReserveClosedPort(),
+        };
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        await using var state = await StartupPublicationReadOnlyState.PrepareRuntimeAsync(
+            connection.ConnectionString,
+            new ScraperOptions
+            {
+                ApiOnly = true,
+                UsePublicationPathArtifacts = true,
+                StartupDatabaseWaitSeconds = waitSeconds,
+            },
+            NullLogger.Instance);
+
+        Assert.True(state.IsLatched);
+        Assert.Equal("startup_database_unavailable", state.Reason);
+        Assert.True(elapsed.Elapsed >= TimeSpan.FromSeconds(waitSeconds) - TimeSpan.FromMilliseconds(100));
+    }
+
+    [Fact]
+    public async Task Server_refusal_is_not_retried_as_a_startup_race()
+    {
+        var connection = new NpgsqlConnectionStringBuilder(_fixture.DataSource.ConnectionString)
+        {
+            Database = "fst_missing_" + Guid.NewGuid().ToString("N"),
+        };
+        // The refusal reaches selection immediately instead of using the wait budget.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var options = new ScraperOptions
+        {
+            ApiOnly = true,
+            UsePublicationPathArtifacts = true,
+            StartupDatabaseWaitSeconds = 300,
+        };
+        await using var state = await StartupPublicationReadOnlyState.PrepareRuntimeAsync(
+            connection.ConnectionString, options, NullLogger.Instance, deadline.Token);
+        Assert.Equal("startup_database_refused_3D000", state.Reason);
+    }
+
+    private static int ReserveClosedPort()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private static async Task ForwardAsync(int port, string host, int targetPort, CancellationToken ct)
+    {
+        using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, port);
+        listener.Start();
+        var pumps = new List<Task>();
+        try
+        {
+            while (true)
+                pumps.Add(PumpAsync(await listener.AcceptTcpClientAsync(ct)));
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        await Task.WhenAll(pumps);
+
+        async Task PumpAsync(System.Net.Sockets.TcpClient client)
+        {
+            using var inbound = client;
+            using var outbound = new System.Net.Sockets.TcpClient();
+            try
+            {
+                await outbound.ConnectAsync(host, targetPort, ct);
+                await Task.WhenAny(
+                    inbound.GetStream().CopyToAsync(outbound.GetStream(), ct),
+                    outbound.GetStream().CopyToAsync(inbound.GetStream(), ct));
+            }
+            catch (Exception exception) when (exception is IOException or OperationCanceledException
+                or System.Net.Sockets.SocketException)
+            {
+            }
+        }
+    }
+
+    [Fact]
     public void Publication_state_does_not_claim_the_execution_foundation_type_name()
     {
         Assert.Null(typeof(StartupPublicationReadOnlyState).Assembly.GetType("FSTService.StartupReadOnlyState"));

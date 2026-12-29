@@ -64,6 +64,16 @@ does not release an invalid path binding.
 
 ### Sticky read-only startup
 
+Before selecting a policy, startup waits up to
+`Scraper:StartupDatabaseWaitSeconds` (default 300; zero disables the wait) for
+PostgreSQL to accept connections. Docker's restart policy ignores Compose
+`depends_on` after a host reboot, so the process can start before the database.
+Only connection failures and `57P03` (`cannot_connect_now`) are retried. Other
+refusals, and an expired wait, continue to the fail-closed selection below. HTTP
+is not served during the wait. After a reboot, confirm
+`startup.mutationReady=true` in `/readyz`: container health alone does not
+distinguish degraded read-only serving.
+
 `StartupPublicationReadOnlyState` selects its database policy before runtime pools and hosted
 writers exist. A private unpooled source applies general schema only for roles
 that own it. When `Scraper:UsePublicationPathArtifacts=true`, it then
