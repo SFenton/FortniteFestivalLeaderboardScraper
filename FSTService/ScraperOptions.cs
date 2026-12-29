@@ -474,6 +474,12 @@ public sealed class ScraperOptions
     public bool SkipStartupSchemaInitialization { get; set; }
 
     /// <summary>
+    /// How long startup waits for PostgreSQL to accept connections before it
+    /// selects sticky read-only serving. Zero disables the wait.
+    /// </summary>
+    public int StartupDatabaseWaitSeconds { get; set; } = 300;
+
+    /// <summary>
     /// True when this role never runs schema DDL at startup. Single source of
     /// truth for every no-DDL decision so the schema-initialization branch and
     /// the release readiness gate cannot drift apart.

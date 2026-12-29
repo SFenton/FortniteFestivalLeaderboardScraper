@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Net.Sockets;
 using FSTService.Persistence;
 using Npgsql;
 
@@ -58,6 +60,11 @@ public sealed class StartupPublicationReadOnlyState : IAsyncDisposable
             CommandTimeout = 20,
             ApplicationName = "fst-startup-schema-selection",
         };
+        await WaitForDatabaseAsync(
+            bootstrap.ConnectionString,
+            TimeSpan.FromSeconds(Math.Max(0, options.StartupDatabaseWaitSeconds)),
+            log,
+            ct);
         try
         {
             await using var source = NpgsqlDataSource.Create(bootstrap.ConnectionString);
@@ -127,6 +134,61 @@ public sealed class StartupPublicationReadOnlyState : IAsyncDisposable
                 state.Reason, string.Join(",", state.Failures.Select(static item => $"{item.PublicationId}:{item.Code}")));
         return state;
     }
+
+    /// <summary>
+    /// Waits for PostgreSQL to accept connections before the sticky selection.
+    /// Docker restarts containers after a host reboot without honoring Compose
+    /// <c>depends_on</c>, so the database can still be starting. Expiry is not
+    /// an error here: the selection that follows makes the fail-closed decision.
+    /// </summary>
+    private static async Task WaitForDatabaseAsync(
+        string connectionString, TimeSpan budget, ILogger log, CancellationToken ct)
+    {
+        var elapsed = Stopwatch.StartNew();
+        var waited = false;
+        while (elapsed.Elapsed < budget)
+        {
+            try
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync(ct);
+                if (waited)
+                    log.LogInformation("PostgreSQL accepted connections after {ElapsedSeconds:F0}s; continuing startup.",
+                        elapsed.Elapsed.TotalSeconds);
+                return;
+            }
+            catch (Exception exception) when (IsDatabaseStarting(exception))
+            {
+                if (!waited)
+                    log.LogWarning("PostgreSQL is not accepting connections yet ({ErrorType}); waiting up to {BudgetSeconds:F0}s before startup selection.",
+                        exception.GetType().Name, budget.TotalSeconds);
+                waited = true;
+            }
+            catch (PostgresException)
+            {
+                // The selection below reports this refusal and latches read-only.
+                return;
+            }
+
+            var remaining = budget - elapsed.Elapsed;
+            if (remaining > TimeSpan.Zero)
+                await Task.Delay(remaining < DatabaseRetryDelay ? remaining : DatabaseRetryDelay, ct);
+        }
+
+        if (waited)
+            log.LogError("PostgreSQL did not accept connections within {BudgetSeconds:F0}s.", budget.TotalSeconds);
+    }
+
+    private static readonly TimeSpan DatabaseRetryDelay = TimeSpan.FromSeconds(1);
+
+    // Server refusals such as bad credentials are not startup races; only
+    // cannot_connect_now (starting up, shutting down, in recovery) is.
+    private static bool IsDatabaseStarting(Exception exception) => exception switch
+    {
+        PostgresException postgres => postgres.SqlState == PostgresErrorCodes.CannotConnectNow,
+        NpgsqlException or SocketException or TimeoutException => true,
+        _ => false,
+    };
 
     private void RecordWarning(PublicationPathArtifactInitializationFailure warning)
     {
