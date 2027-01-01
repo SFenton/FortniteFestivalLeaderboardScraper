@@ -28,13 +28,13 @@ description: Run an operator-requested four-phase tandem research, design, cross
 
 ## Phase 1: parallel design
 
-1. Start Opus and Neon in parallel with the same signed brief, repository path and file boundaries.
+1. Start Opus (`claude-opus-5.6` at `medium` reasoning effort) and Neon in parallel with the same signed brief, repository path and file boundaries.
 2. Require concrete file-by-file design, invariants, rejection of unsafe options and acceptance tests.
 3. Merge the proposals into one written Unified Spec. Resolve disagreements explicitly; do not average incompatible contracts.
 
 ## Phase 2: cross-review
 
-1. Start fresh Opus and Neon reviewers against the merged spec, implementation boundaries and prior findings.
+1. Start fresh Opus (`claude-opus-5.6` at `medium` reasoning effort) and Neon reviewers against the merged spec, implementation boundaries and prior findings.
 2. Require each reviewer to finish with one terminal line: `SIGN-OFF: APPROVED` or `SIGN-OFF: CHANGES_REQUESTED`.
 3. Gate the round with:
 
